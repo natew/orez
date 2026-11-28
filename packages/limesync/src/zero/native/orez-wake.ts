@@ -5,6 +5,8 @@ export type OrezWakeOptions = {
   getToken?: () => Promise<string>
 }
 
+const WAKE_INTERVAL_MS = 200
+
 export function subscribeOrezWake(
   server: string,
   identity: Pick<ClientState, 'clientID' | 'clientGroupID'>,
@@ -45,6 +47,12 @@ export function subscribeOrezWake(
         : undefined
       const current = new WebSocket(url.toString(), protocol)
       socket = current
+      let nextWakeAt = 0
+      const notifyWake = () => {
+        wake = undefined
+        nextWakeAt = performance.now() + WAKE_INTERVAL_MS
+        request()
+      }
       const disconnected = () => {
         if (socket !== current) return
         socket = undefined
@@ -62,10 +70,9 @@ export function subscribeOrezWake(
       }
       current.onmessage = (event) => {
         if (socket !== current || event.data === 'pong' || wake !== undefined) return
-        wake = setTimeout(() => {
-          wake = undefined
-          request()
-        }, 200)
+        const delay = nextWakeAt - performance.now()
+        if (delay <= 0) notifyWake()
+        else wake = setTimeout(notifyWake, Math.ceil(delay))
       }
       current.onclose = current.onerror = disconnected
     } catch {
