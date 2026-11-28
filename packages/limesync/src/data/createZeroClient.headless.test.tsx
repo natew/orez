@@ -130,3 +130,26 @@ test('direct facade mutations surface client failures without explicit observati
   dispose()
   await connection.close()
 })
+
+test('closing a replaced headless client leaves queued writes on its replacement active', async () => {
+  const client = createZeroClient({
+    schema,
+    models: {},
+    groupedQueries: {},
+    instanceName: 'headless-replacement',
+  })
+  const outgoing = client.connectHeadless({ userID: 'old', kvStore: 'mem' })
+  const current = client.connectHeadless({ userID: 'new', kvStore: 'mem' })
+  let wrote = false
+  const write = client.enqueueBackgroundMutation('write from replacement', () => {
+    wrote = true
+  })
+
+  try {
+    await Promise.all([write, outgoing.close()])
+    expect(wrote).toBe(true)
+    expect(await client.waitForZero()).toBe(current.zero)
+  } finally {
+    await current.close()
+  }
+})

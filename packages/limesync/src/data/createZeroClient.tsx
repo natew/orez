@@ -1657,8 +1657,7 @@ export function createZeroClientInternal<
       close: async () => {
         closed = true
         unwatch()
-        clearZeroInstanceReferences(activeInstance)
-        mutationLifecycle.fence()
+        if (clearZeroInstanceReferences(activeInstance)) mutationLifecycle.fence()
         await activeInstance.close()
       },
     }
