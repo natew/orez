@@ -1,19 +1,19 @@
-import { Database, FileSystem, platform } from 'one'
+import { One } from 'one'
 
 import { dropStore, SQLiteStore, type StoreProvider } from '../zero/sqlite.js'
 
 // a One app without React Native keeps the zero local cache in One's own
 // platform SQLite, in the directory the OS backs up with app data.
 export function createSyncKvStore(): StoreProvider {
-  const { Directory, File, Paths } = FileSystem
+  const { Directory, File, Paths } = One.FileSystem
   const directory = new Directory(
     Paths.document.parentDirectory,
-    platform === 'ios' ? 'Library' : 'databases'
+    One.platform === 'ios' ? 'Library' : 'databases'
   )
   directory.create({ idempotent: true })
 
   const open = (filename: string) => {
-    const db = new Database(
+    const db = new One.Database(
       decodeURIComponent(new URL(new File(directory, filename).uri).pathname)
     )
     return {

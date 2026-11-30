@@ -1,4 +1,4 @@
-import { Database, FileSystem, platform, type AsyncDatabase } from 'one'
+import { One, type AsyncDatabase } from 'one'
 
 import {
   createSQLiteLocalPersistence,
@@ -22,11 +22,11 @@ function resolveFilename(storageKey: string, options?: LocalPersistenceOptions):
 }
 
 function sqliteDirectory() {
-  return new FileSystem.Directory(FileSystem.Paths.document, 'SQLite')
+  return new One.FileSystem.Directory(One.FileSystem.Paths.document, 'SQLite')
 }
 
 function sqliteFile(filename: string) {
-  return new FileSystem.File(sqliteDirectory(), filename)
+  return new One.FileSystem.File(sqliteDirectory(), filename)
 }
 
 function sqlitePathSync(filename: string): string {
@@ -35,20 +35,21 @@ function sqlitePathSync(filename: string): string {
 
 async function ensureSqliteDirectory(): Promise<void> {
   const dir = sqliteDirectory()
-  if (typeof FileSystem.makeDirectory === 'function') {
-    await FileSystem.makeDirectory(dir.uri)
+  if (typeof One.FileSystem.makeDirectory === 'function') {
+    await One.FileSystem.makeDirectory(dir.uri)
   } else {
     dir.create({ idempotent: true })
   }
 }
 
-type OpenedOneDb = AsyncDatabase | Database
+type OneDatabase = InstanceType<typeof One.Database>
+type OpenedOneDb = AsyncDatabase | OneDatabase
 
 async function openOneDatabase(filename: string): Promise<OpenedOneDb> {
   await ensureSqliteDirectory()
   const path = sqlitePathSync(filename)
   const db: OpenedOneDb =
-    platform === 'ios' ? await Database.openAsync(path) : new Database(path)
+    One.platform === 'ios' ? await One.Database.openAsync(path) : new One.Database(path)
   try {
     // set busy_timeout before WAL so a concurrent reader/writer cannot hit SQLITE_BUSY
     await db.exec(PRAGMA_INIT_SQL)
@@ -153,9 +154,9 @@ export function readLocalTableRowsSync<R extends Row = Row>(
   const filename = resolveFilename(storageKey, options)
   const file = sqliteFile(filename)
   if (!file.exists) return []
-  let db: Database | null = null
+  let db: OneDatabase | null = null
   try {
-    db = new Database(sqlitePathSync(filename))
+    db = new One.Database(sqlitePathSync(filename))
     db.exec('PRAGMA busy_timeout = 5000')
     const stmt = db.prepare(
       'SELECT row_json FROM limesync_local_rows WHERE table_name = ?'
@@ -195,9 +196,9 @@ export function deleteLocalTableRowsSync(
   const filename = resolveFilename(storageKey, options)
   const file = sqliteFile(filename)
   if (!file.exists) return true
-  let db: Database | null = null
+  let db: OneDatabase | null = null
   try {
-    db = new Database(sqlitePathSync(filename))
+    db = new One.Database(sqlitePathSync(filename))
     db.exec('PRAGMA busy_timeout = 5000')
     db.exec('BEGIN IMMEDIATE')
     try {

@@ -1,7 +1,6 @@
 // the subset of One's platform API that kvStore.one.ts and localPersistence.one.ts read.
 // One is an optional peer that only a One app's native build resolves.
 declare module 'one' {
-  export const platform: string
   export interface AsyncStatement {
     all(...params: unknown[]): Promise<Record<string, unknown>[]>
     run(...params: unknown[]): Promise<unknown>
@@ -18,7 +17,7 @@ declare module 'one' {
     values(params: readonly unknown[]): unknown[][]
     finalize(): void
   }
-  export class Database {
+  class Database {
     constructor(path: string)
     static openAsync(path?: string): Promise<AsyncDatabase>
     close(): void
@@ -26,7 +25,7 @@ declare module 'one' {
     prepare(sql: string): SyncStatement
   }
   type Entry = { readonly uri: string; readonly exists: boolean }
-  export const FileSystem: {
+  interface FileSystem {
     Directory: new (parent: Entry | string, name: string) => Entry & {
       readonly parentDirectory: Entry
       create(options?: { idempotent?: boolean }): void
@@ -34,5 +33,10 @@ declare module 'one' {
     File: new (parent: Entry, name: string) => Entry & { delete(): void }
     Paths: { readonly document: Entry & { readonly parentDirectory: Entry } }
     makeDirectory?(uri: string): Promise<void>
+  }
+  export const One: {
+    platform: string
+    Database: typeof Database
+    FileSystem: FileSystem
   }
 }
