@@ -400,10 +400,15 @@ self.addEventListener('message', (event: MessageEvent<WorkerMessage>) => {
       return
     }
     void host.executor
-      .execute(
-        'test.applicationTransaction',
-        { messageID: message.id },
-        { userID: 'preview-user' }
+      .transaction({ userID: 'preview-user' }, (tx) =>
+        tx.dbTransaction.wrappedTransaction.query('SELECT 1')
+      )
+      .then(() =>
+        host!.executor.execute(
+          'test.applicationTransaction',
+          { messageID: message.id },
+          { userID: 'preview-user' }
+        )
       )
       .then(() =>
         host!.executor.query({ userID: 'preview-user' }, (tx) =>

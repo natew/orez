@@ -263,7 +263,12 @@ class BrowserSyncHostImpl<
   readonly #mutatorSql: BedrockMutatorSql
   readonly #rawExecutor: SyncExecutor<S>
   readonly #retainChanges: string
-  #activeOperation: { id: number; kind: BrowserSyncHostOperation } | null = null
+  #activeOperation: {
+    id: number
+    kind: BrowserSyncHostOperation
+    rowsChanged: boolean
+  } | null = null
+  #notificationPending = false
   // each capture diffs against the previous one, so the IndexedDB commits have
   // to land in capture order. this chain serializes them without holding the
   // operation queue.
@@ -293,39 +298,7 @@ class BrowserSyncHostImpl<
       config.transactionQueryBudget
     )
     const database: ApplicationDatabase = {
-      transaction: async <Value>(
-        work: (tx: ApplicationTransaction) => Value | Promise<Value>
-      ): Promise<Value> => {
-        let applicationWrite = false
-        const tx: ApplicationTransaction = {
-          exec: async (sql, params, metadata) => {
-            if (
-              metadata !== undefined ||
-              (!/^\s*CREATE\s+(?:SCHEMA|TABLE)\b/i.test(sql) &&
-                !/\b_zsync_[A-Za-z0-9_]+\b/.test(sql))
-            ) {
-              applicationWrite = true
-            }
-            return this.#mutatorSql.exec(sql, params, metadata)
-          },
-          query: (sql, params) =>
-            this.#mutatorSql.query(sql, params, () => {
-              applicationWrite = true
-            }),
-          queryAst: (ast, format, queryName) =>
-            this.#mutatorSql.queryAst(ast, format, queryName),
-        }
-        return this.#writeTransaction(
-          () => (applicationWrite ? this.#executorTransactionKind : 'maintenance'),
-          async () => {
-            const value = await work(tx)
-            if (applicationWrite && this.#executorTransactionKind === 'mutation') {
-              await this.#reach('after_app_write_before_sqlite_commit')
-            }
-            return value
-          }
-        )
-      },
+      transaction: (work) => this.#applicationTransaction(work),
       query: (sql, params) => Promise.resolve(this.#directSql.query(sql, params)),
     }
     this.#rawExecutor = createSyncExecutor({
@@ -347,20 +320,15 @@ class BrowserSyncHostImpl<
       },
       execute: (name, args, claims) => {
         this.#assertAccepting()
-        return this.#runQueued('executor-execute', async () => {
-          this.#executorTransactionKind = 'direct'
-          await this.#rawExecutor.execute(name, args, claims)
-          this.#notifyDataChanged()
-        })
+        return this.#runQueued('executor-execute', () =>
+          this.#rawExecutor.execute(name, args, claims)
+        )
       },
       transaction: (claims, work) => {
         this.#assertAccepting()
-        return this.#runQueued('executor-transaction', async () => {
-          this.#executorTransactionKind = 'direct'
-          const value = await this.#rawExecutor.transaction(claims, work)
-          this.#notifyDataChanged()
-          return value
-        })
+        return this.#runQueued('executor-transaction', () =>
+          this.#rawExecutor.transaction(claims, work)
+        )
       },
       query: (claims, work) => {
         this.#assertAccepting()
@@ -521,11 +489,13 @@ class BrowserSyncHostImpl<
     operation: () => Value | Promise<Value>
   ): Promise<Value> {
     return this.#queue.run(kind, async (operationId) => {
-      this.#activeOperation = { id: operationId, kind }
+      const active = { id: operationId, kind, rowsChanged: false }
+      this.#activeOperation = active
       try {
         return await operation()
       } finally {
         this.#activeOperation = null
+        if (active.rowsChanged) this.#scheduleDataChanged()
       }
     })
   }
@@ -627,7 +597,8 @@ class BrowserSyncHostImpl<
       | 'maintenance'
       | 'direct'
       | (() => 'mutation' | 'maintenance' | 'direct'),
-    operation: () => Value | Promise<Value>
+    operation: () => Value | Promise<Value>,
+    rowsChanged?: () => boolean
   ): Promise<Value> {
     this.#assertAvailable()
     this.db.exec('BEGIN')
@@ -649,6 +620,9 @@ class BrowserSyncHostImpl<
     // to code that believes it landed. bootstrap runs once and is cheap.
     if (completedKind !== 'pull' && completedKind !== 'maintenance') {
       await landed
+      if (this.#activeOperation && rowsChanged?.()) {
+        this.#activeOperation.rowsChanged = true
+      }
       return value
     }
     // a pull and a prune promise durability to nobody — a lost pull re-pulls and
@@ -662,6 +636,51 @@ class BrowserSyncHostImpl<
     // operation, so this handler only keeps the rejection from going unhandled.
     void landed.catch(() => {})
     return value
+  }
+
+  #applicationTransaction<Value>(
+    work: (tx: ApplicationTransaction) => Value | Promise<Value>,
+    forceDurable = false
+  ): Promise<Value> {
+    let applicationWrite = false
+    let rowsChanged = false
+    const recordChange = () => {
+      rowsChanged = true
+    }
+    const tx: ApplicationTransaction = {
+      exec: (sql, params, metadata) => {
+        const applicationSql =
+          metadata !== undefined ||
+          (!/^\s*CREATE\s+(?:SCHEMA|TABLE)\b/i.test(sql) &&
+            !/\b_zsync_[A-Za-z0-9_]+\b/.test(sql))
+        applicationWrite ||= applicationSql
+        return this.#mutatorSql.exec(
+          sql,
+          params,
+          metadata,
+          applicationSql && !rowsChanged ? recordChange : undefined
+        )
+      },
+      query: (sql, params) =>
+        this.#mutatorSql.query(sql, params, (changed) => {
+          applicationWrite = true
+          rowsChanged ||= changed
+        }),
+      queryAst: (ast, format, queryName) =>
+        this.#mutatorSql.queryAst(ast, format, queryName),
+    }
+    return this.#writeTransaction(
+      () =>
+        forceDurable || applicationWrite ? this.#executorTransactionKind : 'maintenance',
+      async () => {
+        const value = await work(tx)
+        if (applicationWrite && this.#executorTransactionKind === 'mutation') {
+          await this.#reach('after_app_write_before_sqlite_commit')
+        }
+        return value
+      },
+      () => rowsChanged
+    )
   }
 
   async #auth(request: Request): Promise<{
@@ -700,11 +719,6 @@ class BrowserSyncHostImpl<
         engine_prune(this.#engineDb, this.#retainChanges)
       )
     }
-    const changed = mutationResults.some(
-      (mutation) =>
-        !('error' in mutation.result) || mutation.result.error !== 'alreadyProcessed'
-    )
-    if (changed) this.#notifyDataChanged()
     if (testHooks && mutationResults.length > 0) {
       await this.#reach('after_idb_commit_before_response')
     }
@@ -820,22 +834,34 @@ class BrowserSyncHostImpl<
     metadata?: SqlStatementMetadata
   ): Promise<ExecResult> {
     this.#assertAccepting()
-    return await this.#runQueued('exec', async () => {
-      const result = await this.#writeTransaction('direct', async () => {
-        const writeSet = await beginWriteSetCapture(this.config.schema, this.#mutatorSql)
+    return this.#runQueued('exec', () =>
+      this.#applicationTransaction(async (tx) => {
+        const writeSet = await beginWriteSetCapture(this.config.schema, tx)
         const value = await writeSet.transaction.exec(sql, params, metadata)
         await writeSet.commit()
         return value
-      })
-      this.#notifyDataChanged()
-      return result
-    })
+      }, true)
+    )
   }
 
   subscribe(listener: () => void): () => void {
     this.#assertAccepting()
     this.#listeners.add(listener)
     return () => this.#listeners.delete(listener)
+  }
+
+  #scheduleDataChanged(): void {
+    if (
+      this.#notificationPending ||
+      (!this.config.onDataChanged && !this.#listeners.size)
+    ) {
+      return
+    }
+    this.#notificationPending = true
+    queueMicrotask(() => {
+      this.#notificationPending = false
+      this.#notifyDataChanged()
+    })
   }
 
   #notifyDataChanged(): void {

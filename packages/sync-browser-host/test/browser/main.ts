@@ -1007,6 +1007,10 @@ async function runBrowserHostSpike() {
     ['blob', Uint8Array.from([0, 127, 128, 255])]
   )
   equal(blobInsert, { changes: 1 }, 'direct SQL reports affected rows')
+  await connection.client.exec('SELECT 1')
+  await connection.client.exec(
+    "UPDATE blob_probe SET payload = X'00' WHERE id = 'missing'"
+  )
   const blobRows = await connection.client.query<{ payload: Uint8Array }>(
     'SELECT payload FROM blob_probe WHERE id = ?',
     ['blob']
@@ -1016,8 +1020,8 @@ async function runBrowserHostSpike() {
     [0, 127, 128, 255],
     'Bedrock browser BLOB values cross the worker port'
   )
-  equal(wakes, 2, 'direct SQL wakes the first attached client')
-  equal(secondWakes, 2, 'direct SQL wakes the second attached client')
+  equal(wakes, 1, 'only the direct SQL row write wakes the first attached client')
+  equal(secondWakes, 1, 'only the direct SQL row write wakes the second attached client')
   wakes = 0
   secondWakes = 0
 
@@ -1322,6 +1326,19 @@ async function runBrowserHostSpike() {
       (entry) => entry.op === 'del' && entry.tableName === 'todo'
     ),
     'incremental pull includes delete'
+  )
+
+  const wakesBeforeEmptyUpdate = [wakes, secondWakes]
+  const emptyUpdate = await post(
+    connection.client,
+    '/push',
+    mutation('empty-update', 1, 'todo.rename', { id: 'missing', title: 'unused' })
+  )
+  equal(emptyUpdate.status, 200, 'empty update push status')
+  equal(
+    [wakes, secondWakes],
+    wakesBeforeEmptyUpdate,
+    'a push changing only the mutation ledger does not wake clients'
   )
 
   secondClient.close()

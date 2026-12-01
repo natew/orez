@@ -132,9 +132,18 @@ export class BedrockSyncDb implements JsSyncDb {
 
 /** Synchronous application SQL used only while the host owns the operation. */
 export class BedrockDirectSql implements SyncSql {
+  #totalChangesStatement?: Statement
   private schemaGuard?: <T>(sql: string, run: () => T) => T
 
   constructor(private readonly db: Database) {}
+
+  #totalChanges(): number | bigint {
+    if (!this.#totalChangesStatement) {
+      this.#totalChangesStatement = this.db.prepare('SELECT total_changes()').pluck()
+      enableSafeIntegers(this.#totalChangesStatement)
+    }
+    return this.#totalChangesStatement.get()
+  }
 
   setSchemaGuard(guard: <T>(sql: string, run: () => T) => T): void {
     this.schemaGuard = guard
@@ -143,12 +152,17 @@ export class BedrockDirectSql implements SyncSql {
   exec(
     sql: string,
     params: readonly unknown[] = [],
-    _metadata?: SqlStatementMetadata
+    _metadata?: SqlStatementMetadata,
+    onChange?: () => void
   ): SQLiteExecResult {
     assertConsumerSql(sql)
-    return this.schemaGuard
-      ? this.schemaGuard(sql, () => this.execRaw(sql, params))
-      : this.execRaw(sql, params)
+    const run = () => {
+      const before = onChange && this.#totalChanges()
+      const result = this.execRaw(sql, params)
+      if (onChange && before !== this.#totalChanges()) onChange()
+      return result
+    }
+    return this.schemaGuard ? this.schemaGuard(sql, run) : run()
   }
 
   private execRaw(sql: string, params: readonly unknown[]): SQLiteExecResult {
@@ -176,15 +190,17 @@ export class BedrockDirectSql implements SyncSql {
   query<Row extends Record<string, unknown> = Record<string, unknown>>(
     sql: string,
     params: readonly unknown[] = [],
-    onWrite?: () => void
+    onWrite?: (rowsChanged: boolean) => void
   ): Row[] {
     assertConsumerSql(sql)
     const run = () => {
       const statement = this.db.prepare(sql)
       try {
         enableSafeIntegers(statement)
+        const trackWrite = onWrite && !statement.readonly
+        const before = trackWrite && this.#totalChanges()
         const rows = statement.all([...params]) as Row[]
-        if (onWrite && !statement.readonly) onWrite()
+        if (trackWrite) onWrite(before !== this.#totalChanges())
         return rows
       } finally {
         statement.finalize()
@@ -207,15 +223,16 @@ export class BedrockMutatorSql implements ApplicationTransaction {
   async exec(
     sql: string,
     params: readonly unknown[] = [],
-    metadata?: SqlStatementMetadata
+    metadata?: SqlStatementMetadata,
+    onChange?: () => void
   ): Promise<SQLiteExecResult> {
-    return this.direct.exec(sql, params, metadata)
+    return this.direct.exec(sql, params, metadata, onChange)
   }
 
   async query<Row extends Record<string, unknown> = Record<string, unknown>>(
     sql: string,
     params: readonly unknown[] = [],
-    onWrite?: () => void
+    onWrite?: (rowsChanged: boolean) => void
   ): Promise<Row[]> {
     return this.direct.query<Row>(sql, params, onWrite)
   }
