@@ -175,25 +175,22 @@ export class BedrockDirectSql implements SyncSql {
 
   query<Row extends Record<string, unknown> = Record<string, unknown>>(
     sql: string,
-    params: readonly unknown[] = []
+    params: readonly unknown[] = [],
+    onWrite?: () => void
   ): Row[] {
     assertConsumerSql(sql)
-    return this.schemaGuard
-      ? this.schemaGuard(sql, () => this.queryRaw<Row>(sql, params))
-      : this.queryRaw<Row>(sql, params)
-  }
-
-  private queryRaw<Row extends Record<string, unknown>>(
-    sql: string,
-    params: readonly unknown[]
-  ): Row[] {
-    const statement = this.db.prepare(sql)
-    try {
-      enableSafeIntegers(statement)
-      return statement.all([...params]) as Row[]
-    } finally {
-      statement.finalize()
+    const run = () => {
+      const statement = this.db.prepare(sql)
+      try {
+        enableSafeIntegers(statement)
+        const rows = statement.all([...params]) as Row[]
+        if (onWrite && !statement.readonly) onWrite()
+        return rows
+      } finally {
+        statement.finalize()
+      }
     }
+    return this.schemaGuard ? this.schemaGuard(sql, run) : run()
   }
 }
 
@@ -217,9 +214,10 @@ export class BedrockMutatorSql implements ApplicationTransaction {
 
   async query<Row extends Record<string, unknown> = Record<string, unknown>>(
     sql: string,
-    params: readonly unknown[] = []
+    params: readonly unknown[] = [],
+    onWrite?: () => void
   ): Promise<Row[]> {
-    return this.direct.query<Row>(sql, params)
+    return this.direct.query<Row>(sql, params, onWrite)
   }
 
   async queryAst<Result = unknown>(

@@ -308,7 +308,10 @@ class BrowserSyncHostImpl<
             }
             return this.#mutatorSql.exec(sql, params, metadata)
           },
-          query: (sql, params) => this.#mutatorSql.query(sql, params),
+          query: (sql, params) =>
+            this.#mutatorSql.query(sql, params, () => {
+              applicationWrite = true
+            }),
           queryAst: (ast, format, queryName) =>
             this.#mutatorSql.queryAst(ast, format, queryName),
         }

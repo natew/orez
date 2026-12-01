@@ -791,14 +791,13 @@ async function runCheckpointDecouplingCase() {
   const readBehindPullMs = performance.now() - readStartedAt
   equal((await pull).status, 200, 'decoupling pull status')
 
-  // a push is acked to its client as durable, so it still waits for its snapshot
+  // a push through a query with returning still waits for its durable snapshot
   const pushStartedAt = performance.now()
   const push = await post(
     connection.client,
     '/push',
-    mutation('decoupling-push', 1, 'todo.create', {
+    mutation('decoupling-push', 1, 'test.rawQueryWrite', {
       id: 'decoupling-push',
-      title: 'push',
     })
   )
   const pushMs = performance.now() - pushStartedAt
@@ -810,7 +809,7 @@ async function runCheckpointDecouplingCase() {
   )
   assert(
     pushMs >= slowMs,
-    `a push must still wait for its own snapshot commit (returned after ${pushMs.toFixed(0)}ms of a ${slowMs}ms commit)`
+    `a push using returning must wait for its own snapshot commit (returned after ${pushMs.toFixed(0)}ms of a ${slowMs}ms commit)`
   )
 
   // captures pile up ahead of their commits here. every one of them copied the
