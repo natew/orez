@@ -645,15 +645,19 @@ class BrowserSyncHostImpl<
     let applicationWrite = false
     let rowsChanged = false
     const recordChange = () => {
+      applicationWrite = true
       rowsChanged = true
     }
     const tx: ApplicationTransaction = {
       exec: (sql, params, metadata) => {
         const applicationSql =
           metadata !== undefined ||
-          (!/^\s*CREATE\s+(?:SCHEMA|TABLE)\b/i.test(sql) &&
-            !/\b_zsync_[A-Za-z0-9_]+\b/.test(sql))
-        applicationWrite ||= applicationSql
+          !/^\s*(?:CREATE TABLE(?: IF NOT EXISTS)?|INSERT(?: OR IGNORE)? INTO|UPDATE|DELETE FROM)\s+"?_zsync_\w+\b/i.test(
+            sql
+          )
+        applicationWrite ||=
+          applicationSql &&
+          (metadata !== undefined || !/^\s*CREATE\s+(?:SCHEMA|TABLE)\b/i.test(sql))
         return this.#mutatorSql.exec(
           sql,
           params,

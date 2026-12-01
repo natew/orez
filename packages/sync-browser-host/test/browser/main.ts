@@ -1022,6 +1022,15 @@ async function runBrowserHostSpike() {
   )
   equal(wakes, 1, 'only the direct SQL row write wakes the first attached client')
   equal(secondWakes, 1, 'only the direct SQL row write wakes the second attached client')
+  await connection.client.exec(
+    "CREATE TABLE script_probe (value TEXT); INSERT INTO script_probe VALUES ('_zsync_literal')"
+  )
+  equal(
+    await secondClient.query('SELECT value FROM script_probe'),
+    [{ value: '_zsync_literal' }],
+    'mixed SQL commits its row'
+  )
+  equal([wakes, secondWakes], [2, 2], 'a row written after DDL wakes both clients')
   wakes = 0
   secondWakes = 0
 
