@@ -1,4 +1,8 @@
-export function addAppRegistryModules(files: Record<string, string>, source?: string) {
+export function addAppRegistryModules(
+  files: Record<string, string>,
+  source?: string,
+  registerOneApp = !!source
+) {
   if (source) {
     files['schema.ts'] =
       `import { createClientSchema, createSchema, extractLocalSchema } from "limesync/zero"
@@ -24,10 +28,17 @@ export { instances } from './instances'
   const validators = files['syncedMutations.ts']
     ? 'import { mutationValidators } from "./syncedMutations"\n'
     : 'const mutationValidators = {}\n'
-  files['app-server.ts'] = `import { schema } from './schema'
+  const registrationImports =
+    source && registerOneApp
+      ? `import { registerDataServerApp } from 'limesync/data/server'\nimport { schema as sourceSchema } from ${JSON.stringify(source)}\n`
+      : ''
+  const registration = registrationImports
+    ? 'registerDataServerApp({ app, sourceSchema })\n'
+    : ''
+  files['app-server.ts'] = `${registrationImports}import { schema } from './schema'
 import { models } from './models'
 import { queries } from './syncedQueries'
 ${validators}export const app = { schema, models, queries, mutationValidators }
-export { queries, mutationValidators }
+${registration}export { queries, mutationValidators }
 `
 }

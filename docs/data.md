@@ -44,6 +44,12 @@ Pass the app's `authData(request)` function, namespace executor and wake secret.
 If an embedded host already serves the sync endpoints, use its origin on
 the provider.
 
+For a One app that delegates its API to a package, pass `{ serverRoutes: true }`
+to `limesync()`. The plugin loads the generated server app with each `+api`
+route. The package can call `getDataServerApp()` from `limesync/data/server`
+during a request to read `{ app, sourceSchema }`. Hosts that evaluate the modules
+themselves boot the registry by evaluating `limesync:app/server` first.
+
 ## local tables (device and memory)
 
 Declare local-only tables right beside synced tables in `data/schema.ts` using

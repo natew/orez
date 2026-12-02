@@ -3,6 +3,7 @@ import { createBuilder, getQuery, mustGetQuery } from '../zero/zero.js'
 import { createPermissions } from './createPermissions.js'
 import { createAsyncContext, setupAsyncLocalStorage } from './helpers/asyncContext.js'
 import { createMutators } from './helpers/createMutators.js'
+import { globalValue } from './helpers/globalValue.js'
 import { getScopedAuthData, runWithAuthScope } from './helpers/mutatorContext.js'
 import { runWithQueryContext, runWithSyncQueryContext } from './helpers/queryContext.js'
 import { getMutationsPermissions } from './modelRegistry.js'
@@ -19,6 +20,7 @@ import type {
   Schema as ZeroSchema,
   ServerTransaction as RocicorpServerTransaction,
 } from '../zero/zero.js'
+import type { OneDataSchema } from './one-schema.js'
 import type {
   AdminRoleMode,
   AsyncActionEnvelope,
@@ -33,6 +35,39 @@ import type { ArgSchema } from './validate.js'
 // a host that runs these bindings off node supplies its own AsyncLocalStorage;
 // without one, every server mutator's authData and ambient context are null.
 export { setupAsyncLocalStorage }
+
+export type DataServerApp<S extends ZeroSchema, M extends GenericModels> = {
+  schema: S
+  models: M
+  queries: AnyQueryRegistry
+  mutationValidators: Record<string, Record<string, ArgSchema>>
+}
+
+export type DataServerRegistration = {
+  app: DataServerApp<ZeroSchema, GenericModels>
+  sourceSchema: OneDataSchema
+}
+
+function dataServerRegistration() {
+  return globalValue<{ current?: DataServerRegistration }>(
+    'limesync.data:app-server',
+    () => ({})
+  )
+}
+
+/** Records the generated One data app for packages in this server runtime. */
+export function registerDataServerApp(registration: DataServerRegistration): void {
+  dataServerRegistration().current = registration
+}
+
+/** Reads the app registered by the generated server module. */
+export function getDataServerApp(): DataServerRegistration {
+  const { current } = dataServerRegistration()
+  if (!current) {
+    throw new Error('[limesync] the One data server app has not been registered')
+  }
+  return current
+}
 
 export type JsonPrimitive = string | number | boolean | null
 export type JsonValue =

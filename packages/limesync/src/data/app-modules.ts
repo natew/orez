@@ -13,6 +13,8 @@ export type DataAppOptions = {
   dir?: string
   schema?: string
   tsconfig?: string
+  /** Load the generated server app when a +api route is evaluated. */
+  serverRoutes?: boolean
 }
 
 export async function generateAppModules(root: string, options: DataAppOptions) {
@@ -20,17 +22,14 @@ export async function generateAppModules(root: string, options: DataAppOptions) 
   const tsconfig = options.tsconfig && resolve(root, options.tsconfig)
   const schema = resolve(root, options.schema ?? resolve(dir, 'schema.ts'))
   const hasSchema = statSync(schema, { throwIfNoEntry: false })?.isFile()
-  const generated = await generateModules({
-    dir,
-    tsconfig,
-    oneSchema:
-      hasSchema && /\bfrom\s*['"]one\/data['"]/.test(await readFile(schema, 'utf8'))
-        ? schema
-        : undefined,
-  })
+  const oneSchema =
+    hasSchema && /\bfrom\s*['"]one\/data['"]/.test(await readFile(schema, 'utf8'))
+      ? schema
+      : undefined
+  const generated = await generateModules({ dir, tsconfig, oneSchema })
   const { files, watchFiles, sourceRoots, explicitInputs } = generated
   if (hasSchema) {
-    addAppRegistryModules(files, schema)
+    addAppRegistryModules(files, schema, !!oneSchema)
     watchFiles.push(schema)
   } else if (options.schema || !files['schema.ts']) {
     throw new Error(`missing limesync schema: ${schema}`)

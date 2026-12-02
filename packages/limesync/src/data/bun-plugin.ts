@@ -1,5 +1,6 @@
 import { readdirSync, statSync } from 'node:fs'
-import { resolve, sep } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import { relative, resolve, sep } from 'node:path'
 
 import {
   generateAppModules,
@@ -54,6 +55,22 @@ export function limesync(options: DataAppOptions = {}): BunPlugin {
           pending = undefined
         })
         return pending
+      }
+
+      if (options.serverRoutes) {
+        onLoad(
+          { filter: /\+api(?:\.[\w-]+)?\.[cm]?[jt]sx?$/ },
+          async ({ path, loader }) => {
+            const projectPath = relative(root, path).split(sep)
+            if (projectPath[0] === '..' || projectPath.includes('node_modules')) return
+            const contents = await readFile(path, 'utf8')
+            return {
+              contents: `${contents}\nimport 'limesync:app/server'\n`,
+              loader,
+              watchFiles: [path],
+            }
+          }
+        )
       }
 
       onResolve(
