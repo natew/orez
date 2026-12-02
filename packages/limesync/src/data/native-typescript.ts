@@ -35,7 +35,7 @@ async function closeCompiler(session: CompilerSession) {
     if (session.paths.size > 0) {
       const snapshot = await session.api.updateSnapshot({
         ...(session.tsconfig
-          ? { closeProjects: [session.tsconfig] }
+          ? { closeProjects: [session.tsconfig], closeFiles: [...session.paths] }
           : { closeFiles: [...session.paths] }),
       })
       await snapshot.dispose()
@@ -45,7 +45,12 @@ async function closeCompiler(session: CompilerSession) {
   }
 }
 
-async function acquireCompiler(root: string, sourcePaths: string[], tsconfig?: string) {
+async function acquireCompiler(
+  root: string,
+  sourcePaths: string[],
+  tsconfig?: string,
+  additionalSources: string[] = []
+) {
   const previousTurn = compilerTurn
   let releaseTurn = () => {}
   compilerTurn = new Promise<void>((resolveTurn) => {
@@ -74,14 +79,18 @@ async function acquireCompiler(root: string, sourcePaths: string[], tsconfig?: s
   compiler.paths = nextPaths
   if (previousPaths.size > 0) {
     const closedSnapshot = await compiler.api.updateSnapshot({
-      ...(tsconfig ? { closeProjects: [tsconfig] } : { closeFiles: [...previousPaths] }),
+      ...(tsconfig
+        ? { closeProjects: [tsconfig], closeFiles: [...previousPaths] }
+        : { closeFiles: [...previousPaths] }),
       fileChanges: { invalidateAll: true },
     })
     await closedSnapshot.dispose()
     compiler.api.clearSourceFileCache()
   }
   const snapshot = await compiler.api.updateSnapshot({
-    ...(tsconfig ? { openProjects: [tsconfig] } : { openFiles: sourcePaths }),
+    ...(tsconfig
+      ? { openProjects: [tsconfig], openFiles: additionalSources }
+      : { openFiles: sourcePaths }),
     fileChanges: { invalidateAll: true },
   })
   compiler.api.clearSourceFileCache()
@@ -135,23 +144,32 @@ export function collectTypeScriptSourcePaths(roots: string[]): string[] {
 export async function createNativeTypeScriptProject(
   root: string,
   sourcePaths: string[],
-  options: { deferSources?: boolean; tsconfig?: string } = {}
+  options: {
+    deferSources?: boolean
+    tsconfig?: string
+    additionalSources?: string[]
+  } = {}
 ): Promise<NativeTypeScriptProject> {
   if (sourcePaths.length === 0) {
     throw new Error(`[limesync] no TypeScript source files found under ${root}`)
   }
 
+  const additionalSources = [...new Set(options.additionalSources)].filter(
+    (path) => !sourcePaths.includes(path)
+  )
+  const allPaths = [...sourcePaths, ...additionalSources]
   const { session, snapshot, releaseTurn } = await acquireCompiler(
     root,
-    sourcePaths,
-    options.tsconfig
+    allPaths,
+    options.tsconfig,
+    additionalSources
   )
   const sources = new Map<string, SourceFile>()
   const projectsByFile = new Map<string, Project>()
   const parseErrors = new Set<string>()
 
   const loadSources = async () => {
-    for (const path of sourcePaths) {
+    for (const path of allPaths) {
       if (sources.has(path)) continue
       const project = projectsByFile.get(path)
       if (!project) throw new Error(`[limesync] TypeScript did not open ${path}`)
@@ -183,9 +201,12 @@ export async function createNativeTypeScriptProject(
       }
     }
     for (const path of sourcePaths) {
-      const project = options.tsconfig
-        ? scopedProject
-        : await snapshot.getDefaultProjectForFile(path)
+      const project = scopedProject ?? (await snapshot.getDefaultProjectForFile(path))
+      if (!project) throw new Error(`[limesync] TypeScript did not open ${path}`)
+      projectsByFile.set(path, project)
+    }
+    for (const path of additionalSources) {
+      const project = await snapshot.getDefaultProjectForFile(path)
       if (!project) throw new Error(`[limesync] TypeScript did not open ${path}`)
       projectsByFile.set(path, project)
     }

@@ -340,6 +340,23 @@ export function parseTypeString(type: string): string | null {
 // these take already-parsed data and return the exact file contents the
 // generator should write. they are pure strings-in/strings-out.
 
+export function packageNamespaceName(specifier: string): string {
+  const parts = specifier.replace(/^@[^/]+\//, '').split('/')
+  const name = parts.at(-1)
+  if (
+    parts.length < 2 ||
+    !parts.every((part) => /^[a-zA-Z0-9_$-]+$/.test(part)) ||
+    !/^(?:@[a-zA-Z0-9_-]+\/)?[a-zA-Z0-9_-]+\//.test(specifier) ||
+    !name ||
+    !/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(name)
+  ) {
+    throw new Error(
+      `[limesync] invalid package namespace '${specifier}'; use a package subpath ending in a TypeScript identifier`
+    )
+  }
+  return name
+}
+
 export type GeneratedModule = { name: string; importPath: string }
 
 export type GeneratedInstance = {

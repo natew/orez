@@ -28,6 +28,7 @@ import {
   generateTypesFile,
   parseColumnType,
   parseTypeString,
+  packageNamespaceName,
   renderDrizzleSchemaInputModule,
   renderDrizzleZeroSqliteSchemaModule,
 } from './generate-helpers.js'
@@ -107,7 +108,8 @@ export type LiteDataConfig = {
   instances: Record<
     string,
     {
-      dir?: string
+      dir?: string | false
+      include?: readonly string[]
       scope?: string
       supportTables?: string[]
     }
@@ -151,6 +153,8 @@ export type LiteGenerateOptions = {
   // explicit data.config.ts path. auto-discovered in `dir` when omitted.
   config?: string
   oneSchema?: string
+  /** Source text by package namespace specifier, supplied by the host resolver. */
+  namespaceSources?: Readonly<Record<string, string>>
   parse: LiteParseFn
 }
 
@@ -236,11 +240,13 @@ type LiteNamespace = {
   queryPath: string | null
   modelPath: string | null
   aggregatePath: string | null
+  specifier?: string
 }
 
 type LiteInstance = {
   name: string
-  dir: string
+  dir: string | null
+  include: readonly string[]
   scope: string | null
   declaredSupportTables: string[]
   namespaces: LiteNamespace[]
@@ -250,7 +256,8 @@ function discoverLiteLayout(
   files: Record<string, string>,
   baseDir: string,
   parse: LiteParseFn,
-  explicitConfigPath?: string
+  explicitConfigPath?: string,
+  namespaceSources?: Readonly<Record<string, string>>
 ) {
   const paths = Object.keys(files)
   const configPath = resolvePath(explicitConfigPath ?? `${baseDir}/data.config.ts`)
@@ -276,7 +283,7 @@ function discoverLiteLayout(
 
   const instances: LiteInstance[] = config
     ? Object.entries(config.instances).map(([name, options]) => {
-        if (options.dir?.startsWith('/')) {
+        if (typeof options.dir === 'string' && options.dir.startsWith('/')) {
           throw new Error(
             `[limesync] instance '${name}' dir must be relative to ${configPath}`
           )
@@ -291,7 +298,11 @@ function discoverLiteLayout(
         }
         return {
           name,
-          dir: resolvePath(`${parentDir(configPath)}/${options.dir ?? name}`),
+          dir:
+            options.dir === false
+              ? null
+              : resolvePath(`${parentDir(configPath)}/${options.dir ?? name}`),
+          include: options.include ?? [],
           scope: options.scope ?? null,
           declaredSupportTables: [...(options.supportTables ?? [])],
           namespaces: [],
@@ -301,6 +312,7 @@ function discoverLiteLayout(
         {
           name: 'default',
           dir: baseDir,
+          include: [],
           scope: null,
           declaredSupportTables: [],
           namespaces: [],
@@ -310,7 +322,16 @@ function discoverLiteLayout(
     throw new Error(`[limesync] ${configPath} must declare at least one instance`)
   }
   for (const instance of instances) {
-    if (!paths.some((path) => isWithin(instance.dir, path))) {
+    const { dir } = instance
+    if (!dir) {
+      if (!instance.include.length) {
+        throw new Error(
+          `[limesync] instance '${instance.name}' requires a directory or package namespaces`
+        )
+      }
+      continue
+    }
+    if (!paths.some((path) => isWithin(dir, path))) {
       throw new Error(
         `[limesync] instance '${instance.name}' directory does not exist: ${instance.dir}`
       )
@@ -324,8 +345,9 @@ function discoverLiteLayout(
       )
     }
   }
-  const instanceDirs = new Set(instances.map((instance) => instance.dir))
-  const sourceRoots = [baseDir, ...instances.map((instance) => instance.dir)]
+  const directories = instances.flatMap(({ dir }) => (dir ? [dir] : []))
+  const instanceDirs = new Set(directories)
+  const sourceRoots = [baseDir, ...directories]
   const remnant = paths.find(
     (path) =>
       baseName(path) === 'instance.ts' && sourceRoots.some((root) => isWithin(root, path))
@@ -336,10 +358,10 @@ function discoverLiteLayout(
     )
   }
 
-  const parseDataFile = (path: string): LiteParsedFile | null => {
+  const parseDataFile = (path: string, source = files[path]!): LiteParsedFile | null => {
     let parsed: LiteParsedFile
     try {
-      parsed = parse(files[path]!, path)
+      parsed = parse(source, path)
     } catch {
       console.warn(
         `[limesync] ignoring ${path.slice(baseDir.lastIndexOf('/') + 1)}: no recognized data exports`
@@ -354,20 +376,22 @@ function discoverLiteLayout(
     }
     return parsed
   }
-  const hasDataExport = (source: string, parsed: LiteParsedFile) =>
-    parsed.queries.length > 0 ||
+  const hasModelExport = (source: string, parsed: LiteParsedFile) =>
     parsed.mutations.length > 0 ||
-    (parsed.tables?.length ?? 0) > 0 ||
     /export\s+const\s+(?:mutate|schema|where)\s*=\s*(?:mutations|serverWhere|table)\s*\(/.test(
       source
     )
+  const hasDataExport = (source: string, parsed: LiteParsedFile) =>
+    parsed.queries.length > 0 ||
+    hasModelExport(source, parsed) ||
+    (parsed.tables?.length ?? 0) > 0
 
   if (config) {
     for (const path of paths) {
       if (
         path === configPath ||
         !isWithin(baseDir, path) ||
-        instances.some((instance) => isWithin(instance.dir, path)) ||
+        directories.some((dir) => isWithin(dir, path)) ||
         isWithin(`${baseDir}/generated`, path) ||
         !path.endsWith('.ts') ||
         path.endsWith('.d.ts') ||
@@ -386,7 +410,37 @@ function discoverLiteLayout(
     }
   }
 
+  const packageFiles: Record<string, string> = {}
   for (const instance of instances) {
+    for (const specifier of instance.include) {
+      const name = packageNamespaceName(specifier)
+      const source =
+        namespaceSources && Object.hasOwn(namespaceSources, specifier)
+          ? namespaceSources[specifier]
+          : undefined
+      if (source === undefined) {
+        throw new Error(
+          `[limesync] cannot resolve package namespace '${specifier}' from ${configPath}`
+        )
+      }
+      const path = `/node_modules/${specifier}.ts`
+      const parsed = parseDataFile(path, source)
+      const model = parsed && hasModelExport(source, parsed)
+      if (!parsed || (!model && parsed.queries.length === 0)) {
+        throw new Error(`[limesync] package namespace '${specifier}' has no data exports`)
+      }
+      packageFiles[path] = source
+      instance.namespaces.push({
+        name,
+        instance: instance.name,
+        queryPath: path,
+        modelPath: model ? path : null,
+        aggregatePath: null,
+        specifier,
+      })
+    }
+
+    if (!instance.dir) continue
     const directFiles = listDirectTsFiles(files, instance.dir).filter(
       (path) => baseName(path) !== 'data.config.ts'
     )
@@ -449,18 +503,26 @@ function discoverLiteLayout(
     }
     owners.set(namespace.name, namespace.instance)
   }
-  return instances
+  return { instances, sourceRoots, packageFiles }
 }
 
 // main entry point
 
 export function generateLite(opts: LiteGenerateOptions): LiteGenerateResult {
-  const { files, parse } = opts
+  const { parse } = opts
   const baseDir = resolvePath(stripTrailingSlash(opts.dir))
-  const layoutFiles = opts.oneSchema ? { ...files } : files
+  const layoutFiles = opts.oneSchema ? { ...opts.files } : opts.files
   if (opts.oneSchema) delete layoutFiles[opts.oneSchema]
-  const instances = discoverLiteLayout(layoutFiles, baseDir, parse, opts.config)
-  const sourceRoots = [baseDir, ...instances.map((instance) => instance.dir)]
+  const { instances, sourceRoots, packageFiles } = discoverLiteLayout(
+    layoutFiles,
+    baseDir,
+    parse,
+    opts.config,
+    opts.namespaceSources
+  )
+  const files = { ...opts.files, ...packageFiles }
+  const importPath = (path: string, namespace: LiteNamespace) =>
+    namespace.specifier ?? `../${relativePath(baseDir, path).replace(/\.ts$/, '')}`
   const namespaces = instances.flatMap((instance) => instance.namespaces)
   const modelNamespaces = namespaces.filter(
     (namespace): namespace is LiteNamespace & { modelPath: string } =>
@@ -480,6 +542,7 @@ export function generateLite(opts: LiteGenerateOptions): LiteGenerateResult {
   const relations = new Map<string, Map<string, string>>()
   const drizzleRelations: LiteRelationInfo[] = []
   const tableColumns = new Map<string, Set<string>>()
+  const localTables = new Set<string>()
   const metadata = opts.oneSchema
     ? [opts.oneSchema]
     : Object.keys(files).filter(
@@ -487,8 +550,11 @@ export function generateLite(opts: LiteGenerateOptions): LiteGenerateResult {
           path.endsWith('/relations.ts') ||
           /\/database\/(?:schema[^/]*|zeroSchemaInput)\.ts$/.test(path)
       )
-  for (const path of metadata) {
+  for (const path of [...metadata, ...Object.keys(packageFiles)]) {
     const parsed = parse(files[path]!, path)
+    if (opts.oneSchema) {
+      for (const table of parsed.localTables ?? []) localTables.add(table)
+    }
     if (opts.oneSchema && parsed.parseError) throw new Error(parsed.parseError)
     for (const relation of parsed.relations ?? []) {
       const tableRelations = relations.get(relation.sourceTable) ?? new Map()
@@ -628,7 +694,7 @@ export function generateLite(opts: LiteGenerateOptions): LiteGenerateResult {
           params: 'void',
           validatorCode: '',
           sourceFile: fileBaseName,
-          importPath: `../${relativePath(baseDir, filePath).replace(/\.ts$/, '')}`,
+          importPath: importPath(filePath, namespace),
         })
         continue
       }
@@ -652,7 +718,7 @@ export function generateLite(opts: LiteGenerateOptions): LiteGenerateResult {
         params: paramType,
         validatorCode: validatorCode ?? 'v.unknown()',
         sourceFile: fileBaseName,
-        importPath: `../${relativePath(baseDir, filePath).replace(/\.ts$/, '')}`,
+        importPath: importPath(filePath, namespace),
       })
     }
   }
@@ -667,13 +733,6 @@ export function generateLite(opts: LiteGenerateOptions): LiteGenerateResult {
       )
     }
     owners.set(table, namespace.instance)
-  }
-  const localTables = new Set<string>()
-  if (opts.oneSchema && files[opts.oneSchema]) {
-    try {
-      const parsedSchema = parse(files[opts.oneSchema]!, opts.oneSchema)
-      for (const t of parsedSchema.localTables ?? []) localTables.add(t)
-    } catch {}
   }
   const localQueryKeys = new Set<string>()
 
@@ -790,6 +849,11 @@ export function generateLite(opts: LiteGenerateOptions): LiteGenerateResult {
           }
         }
         for (const specifier of parsed.imports ?? []) {
+          const packageDependency = `/node_modules/${specifier}.ts`
+          if (Object.hasOwn(packageFiles, packageDependency)) {
+            scan(packageDependency)
+            continue
+          }
           const unresolved = specifier.startsWith('~/data/')
             ? `${baseDir}/${specifier.slice('~/data/'.length)}`
             : specifier.startsWith('.')
@@ -819,7 +883,7 @@ export function generateLite(opts: LiteGenerateOptions): LiteGenerateResult {
   out['models.ts'] = generateModelsFile(
     modelNamespaces.map((namespace) => ({
       name: namespace.name,
-      importPath: `../${relativePath(baseDir, namespace.modelPath).replace(/\.ts$/, '')}`,
+      importPath: importPath(namespace.modelPath, namespace),
     }))
   )
   if (modelNamesWithSchema.length > 0) {
@@ -829,7 +893,7 @@ export function generateLite(opts: LiteGenerateOptions): LiteGenerateResult {
         .filter((namespace) => modelNamesWithSchema.includes(namespace.name))
         .map((namespace) => ({
           name: namespace.name,
-          importPath: `../${relativePath(baseDir, namespace.modelPath).replace(/\.ts$/, '')}`,
+          importPath: importPath(namespace.modelPath, namespace),
         }))
     )
   }

@@ -1,7 +1,11 @@
-import { existsSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { basename, dirname, relative, resolve, sep } from 'node:path'
 
+import { parse } from '@babel/parser'
 import * as ts from 'typescript/unstable/ast'
+
+import { packageNamespaceName } from './generate-helpers.js'
 
 import type { NativeTypeScriptProject } from './native-typescript.js'
 
@@ -13,11 +17,12 @@ export type DataNamespace = {
   aggregatePath: string | null
   table: string | null
   sourcePaths: string[]
+  specifier?: string
 }
 
 export type DataInstance = {
   name: string
-  dir: string
+  dir: string | null
   scope: string | null
   namespaces: DataNamespace[]
   tables: string[]
@@ -49,12 +54,17 @@ const isWithin = (root: string, path: string) => {
   return child === '' || (child !== '..' && !child.startsWith(`..${sep}`))
 }
 
+type PackageNamespace = { name: string; specifier: string; path: string }
+
 type ParsedInstanceConfig = {
   name: string
-  dir: string
+  dir: string | null
   scope: string | null
   supportTables: string[]
+  includes: PackageNamespace[]
 }
+
+type ParsedDataConfig = { path: string; instances: ParsedInstanceConfig[] }
 
 function propertyName(name: ts.PropertyName): string | null {
   if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)) {
@@ -63,12 +73,13 @@ function propertyName(name: ts.PropertyName): string | null {
   return null
 }
 
-function readDataConfig(
-  project: NativeTypeScriptProject,
+type ConfigStatement = ReturnType<typeof parse>['program']['body'][number]
+
+export function readDataConfig(
   baseDir: string,
-  configPath: string | undefined
-): { path: string; instances: ParsedInstanceConfig[] } | null {
-  const path = configPath ? resolve(configPath) : resolve(baseDir, 'data.config.ts')
+  configPath?: string
+): ParsedDataConfig | null {
+  const path = resolve(configPath ?? resolve(baseDir, 'data.config.ts'))
   if (!existsSync(path)) {
     if (configPath) throw new Error(`[limesync] config file does not exist: ${path}`)
     return null
@@ -76,136 +87,142 @@ function readDataConfig(
   if (dirname(path) !== baseDir) {
     throw new Error(`[limesync] ${path} must be at the data root ${baseDir}`)
   }
-  const source = project.sourceFile(path)
-  if (project.hasParseErrors(path)) throw new Error(`[limesync] unable to parse ${path}`)
-
-  let config: ts.ObjectLiteralExpression | null = null
-  for (const statement of source.statements) {
-    if (!ts.isExportAssignment(statement) || statement.isExportEquals) continue
-    const call = statement.expression
-    if (
-      !ts.isCallExpression(call) ||
-      call.expression.getText(source) !== 'defineConfig'
-    ) {
-      continue
-    }
-    const value = call.arguments[0]
-    if (value && ts.isObjectLiteralExpression(value)) config = value
+  let body: ConfigStatement[]
+  try {
+    body = parse(readFileSync(path, 'utf8'), {
+      plugins: ['typescript'],
+      sourceType: 'module',
+    }).program.body
+  } catch (cause) {
+    throw new Error(`[limesync] unable to parse ${path}`, { cause })
   }
+  const declared = body.find((statement) => statement.type === 'ExportDefaultDeclaration')
+  const call = declared?.declaration
+  const config =
+    call?.type === 'CallExpression' &&
+    call.callee.type === 'Identifier' &&
+    call.callee.name === 'defineConfig' &&
+    call.arguments[0]?.type === 'ObjectExpression'
+      ? call.arguments[0]
+      : null
   if (!config) {
     throw new Error(
       `[limesync] ${path} must default export defineConfig({ instances: { ... } })`
     )
   }
-
-  const rootOptions = new Map<string, ts.Expression>()
-  for (const option of config.properties) {
-    if (!ts.isPropertyAssignment(option)) {
-      throw new Error(`[limesync] ${path} options must use explicit property assignments`)
+  type ConfigObject = NonNullable<typeof config>
+  type Property = ConfigObject['properties'][number]
+  type Value = Extract<Property, { type: 'ObjectProperty' }>['value']
+  function properties(object: ConfigObject, description: string) {
+    const values = new Map<string, Value>()
+    for (const property of object.properties) {
+      if (property.type !== 'ObjectProperty' || property.shorthand || property.computed) {
+        throw new Error(
+          `[limesync] ${description} must use explicit property assignments`
+        )
+      }
+      const { key } = property
+      const name =
+        key.type === 'Identifier'
+          ? key.name
+          : key.type === 'StringLiteral' || key.type === 'NumericLiteral'
+            ? String(key.value)
+            : null
+      if (!name)
+        throw new Error(`[limesync] ${description} has an unsupported option name`)
+      if (values.has(name))
+        throw new Error(`[limesync] ${description} repeats option '${name}'`)
+      values.set(name, property.value)
     }
-    const name = propertyName(option.name)
-    if (!name) throw new Error(`[limesync] ${path} has an unsupported option name`)
-    if (rootOptions.has(name))
-      throw new Error(`[limesync] ${path} repeats option '${name}'`)
-    rootOptions.set(name, option.initializer)
+    return values
   }
+
+  const rootOptions = properties(config, path)
   for (const name of rootOptions.keys()) {
     if (name !== 'instances')
       throw new Error(`[limesync] ${path} has unknown option '${name}'`)
   }
   const instancesNode = rootOptions.get('instances')
-  if (!instancesNode || !ts.isObjectLiteralExpression(instancesNode)) {
+  if (instancesNode?.type !== 'ObjectExpression' || !instancesNode.properties.length) {
     throw new Error(`[limesync] ${path} must declare a non-empty instances object`)
   }
 
+  const require = createRequire(path)
   const instances: ParsedInstanceConfig[] = []
-  for (const property of instancesNode.properties) {
-    if (!ts.isPropertyAssignment(property)) {
-      throw new Error(
-        `[limesync] ${path} instances must use explicit property assignments`
-      )
-    }
-    const name = propertyName(property.name)
-    if (!name) throw new Error(`[limesync] ${path} has an unsupported instance name`)
-    if (!ts.isObjectLiteralExpression(property.initializer)) {
-      throw new Error(`[limesync] instance '${name}' must be an object`)
-    }
-    if (instances.some((instance) => instance.name === name)) {
-      throw new Error(`[limesync] duplicate instance name '${name}'`)
-    }
-    let dir = resolve(dirname(path), name)
+  for (const [name, value] of properties(instancesNode, `${path} instances`)) {
+    const label = `[limesync] instance '${name}'`
+    if (value.type !== 'ObjectExpression') throw new Error(`${label} must be an object`)
+    let dir: string | null = resolve(baseDir, name)
     let scope: string | null = null
     const supportTables: string[] = []
-    const seen = new Set<string>()
-    for (const option of property.initializer.properties) {
-      if (!ts.isPropertyAssignment(option)) {
-        throw new Error(`[limesync] instance '${name}' options must be assignments`)
-      }
-      const optionName = propertyName(option.name)
-      if (!optionName)
-        throw new Error(`[limesync] instance '${name}' has an invalid option`)
-      if (seen.has(optionName)) {
-        throw new Error(`[limesync] instance '${name}' repeats option '${optionName}'`)
-      }
-      seen.add(optionName)
-      if (optionName === 'dir') {
-        if (!ts.isStringLiteral(option.initializer)) {
-          throw new Error(`[limesync] instance '${name}' dir must be a string literal`)
+    const includes: PackageNamespace[] = []
+    for (const [option, input] of properties(value, `instance '${name}' options`)) {
+      if (option === 'dir') {
+        if (input.type === 'BooleanLiteral' && input.value === false) {
+          dir = null
+        } else if (input.type !== 'StringLiteral') {
+          throw new Error(`${label} dir must be a string literal or false`)
+        } else if (input.value.startsWith('/')) {
+          throw new Error(`${label} dir must be relative to ${path}`)
+        } else {
+          dir = resolve(baseDir, input.value)
         }
-        if (option.initializer.text.startsWith('/')) {
-          throw new Error(`[limesync] instance '${name}' dir must be relative to ${path}`)
-        }
-        dir = resolve(dirname(path), option.initializer.text)
         continue
       }
-      if (optionName === 'scope') {
-        if (!ts.isStringLiteral(option.initializer)) {
-          throw new Error(`[limesync] instance '${name}' scope must be a string literal`)
-        }
-        if (!option.initializer.text) {
-          throw new Error(`[limesync] instance '${name}' scope cannot be empty`)
-        }
-        scope = option.initializer.text
+      if (option === 'scope') {
+        if (input.type !== 'StringLiteral')
+          throw new Error(`${label} scope must be a string literal`)
+        if (!input.value) throw new Error(`${label} scope cannot be empty`)
+        scope = input.value
         continue
       }
-      if (optionName === 'supportTables') {
-        if (!ts.isArrayLiteralExpression(option.initializer)) {
-          throw new Error(`[limesync] instance '${name}' supportTables must be an array`)
-        }
-        for (const table of option.initializer.elements) {
-          if (!ts.isStringLiteral(table)) {
+      if (option === 'supportTables' || option === 'include') {
+        if (input.type !== 'ArrayExpression')
+          throw new Error(`${label} ${option} must be an array`)
+        for (const item of input.elements) {
+          if (item?.type !== 'StringLiteral') {
+            throw new Error(`${label} ${option} must contain string literals`)
+          }
+          if (option === 'supportTables') {
+            if (!item.value)
+              throw new Error(`${label} supportTables cannot contain an empty table name`)
+            supportTables.push(item.value)
+            continue
+          }
+          const namespace = packageNamespaceName(item.value)
+          let source: string
+          try {
+            source = realpathSync(require.resolve(item.value))
+          } catch (cause) {
             throw new Error(
-              `[limesync] instance '${name}' supportTables must contain string literals`
+              `${label} cannot resolve package namespace '${item.value}' from ${path}`,
+              { cause }
             )
           }
-          if (!table.text) {
+          if (!isSourceFile(source)) {
             throw new Error(
-              `[limesync] instance '${name}' supportTables cannot contain an empty table name`
+              `${label} package namespace '${item.value}' must resolve to a TypeScript source file`
             )
           }
-          supportTables.push(table.text)
+          includes.push({ name: namespace, specifier: item.value, path: source })
         }
         continue
       }
-      throw new Error(`[limesync] instance '${name}' has unknown option '${optionName}'`)
+      throw new Error(`${label} has unknown option '${option}'`)
     }
-    if (!existsSync(dir) || !statSync(dir).isDirectory()) {
-      throw new Error(`[limesync] instance '${name}' directory does not exist: ${dir}`)
+    if (dir && !statSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error(`${label} directory does not exist: ${dir}`)
     }
-    instances.push({ name, dir, scope, supportTables })
-  }
-  if (instances.length === 0) {
-    throw new Error(`[limesync] ${path} must declare at least one instance`)
-  }
-  for (const instance of instances) {
-    const duplicate = instances.find(
-      (candidate) => candidate !== instance && candidate.dir === instance.dir
-    )
+    if (dir === null && includes.length === 0) {
+      throw new Error(`${label} requires a directory or package namespaces`)
+    }
+    const duplicate = dir && instances.find((candidate) => dir === candidate.dir)
     if (duplicate) {
       throw new Error(
-        `[limesync] instances '${instance.name}' and '${duplicate.name}' resolve to the same directory: ${instance.dir}`
+        `[limesync] instances '${duplicate.name}' and '${name}' resolve to the same directory: ${dir}`
       )
     }
+    instances.push({ name, dir, scope, supportTables, includes })
   }
   return { path, instances }
 }
@@ -473,23 +490,24 @@ function mutationTable(
 function discoverNamespaces(
   project: NativeTypeScriptProject,
   baseDir: string,
-  instance: DataInstance,
+  instance: string,
+  dir: string,
   instanceDirs: Set<string>,
   databaseColumns: ReadonlyMap<string, Set<string>>
 ) {
   const namespaces: DataNamespace[] = []
-  for (const entry of readdirSync(instance.dir, { withFileTypes: true }).sort((a, b) =>
+  for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
     a.name.localeCompare(b.name)
   )) {
     if (entry.isFile()) {
       if (!isSourceFile(entry.name) || entry.name === 'data.config.ts') continue
-      const path = resolve(instance.dir, entry.name)
+      const path = resolve(dir, entry.name)
       const kinds = namespaceExportKinds(project, baseDir, path)
       if (!kinds.model && !kinds.query) continue
       const name = basename(entry.name, '.ts')
       namespaces.push({
         name,
-        instance: instance.name,
+        instance,
         queryPath: path,
         // a query-only file is not a model, matching the folder layout where a
         // missing mutations.ts leaves modelPath null
@@ -501,7 +519,7 @@ function discoverNamespaces(
       continue
     }
     if (!entry.isDirectory()) continue
-    const folder = resolve(instance.dir, entry.name)
+    const folder = resolve(dir, entry.name)
     if (entry.name === 'generated' || instanceDirs.has(folder)) continue
 
     const queryPath = resolve(folder, 'queries.ts')
@@ -524,7 +542,7 @@ function discoverNamespaces(
     }
     namespaces.push({
       name: entry.name,
-      instance: instance.name,
+      instance,
       queryPath: hasQueries ? queryPath : null,
       modelPath: hasMutations ? modelPath : null,
       aggregatePath: hasAggregates ? aggregatePath : null,
@@ -1251,26 +1269,23 @@ function assertNoUnclaimedNamespaces(
 export function discoverDataLayout(
   project: NativeTypeScriptProject,
   baseDir: string,
-  configPath?: string,
+  config: ParsedDataConfig | null,
   oneSchema?: string
 ): DataLayout {
-  const config = readDataConfig(project, baseDir, configPath)
   const configured =
     config?.instances ??
     ([
-      { name: 'default', dir: baseDir, scope: null, supportTables: [] },
+      { name: 'default', dir: baseDir, scope: null, supportTables: [], includes: [] },
     ] satisfies ParsedInstanceConfig[])
-  const sourceRoots = [
-    ...new Set([baseDir, ...configured.map((instance) => instance.dir)]),
+  const directories = configured.flatMap(({ dir }) => (dir ? [dir] : []))
+  const includedPaths = [
+    ...new Set(configured.flatMap(({ includes }) => includes.map(({ path }) => path))),
   ]
+  const sourceRoots = [...new Set([baseDir, ...directories])]
+  const mutationRoots = [...sourceRoots, ...includedPaths.map(dirname)]
   assertNoInstanceFiles(sourceRoots)
   if (config) {
-    assertNoUnclaimedNamespaces(
-      project,
-      baseDir,
-      config.path,
-      configured.map((instance) => instance.dir)
-    )
+    assertNoUnclaimedNamespaces(project, baseDir, config.path, directories)
   }
   const instances: DataInstance[] = configured.map((instance) => ({
     name: instance.name,
@@ -1282,18 +1297,41 @@ export function discoverDataLayout(
     supportTables: [],
     declaredSupportTables: instance.supportTables,
   }))
-  const instanceDirs = new Set(instances.map((instance) => instance.dir))
-  const metadata = oneSchema ? [oneSchema] : metadataPaths(baseDir)
+  const instanceDirs = new Set(directories)
+  const metadata = [
+    ...(oneSchema ? [oneSchema] : metadataPaths(baseDir)),
+    ...includedPaths,
+  ]
   const columns = tableColumns(project, metadata)
+  const configByName = new Map(configured.map((instance) => [instance.name, instance]))
 
   for (const instance of instances) {
-    instance.namespaces = discoverNamespaces(
-      project,
-      baseDir,
-      instance,
-      instanceDirs,
-      columns
-    )
+    if (instance.dir) {
+      instance.namespaces = discoverNamespaces(
+        project,
+        baseDir,
+        instance.name,
+        instance.dir,
+        instanceDirs,
+        columns
+      )
+    }
+    for (const { name, specifier, path } of configByName.get(instance.name)!.includes) {
+      const kinds = namespaceExportKinds(project, baseDir, path)
+      if (!kinds.model && !kinds.query) {
+        throw new Error(`[limesync] package namespace '${specifier}' has no data exports`)
+      }
+      instance.namespaces.push({
+        name,
+        instance: instance.name,
+        queryPath: path,
+        modelPath: kinds.model ? path : null,
+        aggregatePath: null,
+        table: kinds.model ? mutationTable(project, path, name, columns) : null,
+        sourcePaths: [path],
+        specifier,
+      })
+    }
   }
   const namespaces = instances.flatMap((instance) => instance.namespaces)
   const namespaceOwners = new Map<string, string>()
@@ -1319,11 +1357,19 @@ export function discoverDataLayout(
   }
 
   const relations = oneSchema
-    ? oneRelationTargets(project.sourceFile(oneSchema))
+    ? new Map(
+        [oneSchema, ...includedPaths].flatMap((path) => [
+          ...oneRelationTargets(project.sourceFile(path)),
+        ])
+      )
     : relationTargets(project, metadata)
-  const localTables = oneSchema
-    ? oneLocalTables(project.sourceFile(oneSchema))
-    : new Set<string>()
+  const localTables = new Set(
+    oneSchema
+      ? [oneSchema, ...includedPaths].flatMap((path) => [
+          ...oneLocalTables(project.sourceFile(path)),
+        ])
+      : []
+  )
   const localQueries = new Set<string>()
   tableColumns(
     project,
@@ -1409,7 +1455,7 @@ export function discoverDataLayout(
       for (const table of mutationSupportTables(
         project,
         baseDir,
-        sourceRoots,
+        mutationRoots,
         namespace
       )) {
         if (tableOwners.has(table) || relatedOwners.has(table)) continue
@@ -1432,6 +1478,10 @@ export function discoverDataLayout(
   }
 }
 
-export function namespaceImportPath(baseDir: string, path: string): string {
-  return `../${toImportPath(baseDir, path)}`
+export function namespaceImportPath(
+  baseDir: string,
+  path: string,
+  specifier?: string
+): string {
+  return specifier ?? `../${toImportPath(baseDir, path)}`
 }

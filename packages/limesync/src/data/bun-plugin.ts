@@ -24,12 +24,14 @@ export function limesync(options: DataAppOptions = {}): BunPlugin {
           files,
           watchFiles: inputs,
           sourceRoots,
+          explicitInputs,
         } = await generateAppModules(root, options)
         const watchDirectories = dataDirectories(sourceRoots)
         const watchFiles = [...new Set(inputs)].filter(
           (path): path is string =>
             !!path &&
-            !path.includes(`${sep}node_modules${sep}`) &&
+            (!path.includes(`${sep}node_modules${sep}`) ||
+              explicitInputs.includes(path)) &&
             !path.startsWith(resolve(dir, 'generated') + sep) &&
             statSync(path, { throwIfNoEntry: false })?.isFile() === true
         )

@@ -58,6 +58,42 @@ describe('generateLite', () => {
     expect(result.queryCount).toBe(1)
   })
 
+  test('preserves package import specifiers and scope in virtual modules', () => {
+    const specifier = '@test/preferences/preference'
+    const config = `${DIR}/data.config.ts`
+    const result = generateLite({
+      dir: DIR,
+      files: { [config]: 'config' },
+      namespaceSources: { [specifier]: 'source' },
+      parse: makeParse({
+        [config]: {
+          queries: [],
+          mutations: [],
+          dataConfig: {
+            instances: { usr: { dir: false, include: [specifier], scope: 'userId' } },
+          },
+        },
+        [`/node_modules/${specifier}.ts`]: {
+          queries: [
+            {
+              name: 'own',
+              rootTable: 'preference',
+              paramTypeText: null,
+              relatedPaths: [],
+            },
+          ],
+          mutations: [],
+          tables: [{ name: 'preference', columns: ['userId'] }],
+        },
+      }),
+    })
+    expect(result.instances).toEqual([
+      { name: 'usr', syncTables: ['preference'], supportTables: [] },
+    ])
+    expect(result.files['groupedQueries.ts']).toContain(specifier)
+    expect(result.modelCount).toBe(0)
+  })
+
   test('warns once and ignores an unparseable non-data file', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const result = generateLite({

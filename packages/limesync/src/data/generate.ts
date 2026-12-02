@@ -32,7 +32,11 @@ import {
   renderDrizzleZeroSqliteSchemaModule,
   shouldSkipObjectKey,
 } from './generate-helpers.js'
-import { discoverDataLayout, namespaceImportPath } from './generate-layout.js'
+import {
+  discoverDataLayout,
+  namespaceImportPath,
+  readDataConfig,
+} from './generate-layout.js'
 import {
   collectTypeScriptSourcePaths,
   createNativeTypeScriptProject,
@@ -48,7 +52,7 @@ import type {
 import type { DataLayout } from './generate-layout.js'
 
 const hash = (s: string) => createHash('sha256').update(s).digest('hex')
-const GENERATOR_CACHE_VERSION = '11'
+const GENERATOR_CACHE_VERSION = '12'
 
 const isGeneratorSourceFile = (name: string) =>
   name.endsWith('.ts') &&
@@ -822,17 +826,28 @@ function dataMembershipFromLayout(layout: DataLayout): DataMembership {
 
 async function loadGeneratorProject(
   baseDir: string,
+  options: Pick<GenerateOptions, 'config' | 'tsconfig'>,
   deferSources = false,
-  tsconfig?: string
-): Promise<NativeTypeScriptProject> {
+  oneSchema?: string
+) {
+  const config = readDataConfig(baseDir, options.config)
   const sourcePaths = collectTypeScriptSourcePaths([
     baseDir,
     resolve(dirname(baseDir), 'database'),
+    ...(config?.instances.flatMap(({ dir }) => (dir ? [dir] : [])) ?? []),
   ])
-  return createNativeTypeScriptProject(baseDir, sourcePaths, {
+  const packageSources =
+    config?.instances.flatMap(({ includes }) => includes.map(({ path }) => path)) ?? []
+  const project = await createNativeTypeScriptProject(baseDir, sourcePaths, {
+    additionalSources: [
+      ...packageSources,
+      ...collectTypeScriptSourcePaths([...new Set(packageSources.map(dirname))]),
+      ...(oneSchema ? [oneSchema] : []),
+    ],
     deferSources,
-    tsconfig: tsconfig ? resolve(tsconfig) : undefined,
+    tsconfig: options.tsconfig ? resolve(options.tsconfig) : undefined,
   })
+  return { project, config }
 }
 
 export async function deriveDataMembership(options: {
@@ -841,13 +856,9 @@ export async function deriveDataMembership(options: {
   tsconfig?: string
 }): Promise<DataMembership> {
   const baseDir = resolve(options.dir)
-  const project = await loadGeneratorProject(baseDir, false, options.tsconfig)
+  const { project, config } = await loadGeneratorProject(baseDir, options)
   try {
-    const layout = discoverDataLayout(
-      project,
-      baseDir,
-      options.config ? resolve(options.config) : undefined
-    )
+    const layout = discoverDataLayout(project, baseDir, config)
     return dataMembershipFromLayout(layout)
   } finally {
     await project.close()
@@ -861,13 +872,9 @@ export async function generateDrizzleSchemaInputFile(options: {
   tsconfig?: string
 }): Promise<string> {
   const baseDir = resolve(options.dir)
-  const project = await loadGeneratorProject(baseDir, false, options.tsconfig)
+  const { project, config } = await loadGeneratorProject(baseDir, options)
   try {
-    const layout = discoverDataLayout(
-      project,
-      baseDir,
-      options.config ? resolve(options.config) : undefined
-    )
+    const layout = discoverDataLayout(project, baseDir, config)
     return renderDrizzleSchemaInput(
       getDrizzleSchemaInput(baseDir, layout, project),
       options.schemaImportPath
@@ -965,9 +972,13 @@ function renderDrizzleSchemaInput(
 }
 
 export async function generate(options: GenerateOptions): Promise<GenerateResult> {
-  const project = await loadGeneratorProject(resolve(options.dir), true, options.tsconfig)
+  const { project, config } = await loadGeneratorProject(
+    resolve(options.dir),
+    options,
+    true
+  )
   try {
-    return await generateWithProject(options, project)
+    return await generateWithProject(options, project, config)
   } finally {
     await project.close()
   }
@@ -977,8 +988,12 @@ export async function generateModules(
   options: Pick<GenerateOptions, 'dir' | 'config' | 'tsconfig'> & { oneSchema?: string }
 ) {
   const baseDir = resolve(options.dir)
-  const config = options.config ? resolve(options.config) : undefined
-  const project = await loadGeneratorProject(baseDir, false, options.tsconfig)
+  const { project, config } = await loadGeneratorProject(
+    baseDir,
+    options,
+    false,
+    options.oneSchema
+  )
   try {
     const layout = discoverDataLayout(project, baseDir, config, options.oneSchema)
     const files: Record<string, string> = {}
@@ -1001,6 +1016,7 @@ export async function generateModules(
     return {
       files,
       sourceRoots: layout.sourceRoots,
+      explicitInputs: layout.metadataPaths,
       watchFiles: [
         ...new Set([...layout.metadataPaths, ...(await project.sourceFilePaths())]),
       ],
@@ -1026,9 +1042,10 @@ function schemaSources(baseDir: string) {
 
 async function generateWithProject(
   options: GenerateOptions,
-  project: NativeTypeScriptProject
+  project: NativeTypeScriptProject,
+  config: ReturnType<typeof readDataConfig>
 ): Promise<GenerateResult> {
-  const { dir, after, silent, force, config } = options
+  const { dir, after, silent, force } = options
   const baseDir = resolve(dir)
   const generatedDir = resolve(baseDir, 'generated')
 
@@ -1038,7 +1055,7 @@ async function generateWithProject(
 
   loadCache()
 
-  const configPath = config ? resolve(config) : resolve(baseDir, 'data.config.ts')
+  const configPath = config?.path ?? resolve(baseDir, 'data.config.ts')
   let cachedInputs: Pick<DataLayout, 'sourceRoots' | 'metadataPaths'> | null = null
   if (generateCache.__configPath === configPath) {
     try {
@@ -1124,11 +1141,7 @@ async function generateWithProject(
   // the compiler still resolves current project inputs before the cache check.
   // only decoding and parsing source ASTs waits until generation is necessary.
   await project.loadSources()
-  const layout = discoverDataLayout(
-    project,
-    baseDir,
-    config ? resolve(config) : undefined
-  )
+  const layout = discoverDataLayout(project, baseDir, config)
   const inputHash = hashInputs(layout)
 
   const {
@@ -1273,11 +1286,11 @@ async function emitModules({
   )
   const modelModules = modelNamespaces.map((namespace) => ({
     name: namespace.name,
-    importPath: namespaceImportPath(baseDir, namespace.modelPath),
+    importPath: namespaceImportPath(baseDir, namespace.modelPath, namespace.specifier),
   }))
   const schemaModules = filesWithSchema.map((namespace) => ({
     name: namespace.name,
-    importPath: namespaceImportPath(baseDir, namespace.modelPath),
+    importPath: namespaceImportPath(baseDir, namespace.modelPath, namespace.specifier),
   }))
   const writeResults = [
     write('models.ts', generateModelsFile(modelModules)),
@@ -1398,7 +1411,7 @@ async function emitModules({
             params: candidate.paramType,
             validatorCode,
             sourceFile: namespace.name,
-            importPath: namespaceImportPath(baseDir, filePath),
+            importPath: namespaceImportPath(baseDir, filePath, namespace.specifier),
           })
         } else if (candidate.paramType !== 'void') {
           onSourceError(
@@ -1583,14 +1596,10 @@ export async function watch(options: WatchOptions) {
   }
 
   const databaseDir = resolve(dirname(baseDir), 'database')
-  const project = await loadGeneratorProject(baseDir, false, options.tsconfig)
+  const { project, config } = await loadGeneratorProject(baseDir, options)
   let layout: DataLayout
   try {
-    layout = discoverDataLayout(
-      project,
-      baseDir,
-      options.config ? resolve(options.config) : undefined
-    )
+    layout = discoverDataLayout(project, baseDir, config)
   } finally {
     await project.close()
   }
@@ -1598,6 +1607,7 @@ export async function watch(options: WatchOptions) {
     [
       ...new Set([
         ...layout.sourceRoots,
+        ...layout.metadataPaths,
         ...(options.tsconfig ? [resolve(options.tsconfig)] : []),
         ...(existsSync(databaseDir) ? [databaseDir] : []),
       ]),

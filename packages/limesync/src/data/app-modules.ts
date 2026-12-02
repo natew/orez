@@ -28,7 +28,7 @@ export async function generateAppModules(root: string, options: DataAppOptions) 
         ? schema
         : undefined,
   })
-  const { files, watchFiles, sourceRoots } = generated
+  const { files, watchFiles, sourceRoots, explicitInputs } = generated
   if (hasSchema) {
     addAppRegistryModules(files, schema)
     watchFiles.push(schema)
@@ -38,7 +38,7 @@ export async function generateAppModules(root: string, options: DataAppOptions) 
     addAppRegistryModules(files)
   }
   if (tsconfig) watchFiles.push(tsconfig)
-  return { files, watchFiles: [...new Set(watchFiles)], sourceRoots }
+  return { files, watchFiles: [...new Set(watchFiles)], sourceRoots, explicitInputs }
 }
 
 export async function renderAppModule(

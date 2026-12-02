@@ -827,6 +827,45 @@ export const messages = () => zql.message.related('author')
     )
   })
 
+  test('generates a scoped instance from an exported package namespace', async () => {
+    const dir = join(testDir, 'data')
+    const pkg = join(testDir, 'node_modules', '@test', 'preferences')
+    const modulePath = join(pkg, 'preference.ts')
+    writeFileSync(
+      join(pkg, 'package.json'),
+      JSON.stringify({
+        name: '@test/preferences',
+        exports: { './preference': './preference.ts' },
+      })
+    )
+    writeFileSync(
+      join(dir, 'data.config.ts'),
+      `
+      export default defineConfig({ instances: {
+        usr: { dir: false, scope: 'userId', include: ['@test/preferences/preference'] },
+      } })
+    `
+    )
+    const source = `
+      const preferenceTable = table('preference')
+        .public().columns({ userId: string(), enabled: boolean() }).primaryKey('userId')
+      export const preferences = () => query.preference
+      export const mutate = mutations('preference', permission, {
+        save: async (ctx, args: { enabled: boolean }) => {},
+      }, { crud: false })
+    `
+    writeFileSync(modulePath, `import { query } from 'limesync/data'; ${source}`)
+    const { files } = await generateModules({ dir })
+    expect(files['groupedQueries.ts']).toContain("from '@test/preferences/preference'")
+    expect(files['models.ts']).toContain("from '@test/preferences/preference'")
+    expect(files['instances.ts']).toContain('syncTables: ["preference"]')
+    expect(files['syncedMutations.ts']).toContain('enabled: v.boolean()')
+    writeFileSync(modulePath, source.replace('userId: string(), ', ''))
+    await expect(generateModules({ dir })).rejects.toThrow(
+      /missing scope column 'userId'/
+    )
+  })
+
   test('rejects missing configured instance directories', async () => {
     writeFileSync(
       join(dataDir(), 'data.config.ts'),

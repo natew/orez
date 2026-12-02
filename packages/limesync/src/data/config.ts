@@ -12,12 +12,18 @@ export type DataInstanceConfig<Scope extends string = string> = {
    * Relative paths are resolved from `data.config.ts`. When omitted, the
    * instance key is used as `./<key>`.
    *
-   * Use `dir: '.'` for an explicitly configured root instance. Namespace
-   * files may use either `<name>.ts` or `<name>/queries.ts` plus
+   * Use `dir: '.'` for the root or `dir: false` to include only package namespaces.
+   * Namespace files may use either `<name>.ts` or `<name>/queries.ts` plus
    * `<name>/mutations.ts`. The directory name itself has no runtime meaning;
    * the config key is the generated instance name.
    */
-  dir?: string
+  dir?: string | false
+  /**
+   * Package subpaths that export single-file TypeScript namespaces. The last
+   * segment names the namespace. These sources are analyzed just like local
+   * namespaces and belong to this instance.
+   */
+  include?: readonly string[]
   /**
    * Column that partitions every table synchronized by this instance.
    * Generation fails when a namespace table or a table reached through
@@ -51,8 +57,8 @@ export type DataConfig<
 > = {
   /**
    * Explicit independently synchronized instances, keyed by their generated
-   * client name. Every namespace must live under one of the configured `dir`
-   * paths. Each configured directory must exist. The data root may be one of
+   * client name. Local namespaces must live under one of the configured `dir` paths.
+   * Each configured directory must exist. The data root may be one of
    * those directories when declared explicitly with `dir: '.'`.
    */
   instances: Instances

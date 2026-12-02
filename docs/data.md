@@ -682,6 +682,25 @@ the data root. multi-instance applications may keep those root namespaces by
 declaring an instance with `dir: '.'`; nested instance directories remain
 independently owned. `instance.ts` and `defineInstance` were removed.
 
+an instance can include package namespaces alongside its local namespaces:
+
+```ts
+export default defineConfig({
+  instances: {
+    app: { dir: '.', include: ['@example/account/profile'] },
+    usr: { dir: false, scope: 'userId', include: ['@example/account/preferences'] },
+  },
+})
+```
+
+each `include` entry is a literal package subpath exported as a single TypeScript
+source file. its final segment names the namespace. queries and mutations use
+the same exports as a local single-file namespace. a package can export One
+table builders beside its queries and mutations, and the app passes those
+builders to its `createSchema` table list. generation checks the package's table
+columns and query reach against the receiving instance. virtual hosts supply
+those same source files to `generateLite` through `namespaceSources`.
+
 generation auto-discovers the config. the cli also accepts its explicit path:
 
 ```sh
