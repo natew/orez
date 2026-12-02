@@ -3,6 +3,7 @@
   "version": "0.16.21",
   "type": "module",
   "exports": {
+    "./limesync-zero/nitro.json": "./limesync-zero/nitro.json",
     "./setup-crypto": {
       "react-native": "./src/setup-crypto.native.ts",
       "default": "./src/setup-crypto.ts"

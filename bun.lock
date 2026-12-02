@@ -256,12 +256,16 @@
         "orez-sync-native": "workspace:*",
       },
       "peerDependencies": {
+        "@o/native": "*",
         "better-auth": ">=1.6.0 <2",
+        "one": "*",
         "react": "*",
         "vite": ">=5",
       },
       "optionalPeers": [
+        "@o/native",
         "better-auth",
+        "one",
         "react",
         "vite",
       ],

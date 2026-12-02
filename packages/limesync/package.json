@@ -145,6 +145,7 @@
     },
     "./zero/native": {
       "types": "./dist/zero/native/plain.d.ts",
+      "one-native": "./dist/zero/native/one.js",
       "default": "./dist/zero/native/plain.js"
     },
     "./zero/op-sqlite": {
@@ -267,12 +268,16 @@
     "ws": "^8.19.0"
   },
   "peerDependencies": {
+    "@o/native": "*",
     "vite": ">=5",
     "react": "*",
     "better-auth": ">=1.6.0 <2",
     "one": "*"
   },
   "peerDependenciesMeta": {
+    "@o/native": {
+      "optional": true
+    },
     "vite": {
       "optional": true
     },

@@ -14,6 +14,15 @@ std::string zeroStorageDirectory() {
                            appropriateForURL:nil
                                       create:YES
                                        error:&error];
+#if TARGET_OS_OSX
+    NSString *home = NSProcessInfo.processInfo.environment[@"PEACH_APP_HOME"];
+    if (home.length) {
+      support = [[NSURL fileURLWithPath:home isDirectory:YES]
+          URLByAppendingPathComponent:@"Library/Application Support" isDirectory:YES];
+    }
+    NSString *bundle = NSBundle.mainBundle.bundleIdentifier ?: NSProcessInfo.processInfo.processName;
+    support = [support URLByAppendingPathComponent:bundle isDirectory:YES];
+#endif
     NSURL *parent = [support URLByAppendingPathComponent:@"One" isDirectory:YES];
     NSURL *directory = [parent URLByAppendingPathComponent:@"zero" isDirectory:YES];
     if (support == nil ||
