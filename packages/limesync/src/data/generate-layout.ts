@@ -785,30 +785,43 @@ function oneLocalTables(source: ts.SourceFile): Set<string> {
   return localTables
 }
 
-function oneRelationTargets(source: ts.SourceFile) {
+function oneTableBindings(source: ts.SourceFile, exported = false) {
   const tables = new Map<string, string>()
-  const visitTable = (node: ts.Node) => {
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
-      let init = node.initializer
-      while (init && ts.isCallExpression(init)) {
-        const [name] = init.arguments
-        if (
-          ts.isIdentifier(init.expression) &&
-          init.expression.text === 'table' &&
-          name &&
-          ts.isStringLiteral(name)
-        ) {
-          tables.set(node.name.text, name.text)
-          break
-        }
-        init = ts.isPropertyAccessExpression(init.expression)
-          ? init.expression.expression
-          : undefined
-      }
+  for (const statement of source.statements) {
+    if (!ts.isVariableStatement(statement)) continue
+    if (
+      exported &&
+      !statement.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
+    )
+      continue
+    for (const declaration of statement.declarationList.declarations) {
+      if (!ts.isIdentifier(declaration.name) || !declaration.initializer) continue
+      const table = extractOneTableChainTs(declaration.initializer)
+      if (table) tables.set(declaration.name.text, table.name)
     }
-    node.forEachChild(visitTable)
   }
-  visitTable(source)
+  return tables
+}
+
+function oneRelationTargets(
+  source: ts.SourceFile,
+  packageTables: ReadonlyMap<string, Map<string, string>>
+) {
+  const tables = oneTableBindings(source)
+  for (const statement of source.statements) {
+    if (
+      !ts.isImportDeclaration(statement) ||
+      !ts.isStringLiteral(statement.moduleSpecifier)
+    )
+      continue
+    const bindings = statement.importClause?.namedBindings
+    const imported = packageTables.get(statement.moduleSpecifier.text)
+    if (!imported || !bindings || !ts.isNamedImports(bindings)) continue
+    for (const element of bindings.elements) {
+      const table = imported.get((element.propertyName ?? element.name).text)
+      if (table) tables.set(element.name.text, table)
+    }
+  }
   const relations = new Map<string, Map<string, string>>()
   const readRelation = (node: ts.Node) => {
     if (
@@ -1356,13 +1369,25 @@ export function discoverDataLayout(
     tableOwners.set(namespace.table, namespace.instance)
   }
 
-  const relations = oneSchema
-    ? new Map(
-        [oneSchema, ...includedPaths].flatMap((path) => [
-          ...oneRelationTargets(project.sourceFile(path)),
-        ])
+  const packageTables = new Map(
+    configured.flatMap(({ includes }) =>
+      includes.map(
+        ({ specifier, path }) =>
+          [specifier, oneTableBindings(project.sourceFile(path), true)] as const
       )
-    : relationTargets(project, metadata)
+    )
+  )
+  const relations = relationTargets(project, oneSchema ? [] : metadata)
+  if (oneSchema) {
+    for (const path of [oneSchema, ...includedPaths]) {
+      for (const [table, fields] of oneRelationTargets(
+        project.sourceFile(path),
+        packageTables
+      )) {
+        relations.set(table, new Map([...(relations.get(table) ?? []), ...fields]))
+      }
+    }
+  }
   const localTables = new Set(
     oneSchema
       ? [oneSchema, ...includedPaths].flatMap((path) => [
