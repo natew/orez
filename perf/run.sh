@@ -34,7 +34,7 @@ case "$MODE" in
     log "=== QUICK CHECK ==="
     
     log "--- Correctness Tests ---"
-    if bun test perf/stability/correctness.test.ts "$@" 2>&1; then
+    if bun run perf:correctness "$@" 2>&1; then
       pass "correctness"
     else
       fail "correctness"
@@ -60,7 +60,7 @@ case "$MODE" in
     bun run perf/scripts/bench-proxy-overhead.ts "$@" 2>&1 || fail "overhead"
 
     log "--- Correctness ---"
-    bun test perf/stability/correctness.test.ts "$@" 2>&1 || fail "correctness"
+    bun run perf:correctness "$@" 2>&1 || fail "correctness"
 
     log "--- Crash Recovery ---"
     bun run perf/stability/crash-recovery.ts "$@" 2>&1 || fail "crash"
@@ -107,7 +107,7 @@ case "$MODE" in
     log "--- Overhead ---"
     bun run perf/scripts/bench-proxy-overhead.ts --single-db 2>&1 || fail "overhead"
     log "--- Correctness ---"
-    bun test perf/stability/correctness.test.ts -- --single-db 2>&1 || fail "correctness"
+    bun run perf:correctness --mode single-db 2>&1 || fail "correctness"
     log "--- Crash Recovery ---"
     bun run perf/stability/crash-recovery.ts --single-db 2>&1 || fail "crash"
     log "=== SINGLE-DB DONE ==="

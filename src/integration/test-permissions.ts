@@ -1,6 +1,7 @@
-import type { PGlite } from '@electric-sql/pglite'
-
-type DbLike = Pick<PGlite, 'query' | 'exec'>
+type DbLike = {
+  query<T>(statement: string, parameters?: string[]): Promise<{ rows: T[] }>
+  exec(statement: string): Promise<unknown>
+}
 
 const ALLOW_ALL_CONDITION = { type: 'and', conditions: [] as unknown[] }
 const ALLOW_ALL_POLICY = [['allow', ALLOW_ALL_CONDITION]]
@@ -78,7 +79,7 @@ export async function installAllowAllPermissions(
     }
 
     await db.query(
-      `UPDATE ${quotedSchema}.permissions SET permissions = $1 WHERE lock = true`,
+      `UPDATE ${quotedSchema}.permissions SET permissions = $1::text::jsonb WHERE lock = true`,
       [JSON.stringify(permissions)]
     )
   }

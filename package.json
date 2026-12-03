@@ -84,7 +84,7 @@
     "perf:overhead": "bun run perf/scripts/bench-proxy-overhead.ts",
     "perf:soak": "bun run perf/stability/soak.ts",
     "perf:crash": "bun run perf/stability/crash-recovery.ts",
-    "perf:correctness": "bun test perf/stability/correctness.test.ts",
+    "perf:correctness": "bun run test:zero-cache:install && NODE_PATH=\"$PWD/harness/node_modules\" vitest run --config perf/stability/vitest.config.ts",
     "perf:diagnose": "bun run perf/scripts/diagnose.ts",
     "perf:quick": "bun run perf/scripts/quick-check.ts",
     "perf:all": "bun run perf:bench && bun run perf:overhead && bun run perf:correctness && bun run perf:crash",
