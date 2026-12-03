@@ -25,10 +25,14 @@ std::string zeroStorageDirectory() {
 #endif
     NSURL *parent = [support URLByAppendingPathComponent:@"One" isDirectory:YES];
     NSURL *directory = [parent URLByAppendingPathComponent:@"zero" isDirectory:YES];
+    NSNumber *excludedFromBackup = nil;
     if (support == nil ||
         ![files createDirectoryAtURL:directory
           withIntermediateDirectories:YES attributes:nil error:&error] ||
-        ![directory setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:&error]) {
+        ![directory getResourceValue:&excludedFromBackup
+          forKey:NSURLIsExcludedFromBackupKey error:&error] ||
+        (!excludedFromBackup.boolValue &&
+         ![directory setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:&error])) {
       throw std::runtime_error(std::string("E_ZERO_STORAGE_OPEN: ") +
                                error.localizedDescription.UTF8String);
     }
