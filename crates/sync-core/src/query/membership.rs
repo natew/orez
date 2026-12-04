@@ -1196,86 +1196,59 @@ fn batched_relevance(
     tables: &Tables,
     group: &str,
     candidates: &[&ActiveQuery],
-    changed: &BTreeSet<(String, String)>,
+    changed: &BTreeMap<&str, Vec<&str>>,
 ) -> Result<BTreeSet<String>, EngineError> {
-    struct Pending<'a> {
-        hash: &'a str,
-        ast: &'a Ast,
-        root_table: &'a str,
-        root_pks: Vec<&'a String>,
-    }
     let mut relevant = BTreeSet::new();
-    let mut pending: Vec<Pending> = Vec::new();
-    for q in candidates {
-        let mut root_pks = Vec::new();
-        let mut early = false;
-        for (table, pk) in changed {
-            if !q.deps.iter().any(|d| d == table) {
-                continue;
-            }
-            if table != &q.root_table {
-                early = true; // non-root dependency change
-                break;
-            }
-            root_pks.push(pk);
-        }
-        if early {
+    let mut by_table: BTreeMap<&str, Vec<&ActiveQuery>> = BTreeMap::new();
+    for &q in candidates {
+        if q.deps
+            .iter()
+            .any(|table| table != &q.root_table && changed.contains_key(table.as_str()))
+        {
             relevant.insert(q.hash.clone());
-        } else if !root_pks.is_empty() {
-            pending.push(Pending {
-                hash: &q.hash,
-                ast: &q.ast,
-                root_table: &q.root_table,
-                root_pks,
-            });
-        }
-    }
-    if pending.is_empty() {
-        return Ok(relevant);
-    }
-    // phase 1: membership, grouped by root table. members are keyed
-    // (group, hash, table, pk), so one DISTINCT-hash statement per
-    // (table, hash-tile, key-tile) covers a whole group. tiles hold the bind
-    // count (group + table + hashes + keys) under the DO limit.
-    let mut by_table: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (i, p) in pending.iter().enumerate() {
-        by_table.entry(p.root_table).or_default().push(i);
-    }
-    for (table, idxs) in &by_table {
-        let mut keys: Vec<&String> = Vec::new();
-        let mut seen_keys: BTreeSet<&str> = BTreeSet::new();
-        let mut hashes: Vec<&str> = Vec::new();
-        for &i in idxs {
-            hashes.push(pending[i].hash);
-            for pk in &pending[i].root_pks {
-                if seen_keys.insert(pk.as_str()) {
-                    keys.push(pk);
-                }
-            }
-        }
-        // tile the (hash, key) matrix into <=100-bind cells (2 fixed binds
-        // for group and table): the small dim goes whole whenever it fits, so
-        // one query over many keys chunks exactly like the old per-query
-        // check, and many queries over few keys share one cell per ~97.
-        let budget = SQL_BIND_LIMIT - 2;
-        let (hc, kc) = if hashes.len() + keys.len() <= budget {
-            (hashes.len().max(1), keys.len().max(1))
-        } else if keys.len() <= budget / 2 {
-            (budget - keys.len(), keys.len())
-        } else if hashes.len() <= budget / 2 {
-            (hashes.len(), budget - hashes.len())
         } else {
-            let hc = ((budget * hashes.len() + (hashes.len() + keys.len()) / 2)
-                / (hashes.len() + keys.len()))
-            .clamp(1, budget - 1);
+            by_table.entry(&q.root_table).or_default().push(q);
+        }
+    }
+    let mut union_sql = String::new();
+    let mut union_params = Vec::new();
+    let mut union_terms = 0;
+    let flush = |db: &mut dyn SyncDb,
+                 sql: &mut String,
+                 params: &mut Vec<SqlValue>,
+                 relevant: &mut BTreeSet<String>|
+     -> Result<(), EngineError> {
+        if !sql.is_empty() {
+            for row in db.query(sql, params)? {
+                relevant.insert(str_col(row.get("h"))?);
+            }
+            sql.clear();
+            params.clear();
+        }
+        Ok(())
+    };
+    for (table, mut queries) in by_table {
+        let keys = &changed[table];
+        // keep each hash/key tile under the DO bind cap. only unresolved
+        // queries need to be checked against the next tile of changed keys.
+        let budget = SQL_BIND_LIMIT - 2;
+        let hash_count = queries.len();
+        let (hc, kc) = if keys.len() <= budget / 2 {
+            (budget - keys.len(), keys.len())
+        } else if hash_count <= budget / 2 {
+            (hash_count, budget - hash_count)
+        } else {
+            let total = hash_count + keys.len();
+            let hc = ((budget * hash_count + total / 2) / total).clamp(1, budget - 1);
             (hc, budget - hc)
         };
         for key_chunk in keys.chunks(kc) {
-            for hash_chunk in hashes.chunks(hc) {
-                let mut params = vec![text(group), text(*table)];
-                params.extend(hash_chunk.iter().map(|h| text(*h)));
-                params.extend(key_chunk.iter().map(|pk| text(pk.as_str())));
-                let rows = db.query(
+            let resolved_before = relevant.len();
+            for hash_chunk in queries.chunks(hc) {
+                let mut params = vec![text(group), text(table)];
+                params.extend(hash_chunk.iter().map(|q| text(q.hash.as_str())));
+                params.extend(key_chunk.iter().map(|&pk| text(pk)));
+                for row in db.query(
                     &format!(
                         "SELECT DISTINCT hash FROM _zsync_query_rows
                          WHERE clientGroupID = ? AND rowTable = ?
@@ -1284,86 +1257,63 @@ fn batched_relevance(
                         vec!["?"; key_chunk.len()].join(", "),
                     ),
                     &params,
-                )?;
-                for row in &rows {
+                )? {
                     relevant.insert(str_col(row.get("hash"))?);
                 }
             }
-        }
-    }
-    // phase 2: predicate probes for what membership missed, as one UNION ALL
-    // of tagged EXISTS branches per bind-budget statement. a branch is one
-    // query's probe over a key chunk; the tag travels as a bind (hashes are
-    // client-chosen, never interpolated). duplicate tags across a query's own
-    // chunks collapse in the set. statements are capped by bind count AND by
-    // union branch count: the DO compound-select limit is 5, far below what
-    // the bind budget alone would pack into one statement.
-    struct Branch {
-        sql: String,
-        params: Vec<SqlValue>,
-    }
-    let mut branches: Vec<Branch> = Vec::new();
-    for p in &pending {
-        if relevant.contains(p.hash) {
-            continue;
-        }
-        let probe = compile_predicate_probe(p.ast, tables)?;
-        // 1 tag bind + keys x pk columns + predicate binds <= limit
-        // (saturating: a giant predicate overflows the DO limit exactly as
-        // the old per-query probe did, never panics here).
-        let per_key = probe.primary_key.len().max(1);
-        let kb = (SQL_BIND_LIMIT.saturating_sub(1 + probe.params.len()) / per_key).max(1);
-        for key_chunk in p.root_pks.chunks(kb) {
-            let mut params = Vec::with_capacity(1 + key_chunk.len() * per_key + probe.params.len());
-            params.push(text(p.hash));
-            for pk in key_chunk {
-                let pk_obj: Value = serde_json::from_str(pk).unwrap_or(Value::Null);
-                for col in &probe.primary_key {
-                    params.push(json_pk_to_sql(pk_obj.get(col)));
+            if relevant.len() != resolved_before {
+                queries.retain(|q| !relevant.contains(&q.hash));
+                if queries.is_empty() {
+                    break;
                 }
             }
-            params.extend(probe.params.iter().cloned());
-            branches.push(Branch {
-                sql: format!(
-                    "SELECT ? AS h WHERE EXISTS ({})",
-                    probe.sql(key_chunk.len())
-                ),
-                params,
-            });
         }
-    }
-    let mut union_sql = String::new();
-    let mut union_params: Vec<SqlValue> = Vec::new();
-    let flush = |db: &mut dyn SyncDb,
-                 sql: &mut String,
-                 params: &mut Vec<SqlValue>,
-                 relevant: &mut BTreeSet<String>|
-     -> Result<(), EngineError> {
-        if sql.is_empty() {
-            return Ok(());
+        if queries.is_empty() {
+            continue;
         }
-        for row in db.query(sql, params)? {
-            relevant.insert(str_col(row.get("h"))?);
+
+        // each unresolved query probes the same root keys. share decoded
+        // keys and pack tagged EXISTS branches within both DO limits.
+        let decoded: Vec<Value> = keys
+            .iter()
+            .map(|key| serde_json::from_str(key).unwrap_or(Value::Null))
+            .collect();
+        for q in queries {
+            let probe = compile_predicate_probe(&q.ast, tables)?;
+            let fixed_binds = 1 + probe.params.len();
+            let per_key = probe.primary_key.len().max(1);
+            let key_limit = (SQL_BIND_LIMIT.saturating_sub(fixed_binds) / per_key).max(1);
+            for key_chunk in decoded.chunks(key_limit) {
+                if union_terms > 0
+                    && (union_params.len() + fixed_binds + key_chunk.len() * per_key
+                        > SQL_BIND_LIMIT
+                        || union_terms == SQL_COMPOUND_TERM_LIMIT)
+                {
+                    flush(db, &mut union_sql, &mut union_params, &mut relevant)?;
+                    union_terms = 0;
+                    if relevant.contains(&q.hash) {
+                        break;
+                    }
+                }
+                if union_terms > 0 {
+                    union_sql.push_str(" UNION ALL ");
+                }
+                union_sql.push_str("SELECT ? AS h WHERE EXISTS (");
+                union_sql.push_str(&probe.sql(key_chunk.len()));
+                union_sql.push(')');
+                union_params.push(text(q.hash.as_str()));
+                for pk in key_chunk {
+                    union_params.extend(
+                        probe
+                            .primary_key
+                            .iter()
+                            .map(|col| json_pk_to_sql(pk.get(col))),
+                    );
+                }
+                union_params.extend(probe.params.iter().cloned());
+                union_terms += 1;
+            }
         }
-        sql.clear();
-        params.clear();
-        Ok(())
-    };
-    let mut union_terms = 0usize;
-    for b in &branches {
-        if !union_sql.is_empty()
-            && (union_params.len() + b.params.len() > SQL_BIND_LIMIT
-                || union_terms >= SQL_COMPOUND_TERM_LIMIT)
-        {
-            flush(db, &mut union_sql, &mut union_params, &mut relevant)?;
-            union_terms = 0;
-        }
-        if !union_sql.is_empty() {
-            union_sql.push_str(" UNION ALL ");
-        }
-        union_sql.push_str(&b.sql);
-        union_params.extend(b.params.iter().cloned());
-        union_terms += 1;
     }
     flush(db, &mut union_sql, &mut union_params, &mut relevant)?;
     Ok(relevant)
@@ -1516,24 +1466,26 @@ pub(crate) fn recompute_group_with_rehydrate(
     // computed for this group (newly desired, or its AST changed and its marker
     // was cleared). an untouched query's membership cannot have changed. the
     // computed-marker set is loaded once so a skip costs no SQL.
-    let touched: BTreeSet<&str> = changed.iter().map(|(t, _)| t.as_str()).collect();
+    let mut touched: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (table, key) in changed {
+        touched.entry(table).or_default().push(key);
+    }
     let mut computed: BTreeSet<String> = read_query_state(db, group)?;
     // touched-pk narrowing, resolved once for every narrowable query: which
     // computed, non-rehydrated, dependency-touched queries have a touched row
     // that is a member or a predicate match. batched_relevance answers for all
     // of them in a few statements instead of two per query.
-    let mut narrowable: BTreeSet<&str> = BTreeSet::new();
-    let mut narrow_candidates: Vec<&ActiveQuery> = Vec::new();
-    for q in &queries {
-        if computed.contains(&q.hash)
-            && !(rehydrate_all || rehydrate.contains(&q.hash))
-            && q.deps.iter().any(|t| touched.contains(t.as_str()))
-        {
-            narrowable.insert(q.hash.as_str());
-            narrow_candidates.push(q);
-        }
-    }
-    let relevant = batched_relevance(db, tables, group, &narrow_candidates, changed)?;
+    let narrow_candidates: Vec<_> = queries
+        .iter()
+        .filter(|q| {
+            computed.contains(&q.hash)
+                && !(rehydrate_all || rehydrate.contains(&q.hash))
+                && q.deps
+                    .iter()
+                    .any(|table| touched.contains_key(table.as_str()))
+        })
+        .collect();
+    let relevant = batched_relevance(db, tables, group, &narrow_candidates, &touched)?;
 
     // net reference delta per (table, pk), and the live rows for puts. rows stay
     // raw until one is emitted: a steady recompute re-reads every member but
@@ -1554,12 +1506,8 @@ pub(crate) fn recompute_group_with_rehydrate(
         let rehydrate_query = rehydrate_all
             || rehydrate.contains(&q.hash)
             || (isolate_errors && !computed.contains(&q.hash));
-        if computed.contains(&q.hash) && !rehydrate_query {
-            // (a) dependency-intersection and (b) touched-pk narrowing, both
-            // resolved above: skip unless a touched row can affect this query.
-            if !narrowable.contains(q.hash.as_str()) || !relevant.contains(&q.hash) {
-                continue;
-            }
+        if computed.contains(&q.hash) && !rehydrate_query && !relevant.contains(&q.hash) {
+            continue;
         }
         let spec = tables.get(&q.root_table).ok_or_else(|| {
             EngineError::internal(format!("query root table '{}' missing", q.root_table))
