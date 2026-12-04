@@ -125,8 +125,12 @@ pub fn count_push_mutations(response: &Value) -> (u64, u64) {
     (advances, app_errors)
 }
 
-// one per-request structured event. routine traffic stays silent; resets and
-// failures are emitted as a single JSON line on stderr.
+// a request whose namespace transaction ran this long held every other request
+// for the namespace behind it, so it is reported even when it succeeded.
+const SLOW_TRANSACTION_MS: u64 = 250;
+
+// one per-request structured event. routine traffic stays silent; resets,
+// failures and slow transactions are emitted as a single JSON line on stderr.
 pub struct RequestEvent<'a> {
     pub namespace_hash: &'a str,
     pub request_kind: &'a str,
@@ -147,7 +151,9 @@ pub struct RequestEvent<'a> {
 
 impl RequestEvent<'_> {
     fn payload(&self) -> Option<Value> {
-        if matches!(self.result_class, "success" | "unchanged") {
+        if matches!(self.result_class, "success" | "unchanged")
+            && self.transaction_ms < SLOW_TRANSACTION_MS
+        {
             return None;
         }
 
@@ -218,5 +224,10 @@ mod tests {
     fn non_routine_requests_remain_visible() {
         assert!(event("reset").payload().is_some());
         assert!(event("error").payload().is_some());
+        let slow = RequestEvent {
+            transaction_ms: SLOW_TRANSACTION_MS,
+            ..event("success")
+        };
+        assert!(slow.payload().is_some());
     }
 }

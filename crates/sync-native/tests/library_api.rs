@@ -2807,3 +2807,75 @@ async fn revoke_closes_the_users_wake_socket_and_refuses_older_capabilities() {
     let (status, _) = send(&router, admin_revoke_req("wake-ns", json!({}))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+fn admin_transaction_req(ns: &str, statements: Value) -> Request<axum::body::Body> {
+    Request::builder()
+        .method("POST")
+        .uri(format!("/{ns}/admin/sql"))
+        .header("content-type", "application/json")
+        .header("x-admin-key", ADMIN_TOKEN)
+        .body(axum::body::Body::from(
+            serde_json::to_vec(&json!({ "transaction": statements })).unwrap(),
+        ))
+        .unwrap()
+}
+
+// a one-request transaction commits every statement together, reports each
+// statement's rows and changes, and a failing statement undoes all of them.
+#[tokio::test]
+async fn admin_sql_transaction_commits_or_rolls_back_as_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host = test_host(custom_config(), tmp.path().to_path_buf());
+    let router = host.into_router_trusted();
+    let text = |value: &str| json!({ "kind": "text", "value": value });
+
+    let (status, committed) = send(
+        &router,
+        admin_transaction_req(
+            "test-ns",
+            json!([
+                { "query": "INSERT INTO item (id, label) VALUES (?, ?)", "params": [text("a"), text("first")] },
+                { "query": "UPDATE item SET label = ? WHERE id = ?", "params": [text("second"), text("a")] },
+                { "query": "SELECT label FROM item WHERE id = ?", "params": [text("a")] },
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    assert_eq!(committed["results"][0]["changes"], 1);
+    assert_eq!(committed["results"][1]["changes"], 1);
+    assert_eq!(committed["results"][2]["rows"][0]["label"], "second");
+
+    let (status, failed) = send(
+        &router,
+        admin_transaction_req(
+            "test-ns",
+            json!([
+                { "query": "UPDATE item SET label = ? WHERE id = ?", "params": [text("lost"), text("a")] },
+                { "query": "INSERT INTO item (id, label) VALUES (?, ?)", "params": [text("a"), text("duplicate")] },
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(failed["statement"], 1);
+    let (_, stored) = send(
+        &router,
+        admin_sql_req(
+            "test-ns",
+            "SELECT label FROM item WHERE id = 'a'",
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(stored["rows"][0]["label"], "second");
+
+    let (status, control) = send(
+        &router,
+        admin_transaction_req("test-ns", json!([{ "query": "COMMIT" }])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(control["statement"], 0);
+}

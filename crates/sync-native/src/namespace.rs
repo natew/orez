@@ -275,10 +275,9 @@ fn worker_loop(
         }
         Ok::<(), rusqlite::Error>(())
     };
-    // plain jobs that arrived while a transaction owned the namespace. drained in
-    // arrival order once it frees. begins are never deferred (they are rejected
-    // while a transaction is active), so this only ever holds plain work.
-    let mut deferred = VecDeque::<Job>::new();
+    // plain work that arrived while a transaction owned the namespace, and
+    // everything queued behind the running job.
+    let mut backlog = Backlog::default();
     // while an admin transaction is active, the wall-clock instant its lease
     // expires. only meaningful while active_transaction is Some.
     let mut lease_deadline = Instant::now();
@@ -383,18 +382,23 @@ fn worker_loop(
                         let _ = reply.send(Err(AdminTxError::conflict(message)));
                     }
                     // plain work waits its turn.
-                    plain => deferred.push_back(plain),
+                    plain => backlog.push(plain),
                 }
             }
-            // no admin transaction: serve deferred plain work first (preserving
-            // arrival order), then block on the channel.
+            // no admin transaction: take everything queued, then run the job the
+            // backlog schedules next.
             None => {
-                let job = match deferred.pop_front() {
-                    Some(job) => job,
-                    None => match receiver.recv() {
-                        Ok(job) => job,
+                if backlog.is_empty() {
+                    match receiver.recv() {
+                        Ok(job) => backlog.push(job),
                         Err(_) => break,
-                    },
+                    }
+                }
+                while let Ok(job) = receiver.try_recv() {
+                    backlog.push(job);
+                }
+                let Some(job) = backlog.pop() else {
+                    continue;
                 };
                 match job {
                     Job::Plain { projection, run } => {
@@ -454,6 +458,59 @@ fn worker_loop(
                 }
             }
         }
+    }
+}
+
+// jobs waiting for the worker. client work (pulls, pushes) runs ahead of admin
+// writes and transaction begins, so a launch burst's queued writes cannot hold a
+// pull for seconds: a client job waits for at most the one admin job (or admin
+// transaction) running ahead of it. admin work keeps its arrival order and is
+// never starved: an admin job waits only for the client jobs queued when it
+// reached the front, plus those that arrived while the previous admin job ran.
+#[derive(Default)]
+struct Backlog {
+    client: VecDeque<Job>,
+    admin: VecDeque<Job>,
+    // client jobs that still run before the oldest admin job
+    client_turns: usize,
+    admin_ran: bool,
+}
+
+impl Backlog {
+    fn is_empty(&self) -> bool {
+        self.client.is_empty() && self.admin.is_empty()
+    }
+
+    fn push(&mut self, job: Job) {
+        if matches!(
+            job,
+            Job::Plain {
+                projection: true,
+                ..
+            } | Job::Begin { .. }
+        ) {
+            if self.admin.is_empty() {
+                self.client_turns = self.client.len();
+            }
+            self.admin.push_back(job);
+        } else {
+            self.client.push_back(job);
+        }
+    }
+
+    fn pop(&mut self) -> Option<Job> {
+        if std::mem::take(&mut self.admin_ran) {
+            self.client_turns = self.client.len();
+        }
+        if (self.admin.is_empty() || self.client_turns > 0)
+            && let Some(job) = self.client.pop_front()
+        {
+            self.client_turns = self.client_turns.saturating_sub(1);
+            return Some(job);
+        }
+        let job = self.admin.pop_front()?;
+        self.admin_ran = true;
+        Some(job)
     }
 }
 
@@ -821,6 +878,36 @@ mod tests {
     use super::*;
 
     use sync_core::schema::{TableSpec, Tables};
+
+    // a launch burst queues admin writes faster than the worker drains them. a
+    // pull that arrives behind that backlog runs after at most the one write
+    // already scheduled, and the writes keep their arrival order.
+    #[test]
+    fn client_jobs_overtake_queued_admin_writes() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let job = |label: &'static str, projection: bool| {
+            let order = order.clone();
+            Job::Plain {
+                projection,
+                run: Box::new(move |_| order.lock().unwrap().push(label)),
+            }
+        };
+        let conn = Connection::open_in_memory().unwrap();
+        let mut backlog = Backlog::default();
+        for label in ["w1", "w2", "w3"] {
+            backlog.push(job(label, true));
+        }
+        let run = |backlog: &mut Backlog| match backlog.pop() {
+            Some(Job::Plain { run, .. }) => run(&conn),
+            _ => panic!("expected plain work"),
+        };
+        run(&mut backlog);
+        backlog.push(job("pull", false));
+        while !backlog.is_empty() {
+            run(&mut backlog);
+        }
+        assert_eq!(*order.lock().unwrap(), ["w1", "pull", "w2", "w3"]);
+    }
     use sync_core::value::ZeroColumnType;
     use sync_core::{Preflight, SqlValue};
 

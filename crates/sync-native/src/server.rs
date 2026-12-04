@@ -425,11 +425,14 @@ async fn pull(
     let ctx = state.ctx.clone();
     let faults = state.faults.clone();
     let fault_ns = ns.clone();
-    let tx_started = Instant::now();
-    let observed = namespace
-        .run(move |conn| engine::pull(conn, &ctx, &faults, &fault_ns, &value, &user_id))
+    // the job's own run time, apart from its wait behind other namespace work
+    let (observed, transaction_ms) = namespace
+        .run(move |conn| {
+            let started = Instant::now();
+            let observed = engine::pull(conn, &ctx, &faults, &fault_ns, &value, &user_id);
+            (observed, started.elapsed().as_millis() as u64)
+        })
         .await;
-    let transaction_ms = tx_started.elapsed().as_millis() as u64;
     Counters::bump(&state.counters.pulls);
 
     let mut result_class = "success";
@@ -603,11 +606,13 @@ async fn push(
     let ctx = state.ctx.clone();
     let faults = state.faults.clone();
     let fault_ns = ns.clone();
-    let tx_started = Instant::now();
-    let observed = namespace
-        .run(move |conn| engine::push(conn, &ctx, &faults, &fault_ns, &value, &user_id))
+    let (observed, transaction_ms) = namespace
+        .run(move |conn| {
+            let started = Instant::now();
+            let observed = engine::push(conn, &ctx, &faults, &fault_ns, &value, &user_id);
+            (observed, started.elapsed().as_millis() as u64)
+        })
         .await;
-    let transaction_ms = tx_started.elapsed().as_millis() as u64;
     Counters::bump(&state.counters.pushes);
 
     let mut result_class = "success";
@@ -673,6 +678,9 @@ async fn admin_sql(
     let Ok(value) = serde_json::from_slice::<Value>(&body) else {
         return json_status(400, json!({ "error": "invalid json" }));
     };
+    if let Some(statements) = value.get("transaction") {
+        return admin_sql_transaction(&state, &ns, statements).await;
+    }
     let Some(query) = value
         .get("query")
         .and_then(Value::as_str)
@@ -794,6 +802,87 @@ async fn admin_sql(
                 (Err(e), _) => json_status(500, json!({ "error": e.0 })),
             }
         }
+    }
+}
+
+// a whole transaction in one request: `{"transaction": [{query, params}, ...]}`
+// runs as one worker job, so the namespace is held only while its statements
+// execute, never across a client's round trips between steps. any failing
+// statement rolls the transaction back and names its index.
+async fn admin_sql_transaction(state: &Arc<AppState>, ns: &str, statements: &Value) -> Response {
+    let Some(statements) = statements.as_array().filter(|s| !s.is_empty()) else {
+        return json_status(
+            400,
+            json!({ "error": "transaction must be a non-empty array of statements" }),
+        );
+    };
+    let mut parsed = Vec::with_capacity(statements.len());
+    for (index, statement) in statements.iter().enumerate() {
+        let Some(query) = statement.get("query").and_then(Value::as_str) else {
+            return json_status(
+                400,
+                json!({ "error": "transaction statement is missing its query", "statement": index }),
+            );
+        };
+        if is_transaction_control(query) {
+            return json_status(
+                400,
+                json!({ "error": "transaction control is not allowed in a transaction statement", "statement": index }),
+            );
+        }
+        match admin_sql_params(statement) {
+            Ok(params) => parsed.push((query.to_string(), params)),
+            Err(error) => return json_status(400, json!({ "error": error, "statement": index })),
+        }
+    }
+    let namespace = match state.manager.get(ns) {
+        Ok(n) => n,
+        Err(e) => return json_status(400, json!({ "error": e })),
+    };
+    let tables = state.ctx.clone();
+    let result = namespace
+        .run_admin_sql(move |conn| {
+            conn.execute_batch("BEGIN")
+                .map_err(|e| (None, e.to_string()))?;
+            let total_changes = conn.total_changes();
+            let mut results = Vec::with_capacity(parsed.len());
+            let mut outcome = Ok(());
+            for (index, (query, params)) in parsed.iter().enumerate() {
+                let before = conn.total_changes();
+                let mut db = RusqliteDb::guarded(conn, &tables.tables);
+                match db.query(query, params) {
+                    Ok(rows) => results.push((rows, rows_changed(conn, before))),
+                    Err(e) => {
+                        outcome = Err((Some(index), e.0));
+                        break;
+                    }
+                }
+            }
+            if outcome.is_ok() {
+                outcome = conn
+                    .execute_batch("COMMIT")
+                    .map_err(|e| (None, e.to_string()));
+            }
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+            outcome.map(|()| (results, conn.total_changes() > total_changes))
+        })
+        .await;
+    match result {
+        Ok((results, changed)) => {
+            if changed {
+                state.wake.wake(ns, "");
+            }
+            let results: Vec<Value> = results
+                .iter()
+                .map(|(rows, changes)| {
+                    json!({ "rows": rows.iter().map(row_to_json).collect::<Vec<_>>(), "changes": changes })
+                })
+                .collect();
+            json_status(200, json!({ "results": results }))
+        }
+        Err((index, error)) => json_status(500, json!({ "error": error, "statement": index })),
     }
 }
 
