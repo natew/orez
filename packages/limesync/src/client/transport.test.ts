@@ -997,6 +997,62 @@ describe('Orez HTTP transport', () => {
     await eventually(() => expect(pushRequests).toEqual([[1], [2], [3]]), 5_000)
   })
 
+  test('a batch the codec grows past the request ceiling is split in order', async () => {
+    const firstPushStarted = defer<void>()
+    const releaseFirstPush = defer<void>()
+    const pushRequests: number[][] = []
+    // stands in for encrypted columns, which grow each mutation after batching.
+    const payloadCodec: PayloadCodec = {
+      id: 'test-growing-codec',
+      async encodePush(body) {
+        return {
+          ...body,
+          mutations: body.mutations.map((mutation) => ({
+            ...mutation,
+            args: [...mutation.args, 'x'.repeat(300 * 1024)],
+          })),
+        } as PushRequest
+      },
+      async decodePull(response) {
+        return response
+      },
+    }
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = recordRequest(input, init)
+      if (request.path === '/pull') {
+        return jsonResponse({ cookie: request.body.cookie, unchanged: true })
+      }
+      const ids = request.body.mutations.map((mutation: any) => mutation.id)
+      pushRequests.push(ids)
+      if (ids[0] === 1) {
+        firstPushStarted.resolve()
+        await releaseFirstPush.promise
+      }
+      return jsonResponse({
+        pushResponse: {
+          mutations: request.body.mutations.map((mutation: any) => ({
+            id: { clientID: mutation.clientID, id: mutation.id },
+            result: {},
+          })),
+        },
+      })
+    })
+    const transport = installHttpPullTransport({ origin: ORIGIN, fetch, payloadCodec })
+    transports.push(transport)
+    const { messages, socket } = openRawSocketWithMessages()
+    await eventually(() =>
+      expect(messages.some((message) => message[0] === 'connected')).toBe(true)
+    )
+    socket.send(['push', pushBody(1)])
+    await firstPushStarted.promise
+    const wide = 'x'.repeat(300 * 1024)
+    socket.send(['push', pushBody(2, wide)])
+    socket.send(['push', pushBody(3, wide)])
+    releaseFirstPush.resolve()
+    await eventually(() => expect(pushRequests).toEqual([[1], [2], [3]]), 5_000)
+    expect(transport.connections).toBe(1)
+  })
+
   test('encodes each push attempt inside the existing FIFO push chain', async () => {
     const firstEncodeStarted = defer<void>()
     const releaseFirstEncode = defer<void>()

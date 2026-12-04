@@ -1046,6 +1046,28 @@ class HttpConnection implements SyncConnection {
 
   private async push({ body, frameCount, mutationCount }: PushBatch) {
     const encodedBody = await this.state.payloadCodec.encodePush(body as PushRequest)
+    // the batch byte cap is measured before the codec, and encrypted columns
+    // can grow a batch past the request ceiling. Sending it whole is refused on
+    // every reconnect, so split it in order until each half fits.
+    const pushBody = parsePushBody(body)
+    if (
+      pushBody &&
+      pushBody.mutations.length > 1 &&
+      jsonByteLength(encodedBody) > MAX_HTTP_REQUEST_BYTES
+    ) {
+      const half = Math.ceil(pushBody.mutations.length / 2)
+      for (const mutations of [
+        pushBody.mutations.slice(0, half),
+        pushBody.mutations.slice(half),
+      ]) {
+        await this.push({
+          body: { ...pushBody, mutations },
+          frameCount: 1,
+          mutationCount: mutations.length,
+        })
+      }
+      return
+    }
     const response = (await this.postJSON('/push', encodedBody)) as {
       pushResponse?: unknown
     }
