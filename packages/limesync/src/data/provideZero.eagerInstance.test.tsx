@@ -12,13 +12,13 @@
 // discarded, or never flushed — workers, double-rendered roots, concurrent
 // React — the same hole opens.
 
-import { act, StrictMode } from 'react'
+import { act, StrictMode, Suspense } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { renderToString } from 'react-dom/server'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import { useZero } from '../zero/react.js'
-import { createBuilder, createSchema, string, table } from '../zero/zero.js'
+import { createBuilder, createSchema, string, table, Zero } from '../zero/zero.js'
 
 // counting constructions is the whole point here, so Zero is faked: a real
 // client would open a store and a socket per test.
@@ -28,11 +28,21 @@ const fakeZero = vi.hoisted(() => {
     readonly clientID: string
     readonly context = {}
     readonly query = {}
+    private readonly connectionListeners = new Set<() => void>()
     readonly connection = {
-      state: { current: { name: 'connecting' }, subscribe: () => () => {} },
+      state: {
+        current: { name: 'connecting' },
+        subscribe: (listener: () => void) => {
+          this.connectionListeners.add(listener)
+          return () => this.connectionListeners.delete(listener)
+        },
+      },
       connect: vi.fn(async () => {}),
     }
-    readonly close = vi.fn()
+    readonly close = vi.fn(() => {
+      this.connection.state.current = { name: 'closed' }
+      for (const listener of this.connectionListeners) listener()
+    })
     readonly delete = vi.fn(async () => ({ errors: [] }))
     readonly run = vi.fn(async () => [])
     constructor(options: { userID?: string }) {
@@ -148,6 +158,34 @@ test('the first committed render already carries the real instance', () => {
   expect(clientIDs.length).toBeGreaterThan(0)
   expect(clientIDs).not.toContain('disabled')
   expect(clientIDs[0]).toBe(fakeZero.instances[0].clientID)
+})
+
+test('closing the client of a suspended provider clears the facade', async () => {
+  const client = makeClient()
+  const external = new Zero({ schema, userID: 'external', kvStore: 'mem' })
+  const pending = new Promise<never>(() => {})
+  function Pending() {
+    throw pending
+  }
+
+  root = createRoot(container)
+  await act(async () => {
+    root?.render(
+      <Suspense fallback={<span>loading</span>}>
+        <client.ProvideZero zero={external} userID="external">
+          <Pending />
+        </client.ProvideZero>
+      </Suspense>
+    )
+  })
+  expect(container.textContent).toBe('loading')
+  await expect(client.waitForZero({ signal: AbortSignal.abort() })).resolves.toBe(
+    external
+  )
+  await act(async () => {
+    await external.close()
+  })
+  await expect(client.waitForZero({ signal: AbortSignal.abort() })).rejects.toThrow()
 })
 
 test('StrictMode double-invoked render constructs exactly one instance', () => {

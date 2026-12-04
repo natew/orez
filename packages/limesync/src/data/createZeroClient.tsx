@@ -385,6 +385,7 @@ export function createZeroClientInternal<
   const zeroRuntime = instance.runtime as typeof instance.runtime & {
     zero: ZeroInstance | null
     readyWaiters: Set<(instance: ZeroInstance) => void>
+    unwatchExternalZero?: (() => void) | undefined
   }
 
   // register for global run() helper
@@ -606,11 +607,25 @@ export function createZeroClientInternal<
   // run(), and waitForZero() resolve identically either way.
   function publishZeroInstance(zeroInstance: ZeroInstance): boolean {
     if (zeroInstance === zeroRuntime.zero) return false
+    const external = externalInstances.keys.has(zeroInstance)
+    if (external && zeroInstance.connection.state.current.name === 'closed') return false
     // retiring the outgoing client and activating the replacement is one step:
     // a write queued against the client being replaced must not land on its
     // replacement, and fencing from a separate effect let the two orders drift.
     if (zeroRuntime.zero) mutationLifecycle.fence()
+    zeroRuntime.unwatchExternalZero?.()
     zeroRuntime.zero = zeroInstance
+    // an external owner can close a client published by an abandoned render.
+    zeroRuntime.unwatchExternalZero = external
+      ? zeroInstance.connection.state.subscribe(() => {
+          if (
+            zeroRuntime.zero === zeroInstance &&
+            zeroInstance.connection.state.current.name === 'closed'
+          ) {
+            forgetZeroInstance(zeroInstance)
+          }
+        })
+      : undefined
     mutationLifecycle.activate()
     const runner: ZeroRunner = (query, options) => zeroInstance.run(query as any, options)
     // the instance-keyed runner is what run() dispatches owned namespaces to;
@@ -975,6 +990,8 @@ export function createZeroClientInternal<
 
   function unpublishZeroInstance(instanceToInvalidate: ZeroInstance): boolean {
     if (zeroRuntime.zero !== instanceToInvalidate) return false
+    zeroRuntime.unwatchExternalZero?.()
+    zeroRuntime.unwatchExternalZero = undefined
     zeroRuntime.zero = null
     instance.runner = null
     setRunner(null)
@@ -988,13 +1005,16 @@ export function createZeroClientInternal<
     return unpublishZeroInstance(instanceToInvalidate)
   }
 
-  function invalidateZeroInstance(instanceToInvalidate: ZeroInstance | null): void {
-    if (!instanceToInvalidate) return
-
+  function forgetZeroInstance(instanceToInvalidate: ZeroInstance): void {
     mutationLifecycle.fence()
     if (clearZeroInstanceReferences(instanceToInvalidate)) {
       zeroInstanceVersion?.emit(zeroInstanceVersion.value + 1)
     }
+  }
+
+  function invalidateZeroInstance(instanceToInvalidate: ZeroInstance | null): void {
+    if (!instanceToInvalidate) return
+    forgetZeroInstance(instanceToInvalidate)
     try {
       instanceToInvalidate.close()
     } catch {
@@ -1297,7 +1317,9 @@ export function createZeroClientInternal<
         typeof (props as { cacheURL?: string }).cacheURL === 'string' ||
         typeof (props as { server?: string }).server === 'string'
       const syncDisabled =
-        Boolean(disable) || (!hasExplicitSync && !hasSyncTables && Boolean(localStore))
+        Boolean(disable) ||
+        externalZero?.connection.state.current.name === 'closed' ||
+        (!hasExplicitSync && !hasSyncTables && Boolean(localStore))
       // resolve the auth token first: a real logout (token gone) must clear
       // authData so client mutators don't keep running as the old user, while a
       // transient authData blip with the token still present (session refresh, tab
