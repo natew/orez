@@ -1233,28 +1233,48 @@ fn batched_relevance(
         // queries need to be checked against the next tile of changed keys.
         let budget = SQL_BIND_LIMIT - 2;
         let hash_count = queries.len();
-        let (hc, kc) = if keys.len() <= budget / 2 {
-            (budget - keys.len(), keys.len())
+        let key_width = if keys.len() <= budget / 2 {
+            keys.len()
         } else if hash_count <= budget / 2 {
-            (hash_count, budget - hash_count)
+            budget - hash_count
         } else {
             let total = hash_count + keys.len();
-            let hc = ((budget * hash_count + total / 2) / total).clamp(1, budget - 1);
-            (hc, budget - hc)
+            budget - ((budget * hash_count + total / 2) / total).clamp(1, budget - 1)
         };
-        for key_chunk in keys.chunks(kc) {
+        for key_chunk in keys.chunks(key_width) {
+            let mut key_params: Vec<_> = key_chunk.iter().map(|&pk| text(pk)).collect();
+            if queries.len() > budget - key_params.len() {
+                // probe the group index once when several hash tiles would
+                // otherwise have to seek the same absent keys.
+                let mut params = vec![text(group), text(table)];
+                params.append(&mut key_params);
+                for row in db.query(
+                    &format!(
+                        "SELECT rowPk FROM _zsync_row_refs
+                         WHERE clientGroupID = ? AND rowTable = ? AND refcount > 0
+                           AND rowPk IN ({})",
+                        vec!["?"; key_chunk.len()].join(", "),
+                    ),
+                    &params,
+                )? {
+                    key_params.push(text(str_col(row.get("rowPk"))?));
+                }
+                if key_params.is_empty() {
+                    continue;
+                }
+            }
             let resolved_before = relevant.len();
-            for hash_chunk in queries.chunks(hc) {
+            for hash_chunk in queries.chunks(budget - key_params.len()) {
                 let mut params = vec![text(group), text(table)];
                 params.extend(hash_chunk.iter().map(|q| text(q.hash.as_str())));
-                params.extend(key_chunk.iter().map(|&pk| text(pk)));
+                params.extend(key_params.iter().cloned());
                 for row in db.query(
                     &format!(
                         "SELECT DISTINCT hash FROM _zsync_query_rows
                          WHERE clientGroupID = ? AND rowTable = ?
                            AND hash IN ({}) AND rowPk IN ({})",
                         vec!["?"; hash_chunk.len()].join(", "),
-                        vec!["?"; key_chunk.len()].join(", "),
+                        vec!["?"; key_params.len()].join(", "),
                     ),
                     &params,
                 )? {
