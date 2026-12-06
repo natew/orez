@@ -86,8 +86,8 @@ export function createSyncRoutes<S extends Schema>(options: SyncRoutesOptions<S>
         request,
         authData: opened.authData,
       })
-    } catch (error) {
-      console.error('[zero:push] error', error)
+    } catch {
+      console.error('[zero:push] error')
       return new Response('internal error', { status: 500 })
     }
   }
@@ -117,12 +117,19 @@ export function createSyncRoutes<S extends Schema>(options: SyncRoutesOptions<S>
 
     async pull(request: Request) {
       try {
-        const authData = await options.authData(request)
-        const response = await options.transformQueries({ authData, request })
+        const opened = await open(request, SHARED_NAMESPACE)
+        if (opened instanceof Response) return opened
+        const response = await options.transformQueries({
+          authData: opened.authData,
+          request,
+        })
         const body = Array.isArray(response) ? { queries: response } : response
-        return Response.json({ queryTransformVersion: 0, ...body })
-      } catch (error) {
-        console.error('[zero:pull] error', error)
+        return Response.json(
+          { queryTransformVersion: 0, ...body },
+          { headers: { 'cache-control': 'no-store' } }
+        )
+      } catch {
+        console.error('[zero:pull] error')
         return new Response('internal error', { status: 500 })
       }
     },
@@ -141,11 +148,10 @@ export function createSyncRoutes<S extends Schema>(options: SyncRoutesOptions<S>
       const opened = await open(request, namespace)
       if (opened instanceof Response) return opened
       const { authData } = opened
-      return Response.json({
-        userID: authData?.id ?? 'anon',
-        ...(authData ? { authData } : {}),
-        namespace,
-      })
+      return Response.json(
+        { userID: authData?.id ?? 'anon', ...(authData ? { authData } : {}), namespace },
+        { headers: { 'cache-control': 'no-store' } }
+      )
     },
 
     // mints a wake capability so a local-dev wake socket authorizes against the
@@ -166,6 +172,7 @@ export function createSyncRoutes<S extends Schema>(options: SyncRoutesOptions<S>
         typeof body !== 'object' ||
         !('namespace' in body) ||
         typeof body.namespace !== 'string' ||
+        (!isSharedNamespace(body.namespace) && !KEYED_NAMESPACE.test(body.namespace)) ||
         !('token' in body) ||
         typeof body.token !== 'string'
       ) {

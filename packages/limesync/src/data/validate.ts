@@ -83,7 +83,7 @@ const typeOf = (kind: string) => (value: unknown, path: PropertyKey[]) =>
 export const string = () => check<string>('string', typeOf('string'))
 export const number = () =>
   check<number>('number', (value, path) =>
-    typeof value === 'number' && !Number.isNaN(value)
+    typeof value === 'number' && Number.isFinite(value)
       ? undefined
       : { message: 'expected number', path }
   )
@@ -137,8 +137,11 @@ export const object = <const S extends Shape>(entries: S) =>
     'object',
     (value, path) => {
       if (!isRecord(value)) return { message: 'expected object', path }
-      for (const key in entries) {
-        const issue = entries[key]!.test(value[key], [...path, key])
+      for (const [key, property] of Object.entries(entries)) {
+        const issue = property.test(Object.hasOwn(value, key) ? value[key] : undefined, [
+          ...path,
+          key,
+        ])
         if (issue) return issue
       }
     },
@@ -167,8 +170,8 @@ export const tuple = <const C extends readonly Check<unknown>[]>(items: C) =>
 export const record = <T>(_key: Check<string> | Check<number>, item: Check<T>) =>
   check<Record<string, T>>('record', (value, path) => {
     if (!isRecord(value)) return { message: 'expected object', path }
-    for (const key in value) {
-      const issue = item.test(value[key], [...path, key])
+    for (const [key, entry] of Object.entries(value)) {
+      const issue = item.test(entry, [...path, key])
       if (issue) return issue
     }
   })

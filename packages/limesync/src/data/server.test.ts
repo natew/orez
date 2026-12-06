@@ -10,6 +10,7 @@ import {
   type ZeroServerTransaction,
 } from './server.js'
 import * as v from './validate'
+import { where } from './where.js'
 import { zql } from './zql.js'
 
 import type { AuthData, MutatorContext } from './types.js'
@@ -53,7 +54,7 @@ function createTestExecutor(
       },
     },
     async run() {
-      return []
+      return undefined
     },
   } as unknown as ZeroServerTransaction<typeof schema>
 
@@ -119,6 +120,37 @@ describe('createZeroServerBindings', () => {
       })
     ).rejects.toThrow('not authenticated')
     expect(seenAuthData).toBe(null)
+    expect(rows).toEqual([])
+  })
+
+  test('query-only admin mode evaluates the mutation permission', async () => {
+    const rows: ProjectRow[] = []
+    const permit = vi.fn(() => false)
+    const permission = where('project', permit)
+    const bindings = createZeroServerBindings({
+      schema,
+      defaultAllowAdminRole: 'queries',
+      models: {
+        project: {
+          mutate: {
+            create: async ({ can, tx }: MutatorContext, value: ProjectRow) => {
+              await can(permission, value.id)
+              await tx.mutate.project.insert(value)
+            },
+          },
+        },
+      },
+    })
+    const { executor } = createTestExecutor(bindings.mutators, rows)
+
+    await expect(
+      executor.execute(
+        'project|create',
+        { id: 'project-1', ownerId: 'user-1', name: 'first' },
+        { userID: 'user-1', authData: { id: 'user-1', role: 'admin' } }
+      )
+    ).rejects.toThrow('Not Allowed')
+    expect(permit).toHaveBeenCalledOnce()
     expect(rows).toEqual([])
   })
 
@@ -228,6 +260,13 @@ describe('createSyncQueries', () => {
     const entry = (hostQueries as Record<string, Record<string, { fn?: unknown }>>)
       .project.byOwner
     expect(typeof entry.fn).toBe('function')
+  })
+
+  test('query argument validation requires own fields and finite numbers', () => {
+    const args = v.object({ amount: v.number() })
+    expect(v.parse(args, { amount: 1 })).toEqual({ amount: 1 })
+    expect(() => v.parse(args, { amount: Infinity })).toThrow('expected number')
+    expect(() => v.parse(args, Object.create({ amount: 1 }))).toThrow('expected number')
   })
 
   test('reports an unregistered name as absent', () => {

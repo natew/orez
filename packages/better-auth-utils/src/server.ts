@@ -58,15 +58,18 @@ export async function getAuthDataFromRequest(
   // web requests (cookie + bearer both present) to an `anon` identity.
   try {
     const session = await authServer.api.getSession({ headers: req.headers })
-    if (session?.user) {
+    if (typeof session?.user?.id === 'string' && session.user.id) {
       return {
         id: session.user.id,
-        email: session.user.email || undefined,
+        email:
+          typeof session.user.email === 'string'
+            ? session.user.email || undefined
+            : undefined,
         role: session.user.role === 'admin' ? 'admin' : undefined,
       }
     }
-  } catch (err) {
-    console.warn(`Error validating session`, err)
+  } catch {
+    console.warn('Error validating session')
     // session auth failed, try JWT
   }
 
@@ -77,12 +80,13 @@ export async function getAuthDataFromRequest(
   if (jwtToken) {
     try {
       const payload = await validateToken(jwtToken, tokenOptions)
-      const userId = (payload as any)?.id || payload?.sub
-      if (userId) {
+      const userId =
+        typeof payload.id === 'string' && payload.id ? payload.id : payload.sub
+      if (typeof userId === 'string' && userId) {
         return {
-          id: userId as string,
-          email: (payload as any).email as string | undefined,
-          role: (payload as any).role === 'admin' ? 'admin' : undefined,
+          id: userId,
+          email: typeof payload.email === 'string' ? payload.email : undefined,
+          role: payload.role === 'admin' ? 'admin' : undefined,
         }
       }
     } catch (err) {

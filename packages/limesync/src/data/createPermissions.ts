@@ -44,12 +44,29 @@ export function createPermissions<Schema extends ZeroSchema>({
     objOrId: Record<string, any> | string,
     tableNameOverride?: TableName
   ) {
-    // check admin bypass for queries
-    const adminBypassQueries = adminRoleMode === 'all' || adminRoleMode === 'queries'
-    if (adminBypassQueries && authData?.role === 'admin') {
+    if (
+      authData?.role === 'admin' &&
+      (adminRoleMode === 'all' || adminRoleMode === 'queries')
+    ) {
       return eb.cmpLit(true, '=', true)
     }
 
+    return buildPermissionCondition(
+      authData,
+      eb,
+      permissionWhere,
+      objOrId,
+      tableNameOverride
+    )
+  }
+
+  function buildPermissionCondition(
+    authData: AuthData | null,
+    eb: ExpressionBuilder<any, any>,
+    permissionWhere: PermissionsWhere,
+    objOrId: Record<string, any> | string,
+    tableNameOverride?: TableName
+  ) {
     const tableName = tableNameOverride || getWhereTableName(permissionWhere)
 
     if (!tableName) {
@@ -137,7 +154,7 @@ export function createPermissions<Schema extends ZeroSchema>({
     try {
       query = queryBase
         .where((eb) => {
-          return buildPermissionQuery(authData, eb, where, obj)
+          return buildPermissionCondition(authData, eb, where, obj, tableName)
         })
         .one()
 

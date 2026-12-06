@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, test, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({
   createAuthClient: vi.fn(),
   request: vi.fn(),
+  subscribe: vi.fn(),
 }))
 
 vi.mock('better-auth/client', () => ({
@@ -30,14 +31,15 @@ vi.mock('@o/helpers', () => ({
 
 import { createBetterAuthClient } from './createAuthClient'
 
-describe('createBetterAuthClient signOut', () => {
+describe('createBetterAuthClient', () => {
   beforeEach(() => {
     mocks.request.mockReset()
     mocks.createAuthClient.mockReset()
+    mocks.subscribe.mockReset().mockReturnValue(vi.fn())
     mocks.createAuthClient.mockReturnValue({
       $fetch: mocks.request,
       useSession: {
-        subscribe: vi.fn(() => vi.fn()),
+        subscribe: mocks.subscribe,
       },
     })
   })
@@ -82,5 +84,28 @@ describe('createBetterAuthClient signOut', () => {
 
     await expect(client.authClient.signOut()).rejects.toBe(error)
     expect(onAuthStateChange).not.toHaveBeenCalled()
+  })
+
+  test('publishes a JWT only for its current session and clears it on logout', async () => {
+    const first = Promise.withResolvers<{ data: { token: string }; error: null }>()
+    const second = Promise.withResolvers<{ data: { token: string }; error: null }>()
+    mocks.request.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+    const client = createBetterAuthClient({ useJWT: true })
+    const update = mocks.subscribe.mock.calls[0]![0]
+
+    update({ data: { session: { id: 'first-session', userId: 'first-user' } } })
+    update({ data: { session: { id: 'second-session', userId: 'second-user' } } })
+    second.resolve({ data: { token: 'second-token' }, error: null })
+    await second.promise
+    await Promise.resolve()
+    expect(client.getAuth().token).toBe('second-token')
+
+    first.resolve({ data: { token: 'first-token' }, error: null })
+    await first.promise
+    await Promise.resolve()
+    expect(client.getAuth().token).toBe('second-token')
+
+    update({ data: null })
+    expect(client.getAuth()).toMatchObject({ state: 'logged-out', token: null })
   })
 })

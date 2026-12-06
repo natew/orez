@@ -143,9 +143,12 @@ export function createBetterAuthClient<const Opts extends BetterAuthClientProps<
         } as Opts)
   })()
 
+  const savedState = stateStorage.get()
   const authState = createEmitter<AuthState<TUser>>(
     'authState',
-    stateStorage.get() || empty,
+    savedState
+      ? { ...savedState, token: savedState.session ? savedState.token : null }
+      : empty,
     { comparator: isEqualDeepLite }
   )
 
@@ -154,6 +157,7 @@ export function createBetterAuthClient<const Opts extends BetterAuthClientProps<
   const setState = (update: Partial<AuthState<TUser>>) => {
     const current = authState.value!
     const next = { ...current, ...update }
+    if (!next.session) next.token = null
     stateStorage.set(next)
     authState.emit(next)
 
@@ -199,7 +203,8 @@ export function createBetterAuthClient<const Opts extends BetterAuthClientProps<
   function subscribeToAuthEffect() {
     dispose?.()
 
-    dispose = authClient.useSession.subscribe(async (props) => {
+    const client = authClient
+    dispose = client.useSession.subscribe((props) => {
       const { data: dataGeneric, isPending, error } = props
 
       if (error) {
@@ -243,29 +248,36 @@ export function createBetterAuthClient<const Opts extends BetterAuthClientProps<
             }
 
       // detect new session
+      const session = sessionUpdate.session
       const previousSession = authState.value?.session
       const isNewSession =
-        data?.session &&
+        session &&
         (!previousSession ||
-          previousSession.id !== data.session.id ||
-          previousSession.userId !== data.session.userId)
+          previousSession.id !== session.id ||
+          previousSession.userId !== session.userId)
 
       setState({
         state: nextState,
         ...sessionUpdate,
+        ...(isNewSession ? { token: null } : {}),
       })
 
       // fetch JWT token when useJWT is enabled (for native/tauri apps)
-      if (useJWT && data?.session && (isNewSession || !authState.value.token)) {
-        if (isNewSession && authState.value.token) {
-          setState({ token: null })
-        }
-
-        getValidToken().then((token) => {
-          if (token) {
-            setState({ token })
-          }
-        })
+      if (useJWT && client === authClient && session && !authState.value.token) {
+        void getValidToken().then(
+          (token) => {
+            const current = authState.value?.session
+            if (
+              token &&
+              client === authClient &&
+              current?.id === session.id &&
+              current.userId === session.userId
+            ) {
+              setState({ token })
+            }
+          },
+          () => console.error('Error fetching token')
+        )
       }
     })
   }
@@ -281,10 +293,11 @@ export function createBetterAuthClient<const Opts extends BetterAuthClientProps<
   async function getValidToken(): Promise<string | undefined> {
     const res = await authClient.$fetch('/token')
     if (res.error) {
-      console.error(`Error fetching token: ${res.error.statusText}`)
+      console.error('Error fetching token')
       return undefined
     }
-    return (res.data as any)?.token as string | undefined
+    const token = (res.data as { token?: unknown } | null)?.token
+    return typeof token === 'string' ? token : undefined
   }
 
   const clearAuthClientToken = () => {
