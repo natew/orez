@@ -77,6 +77,18 @@ describe('drizzleZeroConfig', () => {
     expect(updateFieldType).toBe('Ada')
   })
 
+  test('reads only explicitly configured tables and columns', () => {
+    const widgets = sqliteTable('widgets', { id: text().primaryKey(), toString: text() })
+    const tables = { widgets: { id: true } } as unknown as {
+      widgets: { id: true; toString?: false }
+      valueOf?: false
+    }
+    const schema = drizzleZeroConfig({ widgets, valueOf: posts }, { tables })
+
+    expect(Object.keys(schema.tables)).toEqual(['widgets'])
+    expect(Object.keys(schema.tables.widgets.columns)).toEqual(['id'])
+  })
+
   test('maps SQLite tables, columns, defaults, and composite primary keys', () => {
     const schema = drizzleZeroConfig(
       { users, posts, groups, memberships, relations },

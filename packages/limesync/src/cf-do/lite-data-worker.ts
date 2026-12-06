@@ -447,9 +447,10 @@ function schemaFeedTables(
 
 function projectedRow(table: ProjectedTable, row: unknown): unknown {
   if (!isRecord(row)) return row
-  const projected: JsonRecord = {}
+  const projected: JsonRecord = Object.create(null)
   for (const [source, target] of table.columns) {
-    if (source in row && !(target in projected)) projected[target] = row[source]
+    if (Object.hasOwn(row, source) && !(target in projected))
+      projected[target] = row[source]
   }
   for (const column of table.optionalColumns) {
     if (!(column in projected)) projected[column] = null
@@ -467,7 +468,7 @@ function declareOptionalColumns(
   projected: JsonRecord,
   tables: Iterable<ProjectedTable>
 ): void {
-  const declared: Record<string, string[]> = {}
+  const declared: Record<string, string[]> = Object.create(null)
   for (const table of tables) {
     if (table.optionalColumns.size > 0) declared[table.name] = [...table.optionalColumns]
   }
@@ -528,7 +529,7 @@ function projectFeedBody(
   }
 
   if (isRecord(value.tables)) {
-    const tables: Record<string, unknown> = {}
+    const tables: Record<string, unknown> = Object.create(null)
     const included = new Set<ProjectedTable>()
     for (const [rawName, rows] of Object.entries(value.tables)) {
       const table = feedTables.get(stripPublicPrefix(rawName))

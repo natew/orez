@@ -535,11 +535,11 @@ export const createZeroTableBuilder = <
 
   const isColumnBuilder = (value: unknown): value is ColumnBuilder<any> =>
     typeof value === 'object' && value !== null && 'schema' in value
-  const mappedColumns: Record<string, ColumnBuilder<any>> = {}
+  const mappedColumns: Record<string, ColumnBuilder<any>> = Object.create(null)
 
   for (const [key, column] of Object.entries(tableColumns)) {
     const columnConfig =
-      typeof columns === 'object' && columns !== null
+      typeof columns === 'object' && columns !== null && Object.hasOwn(columns, key)
         ? (columns as Record<string, unknown>)[key]
         : undefined
     const override = isColumnBuilder(columnConfig)
@@ -806,8 +806,12 @@ export const drizzleZeroConfig = <
     if (!value) throw new Error(`${prefix}: ${entryName} is not defined`)
 
     if (is(value, Table)) {
-      const tableConfig = config?.tables?.[entryNameKey as keyof TColumnConfig]
-      if (config?.tables && (tableConfig === false || tableConfig === undefined)) {
+      const configured = config?.tables
+      const tableConfig =
+        configured && Object.hasOwn(configured, entryNameKey)
+          ? configured[entryNameKey as keyof TColumnConfig]
+          : undefined
+      if (configured && (tableConfig === false || tableConfig === undefined)) {
         debugLog(config.debug, `Skipping table ${entryName}`)
         continue
       }
@@ -850,12 +854,12 @@ export const drizzleZeroConfig = <
       ) {
         throw new Error(`${prefix}: Conflicting relation exports for ${tableKey}`)
       }
-      for (const [relationName, relation] of Object.entries(entries)) {
-        if (relationName in existing.relations) {
+      for (const relationName of Object.keys(entries)) {
+        if (Object.hasOwn(existing.relations, relationName)) {
           throw new Error(`${prefix}: Duplicate relationship ${tableKey}.${relationName}`)
         }
-        existing.relations[relationName] = relation
       }
+      existing.relations = { ...existing.relations, ...entries }
     }
   }
 
@@ -868,7 +872,9 @@ export const drizzleZeroConfig = <
     throw new Error(`${prefix}: No SQLite tables found in the input`)
   }
 
-  const relationships: Record<string, Record<string, ZeroRelationship>> = {}
+  const relationships: Record<string, Record<string, ZeroRelationship>> = Object.create(
+    null
+  )
   for (const relationConfig of discoveredRelations.values()) {
     for (const relation of Object.values(relationConfig.relations)) {
       const normalized = normalizeRelation({ schema, relation })
@@ -890,13 +896,14 @@ export const drizzleZeroConfig = <
           `${prefix}: Relationship ${normalized.sourceTableName}.${normalized.relationName} conflicts with a column`
         )
       }
-      if (relationships[normalized.sourceTableName]?.[normalized.relationName]) {
+      const sourceRelations = relationships[normalized.sourceTableName]
+      if (sourceRelations && Object.hasOwn(sourceRelations, normalized.relationName)) {
         throw new Error(
           `${prefix}: Duplicate relationship ${normalized.sourceTableName}.${normalized.relationName}`
         )
       }
       relationships[normalized.sourceTableName] = {
-        ...relationships[normalized.sourceTableName],
+        ...sourceRelations,
         [normalized.relationName]: normalized.hops,
       }
     }
