@@ -1,3 +1,3 @@
-import '@o/native/limesync-zero/nitro.json'
+import 'limesync/native/nitro.json'
 
 export * from './plain.js'

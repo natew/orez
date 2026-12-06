@@ -148,6 +148,7 @@
       "one-native": "./dist/zero/native/one.js",
       "default": "./dist/zero/native/plain.js"
     },
+    "./native/nitro.json": "./native/nitro.json",
     "./zero/op-sqlite": {
       "types": "./dist/zero/op-sqlite.d.ts",
       "import": "./dist/zero/op-sqlite.js",
@@ -268,16 +269,12 @@
     "ws": "^8.19.0"
   },
   "peerDependencies": {
-    "@o/native": "*",
     "vite": ">=5",
     "react": "*",
     "better-auth": ">=1.6.0 <2",
     "one": "*"
   },
   "peerDependenciesMeta": {
-    "@o/native": {
-      "optional": true
-    },
     "vite": {
       "optional": true
     },
@@ -308,6 +305,7 @@
   },
   "files": [
     "dist",
+    "native",
     "virtual-app.d.ts",
     "LICENSE",
     "README.md"
