@@ -1,4 +1,5 @@
 import { createRoomHost, type RoomHost, type RoomLimits } from './host.js'
+import { ROOM_TICKET_PARAM } from './path.js'
 import { admitRoom } from './ticket.js'
 
 /**
@@ -85,14 +86,18 @@ export class OrezRoomDO {
 // other request for a room away, and returns null for a path that is not a
 // room's. only the name picks the object, so the ticket is checked first.
 export async function routeRoom(request: Request, rooms: RoomNamespace, secret: string) {
-  const admitted = await admitRoom(new URL(request.url), secret)
+  const url = new URL(request.url)
+  const admitted = await admitRoom(url, secret)
   if (admitted === null) return null
   if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket')
     return new Response('expected a websocket', { status: 426 })
   if (typeof admitted === 'number')
     return new Response('not admitted to this room', { status: admitted })
   // set, never taken from the caller: only a checked ticket names the user.
-  const forwarded = new Request(request)
+  url.searchParams.delete(ROOM_TICKET_PARAM)
+  const forwarded = new Request(url, request)
+  forwarded.headers.delete('authorization')
+  forwarded.headers.delete('cookie')
   forwarded.headers.set(ROOM_USER_HEADER, encodeURIComponent(admitted.user))
   return rooms.get(rooms.idFromName(admitted.room)).fetch(forwarded)
 }

@@ -77,6 +77,7 @@ import type { Schema } from 'orez-sync-executor/zero'
 const NAMESPACE_HEADER = 'x-orez-sync-namespace'
 const UPSTREAM_PATH_HEADER = 'x-orez-sync-upstream-path'
 const NOTIFY_IF_SUBSCRIBED_HEADER = 'x-orez-notify-if-subscribed'
+const PRODUCER_AUTHORIZED_HEADER = 'x-orez-sync-producer-authorized'
 const WAKE_SUBSCRIBER_TAG = 'orez:wake-subscriber'
 // A websocket upgrade is a GET, so the authenticated identity cannot ride the
 // body the way /pull and /push carry their claims. It rides a private header
@@ -668,6 +669,14 @@ export function createSyncWorker<Env extends SyncHostEnv, S extends Schema = Sch
           if (!(await config.authorizeNotify(request, env))) {
             return json({ error: 'forbidden' }, 403)
           }
+        } else if (route === '/realtime/produce') {
+          if (request.method !== 'GET') return json({ error: 'not found' }, 404)
+          if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
+            return json({ error: 'websocket upgrade required' }, 426)
+          }
+          if (!config.streamingManifest) {
+            return json({ error: 'namespace streams no fields' }, 404)
+          }
         } else if (isAdmin) {
           const authorized = config.authorizeAdmin
             ? await config.authorizeAdmin(request, env)
@@ -682,6 +691,7 @@ export function createSyncWorker<Env extends SyncHostEnv, S extends Schema = Sch
         headers.delete(IDENTITY_HEADER)
         headers.delete(WAKE_ISSUED_AT_HEADER)
         headers.delete(NOTIFY_IF_SUBSCRIBED_HEADER)
+        headers.delete(PRODUCER_AUTHORIZED_HEADER)
         let forwardedBody: ForwardedSyncBody | null = null
         const stages: [string, number][] = []
         const stageStarted = performance.now()
@@ -762,6 +772,12 @@ export function createSyncWorker<Env extends SyncHostEnv, S extends Schema = Sch
         const forwarded = forwardedBody
           ? jsonBodyRequest(request, headers, forwardedBody)
           : new Request(request, { headers })
+        if (route === '/realtime/produce') {
+          if (!(await config.authorizeProduce?.(forwarded, env))) {
+            return json({ error: 'forbidden' }, 403)
+          }
+          forwarded.headers.set(PRODUCER_AUTHORIZED_HEADER, '1')
+        }
         const id = env.SYNC_DO.idFromName(namespace)
         stages.push(['worker_prepare', performance.now() - prepared])
         const forwardStarted = performance.now()
@@ -3232,7 +3248,7 @@ export function createSyncDurableObject<
 
       if (route === '/wake' && request.method === 'GET') return this.#wake(request)
       if (route === '/realtime/produce' && request.method === 'GET') {
-        return this.#realtimeProduce(request, this.env)
+        return this.#realtimeProduce(request)
       }
       if (route === '/notify' && request.method === 'POST') {
         // a commit notification arrives at the depth of the request that wrote,
@@ -3349,16 +3365,19 @@ export function createSyncDurableObject<
       }
     }
 
-    // A producer channel. Publishing is a far stronger capability than waking,
-    // so it needs its own authorization and gets no default: a namespace that
-    // configures no authorizeProduce cannot be published to at all.
-    async #realtimeProduce(request: Request, env: Env): Promise<Response> {
+    async #realtimeProduce(request: Request): Promise<Response> {
       if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
         return json({ error: 'websocket upgrade required' }, 426)
       }
       const host = this.#realtimeHost()
       if (!host) return json({ error: 'namespace streams no fields' }, 404)
-      if (!config.authorizeProduce || !(await config.authorizeProduce(request, env))) {
+      // the worker stamps its decision on the private binding; direct callers
+      // authenticate here.
+      if (
+        !config.authorizeProduce ||
+        (request.headers.get(PRODUCER_AUTHORIZED_HEADER) !== '1' &&
+          !(await config.authorizeProduce(request, this.env)))
+      ) {
         return json({ error: 'forbidden' }, 403)
       }
       const producerID =

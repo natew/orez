@@ -1,9 +1,10 @@
 import { createServer } from 'node:http'
 
-import { afterEach, describe, expect, test } from 'vitest'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 import { WebSocket as RawSocket } from 'ws'
 
 import { connectRoom, type RoomClient } from './client.js'
+import { routeRoom } from './cloudflare.js'
 import { createRoomHost, type RoomSocket } from './host.js'
 import { attachRoomServer } from './node.js'
 import { signRoomTicket } from './ticket.js'
@@ -58,6 +59,29 @@ async function setup() {
 }
 
 describe('rooms', () => {
+  test('the room binding receives the verified identity without external credentials', async () => {
+    const fetch = vi.fn(async (_request: Request) => new Response())
+    const rooms = { idFromName: (name: string) => name, get: () => ({ fetch }) }
+    const url = new URL('https://example.test/__orez/room/race')
+    url.searchParams.set('ticket', await signRoomTicket(SECRET, 'race', 'player'))
+    const request = new Request(url, {
+      headers: {
+        upgrade: 'websocket',
+        cookie: 'session=opaque',
+        authorization: 'Bearer opaque',
+      },
+    })
+
+    expect((await routeRoom(request, rooms, ''))?.status).toBe(403)
+    expect(fetch).not.toHaveBeenCalled()
+    expect((await routeRoom(request, rooms, SECRET))?.ok).toBe(true)
+    const forwarded = fetch.mock.calls[0]![0]
+    expect(new URL(forwarded.url).search).toBe('')
+    expect(forwarded.headers.get('x-orez-room-user')).toBe('player')
+    expect(forwarded.headers.has('cookie')).toBe(false)
+    expect(forwarded.headers.has('authorization')).toBe(false)
+  })
+
   test('members see each other, and each state arrives in the other’s snapshots', async () => {
     const { join } = await setup()
     const a = await join('a')

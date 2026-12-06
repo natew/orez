@@ -106,6 +106,7 @@ export async function admitRoom(
     return 400
   }
   if (!name || name.length > 256) return 400
+  if (!secret) return 403
   const user = await verifyRoomTicket(
     secret,
     name,

@@ -175,6 +175,11 @@ try {
   const unauthenticatedWake = await fetch(`${origin}/wake?clientID=attacker`)
   equal(unauthenticatedWake.status, 401, 'wake rejects missing capability')
 
+  const unauthenticatedProducer = await fetch(`${origin}/realtime/produce`, {
+    headers: { upgrade: 'websocket' },
+  })
+  equal(unauthenticatedProducer.status, 403, 'producer requires its own capability')
+
   const unauthenticatedNotify = await fetch(`${origin}/notify`, {
     method: 'POST',
   })
