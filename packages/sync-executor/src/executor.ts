@@ -481,16 +481,19 @@ export async function handleSyncExecutorPushRequest<S extends Schema>(options: {
   let bodyText = ''
   try {
     bodyText = await options.request.text()
+    let body: unknown
+    try {
+      body = JSON.parse(bodyText)
+    } catch {
+      throw new SyncExecutorRequestError(400, 'invalid JSON request body')
+    }
     const claims: Record<string, JsonValue> = {
       userID: options.authData?.id ?? 'anon',
     }
     if (options.authData) {
       claims.authData = options.authData as unknown as JsonValue
     }
-    const result = await options.executor.push(
-      JSON.parse(bodyText),
-      claims as NormalizedClaims
-    )
+    const result = await options.executor.push(body, claims as NormalizedClaims)
     await reportPushDiagnostics(options.diagnostics, {
       request: options.request,
       bodyText,
@@ -508,7 +511,12 @@ export async function handleSyncExecutorPushRequest<S extends Schema>(options: {
       status,
     })
     const body: Record<string, JsonValue> = {
-      error: error instanceof Error ? error.message : String(error),
+      error:
+        status >= 500
+          ? 'internal error'
+          : error instanceof Error
+            ? error.message
+            : String(error),
     }
     const headers: Record<string, string> = {}
     if (isMutationRetryError(error)) {
@@ -530,5 +538,5 @@ function pushErrorStatus(error: unknown): number {
     const status = Number(error.status)
     if (Number.isInteger(status) && status >= 400 && status <= 599) return status
   }
-  return error instanceof SyntaxError ? 400 : 500
+  return 500
 }

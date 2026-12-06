@@ -4,7 +4,9 @@ import { reportPushDiagnostics, summarizePushRequest } from './diagnostics.js'
 
 describe('push diagnostics', () => {
   test('summarizes only allowlisted scalar mutation arguments', () => {
-    const request = new Request('https://example.test/push?appID=chat&schema=chat_0')
+    const request = new Request(
+      'https://example.test/push?appID=chat&schema=chat_0&token=opaque'
+    )
     const summary = summarizePushRequest(
       request,
       JSON.stringify({
@@ -25,7 +27,7 @@ describe('push diagnostics', () => {
     )
 
     expect(summary).toEqual({
-      url: request.url,
+      url: 'https://example.test/push',
       appID: 'chat',
       schema: 'chat_0',
       clientGroupID: 'group-1',

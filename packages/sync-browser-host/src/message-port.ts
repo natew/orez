@@ -14,7 +14,7 @@ type SerializedResponse = {
   status: number
   statusText: string
   headers: [string, string][]
-  body: ArrayBuffer
+  body: ArrayBuffer | null
 }
 
 type PortRequest =
@@ -82,7 +82,7 @@ async function serializeResponse(response: Response): Promise<SerializedResponse
     status: response.status,
     statusText: response.statusText,
     headers: [...response.headers.entries()],
-    body: await response.arrayBuffer(),
+    body: response.body ? await response.arrayBuffer() : null,
   }
 }
 
@@ -138,18 +138,19 @@ export function serveBrowserSyncHostPortInternal<S extends Schema>(
             ok: true,
             value: await host.query(request.sql, request.params),
           }
-        } else {
+        } else if (request.operation === 'exec') {
           response = {
             id: request.id,
             ok: true,
             value: await host.exec(request.sql, request.params, request.metadata),
           }
+        } else {
+          throw new TypeError('unknown browser sync host operation')
         }
         await reachDuringDelivery(hooks)
         if (!disconnected) {
-          const transfer =
-            response.ok && response.response ? [response.response.body] : undefined
-          port.postMessage(response, transfer ?? [])
+          const body = response.ok ? response.response?.body : null
+          port.postMessage(response, body ? [body] : [])
         }
       } catch (error) {
         if (!disconnected) {
@@ -186,6 +187,7 @@ export function createBrowserSyncHostPortClient(
 
   port.addEventListener('message', (event: MessageEvent<PortResponse | PortEvent>) => {
     const message = event.data
+    if (!message || typeof message !== 'object') return
     if ('event' in message) {
       for (const listener of listeners) listener()
       return
@@ -208,8 +210,8 @@ export function createBrowserSyncHostPortClient(
     if (closed) return Promise.reject(new Error('browser sync host port is closed'))
     const id = nextID++
     return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject })
       port.postMessage({ ...request, id })
+      pending.set(id, { resolve, reject })
     })
   }
 

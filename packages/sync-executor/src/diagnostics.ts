@@ -102,7 +102,7 @@ export function summarizePushRequest(
 ): PushRequestSummary {
   const url = new URL(request.url)
   const empty = {
-    url: request.url,
+    url: url.origin + url.pathname,
     appID: url.searchParams.get('appID'),
     schema: url.searchParams.get('schema'),
     clientGroupID: null,
@@ -116,10 +116,10 @@ export function summarizePushRequest(
   let body: unknown
   try {
     body = JSON.parse(bodyText)
-  } catch (error) {
+  } catch {
     return {
       ...empty,
-      parseError: `failed to parse json: ${error instanceof Error ? error.message : String(error)}`,
+      parseError: 'invalid JSON request body',
     }
   }
   if (!isRecord(body)) return { ...empty, parseError: 'push body was not an object' }
@@ -202,7 +202,11 @@ export async function reportPushDiagnostics(
           origin: 'request' as const,
           reason: null,
           message:
-            input.error instanceof Error ? input.error.message : String(input.error),
+            (input.status ?? 500) >= 500
+              ? null
+              : input.error instanceof Error
+                ? input.error.message
+                : String(input.error),
           status: input.status ?? null,
           mutationIDs: [],
         }
@@ -214,7 +218,7 @@ export async function reportPushDiagnostics(
       failure,
       mutationErrors,
     })
-  } catch (error) {
-    console.error('[sync-executor] diagnostics callback failed', error)
+  } catch {
+    console.error('[sync-executor] diagnostics callback failed')
   }
 }

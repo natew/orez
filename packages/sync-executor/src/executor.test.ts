@@ -662,6 +662,26 @@ describe('sync executor', () => {
     })
   })
 
+  test('the push endpoint returns a stable error for a malformed body', async () => {
+    const { database } = sqliteDatabase()
+    const executor = createSyncExecutor({ database, effects, mutators: {}, schema })
+    const callback = vi.fn()
+    const response = await handleSyncExecutorPushRequest({
+      executor,
+      request: new Request('https://example.test/push', { method: 'POST', body: '{' }),
+      authData: { id: 'user-1' },
+      diagnostics: { callback },
+    })
+
+    expect(response.status).toBe(400)
+    await expect(response.json()).resolves.toEqual({ error: 'invalid JSON request body' })
+    expect(callback).toHaveBeenCalledWith(
+      expect.objectContaining({
+        request: expect.objectContaining({ parseError: 'invalid JSON request body' }),
+      })
+    )
+  })
+
   test('a mutation naming an inherited key is rejected, not resolved off the prototype', async () => {
     const { database, sqlite } = sqliteDatabase()
     const executor = createSyncExecutor({ database, effects, mutators: {}, schema })
