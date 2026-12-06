@@ -157,7 +157,9 @@ pub fn handle_query_pull(
     let cookie_present = body.get("cookie").is_some();
     let cookie = wire::parse_cookie(body.get("cookie"));
     let (client_id, group, cookie) = match (client_id, group, cookie) {
-        (Some(c), Some(g), Ok(cookie)) if cookie_present => (c, g, cookie),
+        (Some(c), Some(g), Ok(cookie)) if cookie_present && !c.is_empty() && !g.is_empty() => {
+            (c, g, cookie)
+        }
         _ => return Err(EngineError::bad_request("invalid pull body")),
     };
     let deleted_client_ids = match body.get("deletedClientIDs") {

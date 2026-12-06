@@ -82,8 +82,8 @@ pub fn push_validate(body: &Value) -> Result<PushPlan, EngineError> {
     if !is_record(body)
         || !body
             .get("clientGroupID")
-            .map(Value::is_string)
-            .unwrap_or(false)
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
         || !body.get("mutations").map(Value::is_array).unwrap_or(false)
         || !body
             .get("pushVersion")
@@ -104,8 +104,12 @@ pub fn push_validate(body: &Value) -> Result<PushPlan, EngineError> {
         let valid = is_record(m)
             && m.get("type").and_then(Value::as_str) == Some("custom")
             && matches!(id, Some(id) if id != 0 || is_cleanup)
-            && m.get("clientID").map(Value::is_string).unwrap_or(false)
-            && m.get("name").map(Value::is_string).unwrap_or(false)
+            && m.get("clientID")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.is_empty())
+            && m.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| !name.is_empty())
             && m.get("args").map(Value::is_array).unwrap_or(false);
         if !valid {
             return Err(EngineError::bad_request(format!(

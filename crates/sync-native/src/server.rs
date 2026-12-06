@@ -31,7 +31,7 @@ use crate::engine::{self, EngineContext};
 use crate::fault::{FaultKind, FaultPoint, FaultRegistry};
 use crate::namespace::{Manager, TxEnd, rows_changed};
 use crate::obs::{self, Counters};
-use crate::wake::WakeRegistry;
+use crate::wake::{Subscription, WakeRegistry};
 
 // ---- AppState ------------------------------------------------------------
 
@@ -1126,6 +1126,14 @@ async fn wake_ws(
         Ok(identity) => identity,
         Err(error) => return json_status(error.status, json!({ "error": error.message })),
     };
+    let client_id = params.get("clientID").cloned().unwrap_or_default();
+    // subscribe before checking storage so a concurrent revoke either appears
+    // in the persisted check or reaches this subscription.
+    let subscription = state.wake.subscribe(
+        &ns,
+        &client_id,
+        identity.as_ref().map(|identity| identity.user_id.as_str()),
+    );
     if let Some(identity) = &identity {
         let namespace = match state.manager.get(&ns) {
             Ok(namespace) => namespace,
@@ -1143,8 +1151,6 @@ async fn wake_ws(
             Err(error) => return json_status(500, json!({ "error": error.to_string() })),
         }
     }
-    let user_id = identity.map(|identity| identity.user_id);
-    let client_id = params.get("clientID").cloned().unwrap_or_default();
     // a client that cannot set headers on a WebSocket handshake offers its
     // bearer as an `orez-auth.<b64>` subprotocol (orez-lite's transport does
     // whenever it holds an auth token). RFC 6455 has the client fail a 101 that
@@ -1163,17 +1169,12 @@ async fn wake_ws(
         Some(protocol) => ws.protocols([protocol]),
         None => ws,
     };
-    ws.on_upgrade(move |socket| wake_socket(socket, state, ns, client_id, user_id))
+    ws.max_message_size(1024)
+        .max_frame_size(1024)
+        .on_upgrade(move |socket| wake_socket(socket, subscription))
 }
 
-async fn wake_socket(
-    mut socket: WebSocket,
-    state: Arc<AppState>,
-    ns: String,
-    client_id: String,
-    user_id: Option<String>,
-) {
-    let subscription = state.wake.subscribe(&ns, &client_id, user_id.as_deref());
+async fn wake_socket(mut socket: WebSocket, subscription: Subscription) {
     loop {
         tokio::select! {
             _ = subscription.waked() => {

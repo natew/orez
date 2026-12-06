@@ -288,6 +288,7 @@ pub async fn serve(config: ServeConfig) -> Result<(), String> {
     prepare_data_dir(&config.data_dir)?;
 
     let mut client_builder = Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none());
     if let Some(path) = &config.callback_ca {
@@ -387,13 +388,16 @@ fn callback_auth(client: Client, url: Url, admin_token: HeaderValue) -> AuthFn {
         let url = url.clone();
         let callback_headers = callback_headers(&headers, &admin_token);
         Box::pin(async move {
+            let request = AuthRequest { namespace };
             let response = client
                 .post(url)
                 .headers(callback_headers)
-                .json(&AuthRequest { namespace })
+                .json(&request)
                 .send()
                 .await
-                .map_err(|error| AuthError::upstream(format!("auth callback failed: {error}")))?;
+                .map_err(|error| {
+                    AuthError::upstream(format!("auth callback failed: {}", error.without_url()))
+                })?;
             if response.status() == reqwest::StatusCode::UNAUTHORIZED {
                 return Err(AuthError::unauthorized("unauthorized"));
             }
@@ -407,8 +411,19 @@ fn callback_auth(client: Client, url: Url, admin_token: HeaderValue) -> AuthFn {
                 )));
             }
             let body: Value = response.json().await.map_err(|error| {
-                AuthError::upstream(format!("auth callback returned invalid JSON: {error}"))
+                AuthError::upstream(format!(
+                    "auth callback returned invalid JSON: {}",
+                    error.without_url()
+                ))
             })?;
+            if body
+                .get("namespace")
+                .is_some_and(|granted| granted.as_str() != Some(request.namespace.as_str()))
+            {
+                return Err(AuthError::forbidden(
+                    "auth callback did not grant the requested namespace",
+                ));
+            }
             AuthClaims::from_value(body).map_err(AuthError::upstream)
         })
     })
@@ -450,7 +465,10 @@ fn callback_queries(client: Client, url: Url, admin_token: HeaderValue) -> Resol
                 .send()
                 .await
                 .map_err(|error| {
-                    QueryResolveError::upstream(format!("query transform callback failed: {error}"))
+                    QueryResolveError::upstream(format!(
+                        "query transform callback failed: {}",
+                        error.without_url()
+                    ))
                 })?;
             let status = response.status();
             if !status.is_success() {
@@ -463,7 +481,8 @@ fn callback_queries(client: Client, url: Url, admin_token: HeaderValue) -> Resol
             }
             let body: QueryResponse = response.json().await.map_err(|error| {
                 QueryResolveError::upstream(format!(
-                    "query transform callback returned invalid JSON: {error}"
+                    "query transform callback returned invalid JSON: {}",
+                    error.without_url()
                 ))
             })?;
             if body.queries.len() != expected {
@@ -526,7 +545,10 @@ fn callback_wake(client: Client, url: Url, admin_token: HeaderValue) -> Authoriz
                 .send()
                 .await
                 .map_err(|error| {
-                    AuthError::upstream(format!("wake authorization callback failed: {error}"))
+                    AuthError::upstream(format!(
+                        "wake authorization callback failed: {}",
+                        error.without_url()
+                    ))
                 })?;
             if response.status() == reqwest::StatusCode::NO_CONTENT {
                 return Ok(None);
@@ -534,7 +556,8 @@ fn callback_wake(client: Client, url: Url, admin_token: HeaderValue) -> Authoriz
             if response.status() == reqwest::StatusCode::OK {
                 let identity: WakeAuthorizeResponse = response.json().await.map_err(|error| {
                     AuthError::upstream(format!(
-                        "wake authorization callback returned invalid JSON: {error}"
+                        "wake authorization callback returned invalid JSON: {}",
+                        error.without_url()
                     ))
                 })?;
                 return Ok(Some(WakeIdentity {
@@ -825,6 +848,7 @@ mod tests {
                             "userID": "user-1",
                             "email": "user@example.com",
                             "role": "member",
+                            "namespace": "project-one",
                         }))
                     },
                 ),
@@ -984,6 +1008,13 @@ mod tests {
             json!({ "namespace": "project-one", "token": "signed-capability" })
         );
 
+        assert_eq!(
+            authenticate(HeaderMap::new(), "project-two".to_string())
+                .await
+                .unwrap_err()
+                .status,
+            403
+        );
         let forbidden_auth = callback_auth(
             client,
             Url::parse(&format!("http://127.0.0.1:{port}/forbidden")).unwrap(),

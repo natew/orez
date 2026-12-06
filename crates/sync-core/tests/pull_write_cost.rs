@@ -12,12 +12,28 @@ mod common;
 use common::Host;
 use serde_json::json;
 use sync_core::query::handle_query_pull;
-use sync_core::{SqlValue, SyncDb, Transactor};
+use sync_core::{SqlValue, SyncDb, Transactor, push_validate};
 
 fn writes<T>(h: &mut Host, work: impl FnOnce(&mut Host) -> T) -> (i64, T) {
     let before = h.db.conn.total_changes() as i64;
     let out = work(h);
     ((h.db.conn.total_changes() as i64) - before, out)
+}
+
+#[test]
+fn an_empty_client_identity_is_rejected_before_writing() {
+    let mut h = Host::new(true);
+    h.init();
+    let (rows, result) = writes(&mut h, |h| h.pull_as("", "g1", json!(null), "u1"));
+    assert_eq!(result.unwrap_err().status, 400);
+    assert_eq!(rows, 0);
+
+    let body = json!({
+        "clientGroupID": "g1",
+        "mutations": [{"id": 1, "clientID": "", "name": "insertItem", "type": "custom", "args": []}],
+        "pushVersion": 1,
+    });
+    assert!(matches!(push_validate(&body), Err(error) if error.status == 400));
 }
 
 #[test]

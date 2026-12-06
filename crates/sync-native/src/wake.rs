@@ -9,7 +9,7 @@
 // permit, so a burst of pushes collapses into a single pending wake per
 // socket, and a client already mid-pull needs no second wake.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -51,8 +51,17 @@ impl Subscription {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        if let Some(sockets) = self.registry.inner.lock().unwrap().get_mut(&self.ns) {
-            sockets.retain(|s| s.id != self.id);
+        if let Entry::Occupied(mut entry) = self
+            .registry
+            .inner
+            .lock()
+            .unwrap()
+            .entry(std::mem::take(&mut self.ns))
+        {
+            entry.get_mut().retain(|s| s.id != self.id);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
         }
     }
 }
@@ -134,6 +143,17 @@ impl WakeRegistry {
 mod tests {
     use super::WakeRegistry;
     use std::time::Duration;
+
+    #[test]
+    fn namespace_is_released_when_the_last_subscription_drops() {
+        let registry = WakeRegistry::new();
+        let first = registry.subscribe("project", "first", None);
+        let second = registry.subscribe("project", "second", None);
+        drop(first);
+        assert_eq!(registry.connections("project"), 1);
+        drop(second);
+        assert!(registry.inner.lock().unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn upstream_wake_reaches_every_namespace_client() {
