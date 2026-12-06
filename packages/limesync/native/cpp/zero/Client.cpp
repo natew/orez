@@ -312,6 +312,7 @@ struct Client::Impl {
   bool deleted = false;
   bool wal = false;
   bool cacheSync = false;
+  std::optional<Json> cachedQueries;
 
   Impl(const std::string& path, const Json& schema, const std::string& identity)
       : clientID(identity) {
@@ -525,6 +526,11 @@ struct Client::Impl {
         "INSERT INTO one_zero_meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET "
         "value=excluded.value",
         {name, value.dump()});
+    if (name == "queries") cachedQueries = value;
+  }
+  const Json& metaQueries() {
+    if (!cachedQueries) cachedQueries = meta("queries");
+    return *cachedQueries;
   }
   const Table& table(const std::string& name) const {
     auto found = tables.find(name);
@@ -1188,7 +1194,7 @@ struct Client::Impl {
                         {"recoveryRequired", meta("recoveryRequired")},
                         {"completedQueries", meta("completedQueries")},
                         {"queryErrors", meta("queryErrors")}};
-    if (knownQueryVersion != queryVersion) result.emplace("queries", meta("queries"));
+    if (knownQueryVersion != queryVersion) result.emplace("queries", metaQueries());
     return result;
   }
   void setCacheSync(bool enabled) {
@@ -1216,6 +1222,7 @@ struct Client::Impl {
   void rollback() {
     transaction.clear();
     transactionKind.clear();
+    cachedQueries.reset();
     if (publishedInTransaction) allTablesChanged = true;
     publishedInTransaction = false;
     if (!sqlite3_get_autocommit(db)) sql(*statements, "ROLLBACK");
@@ -1444,6 +1451,7 @@ struct Client::Impl {
         clearRows();
         sql(*statements, "DELETE FROM one_zero_shadow");
         sql(*statements, "DELETE FROM one_zero_meta");
+        cachedQueries.reset();
         commit();
         allTablesChanged = true;
         deleted = true;
@@ -1454,19 +1462,34 @@ struct Client::Impl {
       }
     }
     if (op == "setQueries") {
-      if (request.has("queries")) {
+      auto validateDesired = [&](const Json& desired, std::set<std::string>& hashes) {
+        auto hash = desired.at("hash").string();
+        if (hash.empty() || !hashes.insert(hash).second)
+          throw std::runtime_error("desired queries require distinct nonempty hashes");
+        if (desired.has("ast") == desired.has("name"))
+          throw std::runtime_error("desired query requires either an AST or a name");
+        if (desired.has("name")) {
+          desired.at("name").string();
+          desired.at("args").items();
+        } else
+          compile(desired.at("ast"), "r");
+        return hash;
+      };
+      const bool delta = request.has("put") || request.has("remove");
+      const bool full = request.has("queries");
+      if (delta && full)
+        throw std::runtime_error("setQueries accepts either queries or put/remove, not both");
+      std::set<std::string> putHashes;
+      std::set<std::string> removeHashes;
+      if (full) {
         std::set<std::string> hashes;
-        for (const auto& desired : request.at("queries").items()) {
-          auto hash = desired.at("hash").string();
-          if (hash.empty() || !hashes.insert(hash).second)
-            throw std::runtime_error("desired queries require distinct nonempty hashes");
-          if (desired.has("ast") == desired.has("name"))
-            throw std::runtime_error("desired query requires either an AST or a name");
-          if (desired.has("name")) {
-            desired.at("name").string();
-            desired.at("args").items();
-          } else
-            compile(desired.at("ast"), "r");
+        for (const auto& desired : request.at("queries").items()) validateDesired(desired, hashes);
+      } else if (delta) {
+        if (request.has("put")) {
+          for (const auto& desired : request.at("put").items()) validateDesired(desired, putHashes);
+        }
+        if (request.has("remove")) {
+          for (const auto& hash : request.at("remove").items()) removeHashes.insert(hash.string());
         }
       }
       begin("queries");
@@ -1474,10 +1497,31 @@ struct Client::Impl {
         auto version = integer(meta("queryVersion"), "desired query version");
         if (version >= 9007199254740991LL)
           throw std::runtime_error("desired query version exhausted");
-        setMeta("queryVersion", static_cast<double>(version + 1));
-        if (request.has("queries")) setMeta("queries", request.at("queries"));
+        if (delta) {
+          auto baseVersion = integer(request.at("baseQueryVersion"), "base desired query version");
+          if (baseVersion != version)
+            throw std::runtime_error("desired query base version mismatch");
+        }
+        const Json nextVersion(static_cast<double>(version + 1));
+        setMeta("queryVersion", nextVersion);
+        if (full) {
+          setMeta("queries", request.at("queries"));
+        } else if (delta) {
+          Json::Array next;
+          const auto& existing = metaQueries().items();
+          next.reserve(existing.size() + putHashes.size());
+          for (const auto& item : existing) {
+            const auto& hash = item.at("hash").string();
+            if (removeHashes.contains(hash) || putHashes.contains(hash)) continue;
+            next.push_back(item);
+          }
+          if (request.has("put")) {
+            for (const auto& item : request.at("put").items()) next.push_back(item);
+          }
+          setMeta("queries", Json(std::move(next)));
+        }
         commit();
-        return state();
+        return (full || delta) ? state(nextVersion) : state();
       } catch (...) {
         rollback();
         throw;

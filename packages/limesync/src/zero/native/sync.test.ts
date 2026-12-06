@@ -39,11 +39,33 @@ test('native pulls send only query changes after the replica commits them', asyn
     engine: {
       async execute(input) {
         switch (input.op) {
-          case 'setQueries':
-            configured.push(input.queries)
-            state.queries = Array.isArray(input.queries) ? input.queries : state.queries
+          case 'setQueries': {
+            if (Array.isArray(input.queries)) {
+              configured.push({ queries: input.queries })
+              state.queries = input.queries
+            } else if (Array.isArray(input.put) || Array.isArray(input.remove)) {
+              expect(input.baseQueryVersion).toBe(state.queryVersion)
+              configured.push({ put: input.put, remove: input.remove })
+              const put = (input.put ?? []) as ClientState['queries']
+              const remove = new Set((input.remove ?? []) as string[])
+              const putHashes = new Set(put.map((q) => q.hash))
+              state.queries = [
+                ...state.queries.filter(
+                  (q) => !remove.has(q.hash) && !putHashes.has(q.hash)
+                ),
+                ...put,
+              ]
+            } else {
+              configured.push(undefined)
+            }
             state.queryVersion++
-            return { ...state }
+            const { queries, ...rest } = state
+            return Array.isArray(input.queries) ||
+              Array.isArray(input.put) ||
+              Array.isArray(input.remove)
+              ? rest
+              : { ...state, queries }
+          }
           case 'beginPull':
             expect(input.response).toBe(JSON.stringify({ cookie: state.cookie }))
             return {
@@ -95,7 +117,12 @@ test('native pulls send only query changes after the replica commits them', asyn
       },
       undefined,
     ])
-    expect(configured).toEqual([[first], [first, second], [second], [first, second]])
+    expect(configured).toEqual([
+      { queries: [first] },
+      { put: [second], remove: [] },
+      { put: [], remove: ['first'] },
+      { queries: [first, second] },
+    ])
     expect(compactReads).toEqual([
       'commitPull',
       'state',

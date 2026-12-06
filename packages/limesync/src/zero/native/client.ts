@@ -589,10 +589,40 @@ export class NativeZero<M extends Mutators = Mutators> {
           (!desired || this.appliedQueries.revision === revision)
         )
           return this.requestState({ op: 'state' })
-        return this.request<ClientState>({
-          op: 'setQueries',
-          queries: desired ? [...desired.values()] : undefined,
-        })
+        if (!desired) return this.request<ClientState>({ op: 'setQueries' })
+        const desiredList = [...desired.values()]
+        const applied = this.appliedQueries
+        const responsePromise = applied
+          ? (() => {
+              const previous = new Map(
+                applied.queries.map((query) => [query.hash, query])
+              )
+              const put = desiredList.filter((query) => {
+                const prior = previous.get(query.hash)
+                return !prior || !dequal(prior, query)
+              })
+              const remove = applied.queries
+                .filter((query) => !desired.has(query.hash))
+                .map((query) => query.hash)
+              return this.request<
+                Omit<ClientState, 'queries'> & Partial<Pick<ClientState, 'queries'>>
+              >({
+                op: 'setQueries',
+                baseQueryVersion: applied.queryVersion,
+                put,
+                remove,
+              })
+            })()
+          : this.request<
+              Omit<ClientState, 'queries'> & Partial<Pick<ClientState, 'queries'>>
+            >({
+              op: 'setQueries',
+              queries: desiredList,
+            })
+        return responsePromise.then((next) => ({
+          ...next,
+          queries: next.queries ?? desiredList,
+        }))
       })
       const patch = diffPullQueries(state, this.appliedQueries)
       const pullState: PullState = { ...state, [pullQueryPatch]: patch }
