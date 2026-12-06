@@ -1,4 +1,5 @@
 import { One, type AsyncDatabase } from 'one'
+import { Database } from 'one/database'
 
 import {
   createSQLiteLocalPersistence,
@@ -42,14 +43,14 @@ async function ensureSqliteDirectory(): Promise<void> {
   }
 }
 
-type OneDatabase = InstanceType<typeof One.Database>
+type OneDatabase = InstanceType<typeof Database>
 type OpenedOneDb = AsyncDatabase | OneDatabase
 
 async function openOneDatabase(filename: string): Promise<OpenedOneDb> {
   await ensureSqliteDirectory()
   const path = sqlitePathSync(filename)
   const db: OpenedOneDb =
-    One.platform === 'ios' ? await One.Database.openAsync(path) : new One.Database(path)
+    One.platform === 'ios' ? await Database.openAsync(path) : new Database(path)
   try {
     // set busy_timeout before WAL so a concurrent reader/writer cannot hit SQLITE_BUSY
     await db.exec(PRAGMA_INIT_SQL)
@@ -115,7 +116,7 @@ const sharedAdapters = new Map<string, LocalPersistenceAdapter>()
 
 /**
  * One native local persistence for `.local({ persistence: 'device' })` tables.
- * Stores all device tables in one shared `One.Database` WAL SQLite file under
+ * Stores all device tables in one shared one/database WAL SQLite file under
  * `Documents/SQLite/`, using `Database.openAsync` on iOS to stay off the UI thread.
  */
 export function createLocalPersistence(
@@ -156,7 +157,7 @@ export function readLocalTableRowsSync<R extends Row = Row>(
   if (!file.exists) return []
   let db: OneDatabase | null = null
   try {
-    db = new One.Database(sqlitePathSync(filename))
+    db = new Database(sqlitePathSync(filename))
     db.exec('PRAGMA busy_timeout = 5000')
     const stmt = db.prepare(
       'SELECT row_json FROM limesync_local_rows WHERE table_name = ?'
@@ -198,7 +199,7 @@ export function deleteLocalTableRowsSync(
   if (!file.exists) return true
   let db: OneDatabase | null = null
   try {
-    db = new One.Database(sqlitePathSync(filename))
+    db = new Database(sqlitePathSync(filename))
     db.exec('PRAGMA busy_timeout = 5000')
     db.exec('BEGIN IMMEDIATE')
     try {

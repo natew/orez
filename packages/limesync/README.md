@@ -22,7 +22,7 @@
   `limesync/data/multi` combines multi-instance apps (`createDataClients`,
   `combineDataClients`). `limesync/data/kv-store` supplies `createSyncKvStore`.
   `limesync/data/local-persistence` supplies platform-conditioned device
-  persistence (`One.Database` SQLite on `one-native`, `bun:sqlite` on `bun`,
+  persistence (`one/database` SQLite on `one-native`, `bun:sqlite` on `bun`,
   cross-tab IndexedDB on browser), with native-only synchronous boot reads on
   `limesync/data/local-persistence/native`. `limesync/data/bun` serves virtual
   registries for One apps and `limesync/data/server` runs them on the server.

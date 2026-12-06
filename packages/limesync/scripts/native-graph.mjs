@@ -63,6 +63,6 @@ function buildGraph(targetSuffix, fallbackSuffixes = []) {
 
 buildGraph('.native.js')
 // one-native inherits react-native modules (e.g. no node:async_hooks) and overrides
-// with `.one.js` sources (One.Database SQLite local persistence & kvStore)
+// with `.one.js` sources (one/database SQLite local persistence & kvStore)
 buildGraph('.one.js', ['.native.js'])
 buildGraph('.bun.js')

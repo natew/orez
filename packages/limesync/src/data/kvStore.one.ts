@@ -1,4 +1,5 @@
 import { One } from 'one'
+import { Database } from 'one/database'
 
 import { dropStore, SQLiteStore, type StoreProvider } from '../zero/sqlite.js'
 
@@ -13,7 +14,7 @@ export function createSyncKvStore(): StoreProvider {
   directory.create({ idempotent: true })
 
   const open = (filename: string) => {
-    const db = new One.Database(
+    const db = new Database(
       decodeURIComponent(new URL(new File(directory, filename).uri).pathname)
     )
     return {
