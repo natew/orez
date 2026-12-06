@@ -80,10 +80,10 @@ fn is_record(v: &Value) -> bool {
 // for pushVersion != 1.
 pub fn push_validate(body: &Value) -> Result<PushPlan, EngineError> {
     if !is_record(body)
-        || !body
+        || body
             .get("clientGroupID")
             .and_then(Value::as_str)
-            .is_some_and(|id| !id.is_empty())
+            .is_none_or(|id| id.is_empty())
         || !body.get("mutations").map(Value::is_array).unwrap_or(false)
         || !body
             .get("pushVersion")
