@@ -46,6 +46,9 @@ type Entry = {
   count: number;
   gotCallbacks: GotCallback[];
   ttl: TTL;
+  // an unused query stays desired for its ttl, so a reader that runs the same
+  // query again within it neither drops nor re-adds it on the server.
+  expiry?: ReturnType<typeof setTimeout> | undefined;
 };
 
 /**
@@ -59,8 +62,6 @@ export class QueryManager {
   readonly #send: (change: ChangeDesiredQueriesMessage) => void;
   readonly #onFatalError: (error: ZeroError) => void;
   readonly #queries: Map<QueryHash, Entry> = new Map();
-  readonly #recentQueriesMaxSize: number;
-  readonly #recentQueries: Set<string> = new Set();
   readonly #gotQueries: Set<string> = new Set();
   // Whether `#gotQueries` can be trusted. The persisted set loaded from
   // IndexedDB may be stale (a query 'got' in a previous session can be evicted
@@ -82,7 +83,6 @@ export class QueryManager {
     tables: Record<string, TableSchema>,
     send: (change: ChangeDesiredQueriesMessage) => void,
     watch: ReplicacheImpl['watch'],
-    recentQueriesMaxSize: number,
     queryChangeThrottleMs: number,
     slowMaterializeThreshold: number,
     onFatalError: (error: ZeroError) => void,
@@ -90,7 +90,6 @@ export class QueryManager {
     this.#lc = lc.withContext('QueryManager');
     this.#clientID = clientID;
     this.#clientToServer = clientToServer(tables);
-    this.#recentQueriesMaxSize = recentQueriesMaxSize;
     this.#send = send;
     this.#mutationTracker = mutationTracker;
     this.#queryChangeThrottleMs = queryChangeThrottleMs;
@@ -264,6 +263,7 @@ export class QueryManager {
     }
     this.#closedError = reason;
     for (const [queryId, entry] of this.#queries) {
+      clearTimeout(entry.expiry);
       const erroredQuery: ErroredQuery = {
         error: 'app',
         id: queryId,
@@ -315,7 +315,7 @@ export class QueryManager {
     );
     ttl = clampTTL(ttl, this.#lc);
     let entry = this.#queries.get(queryId);
-    this.#recentQueries.delete(queryId);
+    clearTimeout(entry?.expiry);
     if (!entry) {
       normalized = mapAST(normalized, this.#clientToServer);
 
@@ -357,16 +357,6 @@ export class QueryManager {
         return;
       }
       removed = true;
-
-      // We cannot remove queries while mutations are pending
-      // as that could take data out of scope that is needed in a rebase
-      if (this.#mutationTracker.size > 0) {
-        this.#pendingRemovals.push(() =>
-          this.#remove(entry, queryId, gotCallback),
-        );
-        return;
-      }
-
       this.#remove(entry, queryId, gotCallback);
     };
     return cleanupCb;
@@ -438,15 +428,27 @@ export class QueryManager {
       entry.gotCallbacks.splice(index, 1);
     }
     --entry.count;
-    if (entry.count === 0) {
-      this.#recentQueries.add(astHash);
-      if (this.#recentQueries.size > this.#recentQueriesMaxSize) {
-        const lruQueryID = this.#recentQueries.values().next().value;
-        assert(lruQueryID, 'Expected LRU query ID to exist');
-        this.#queries.delete(lruQueryID);
-        this.#recentQueries.delete(lruQueryID);
-        this.#queueQueryChange({op: 'del', hash: lruQueryID});
+    if (entry.count > 0) {
+      return;
+    }
+    const expire = () => {
+      if (entry.count > 0 || this.#queries.get(astHash) !== entry) {
+        return;
       }
+      // removing a query while mutations are pending could take data out of
+      // scope that a rebase needs
+      if (this.#mutationTracker.size > 0) {
+        this.#pendingRemovals.push(expire);
+        return;
+      }
+      this.#queries.delete(astHash);
+      this.#queueQueryChange({op: 'del', hash: astHash});
+    };
+    const ttl = clampTTL(entry.ttl);
+    if (ttl === 0) {
+      expire();
+    } else {
+      entry.expiry = setTimeout(expire, ttl);
     }
   }
 

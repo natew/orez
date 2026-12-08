@@ -348,16 +348,6 @@ export type ZeroOptions<
   batchViewUpdates?: ((applyViewUpdates: () => void) => void) | undefined;
 
   /**
-   * The maximum number of recent queries, no longer subscribed to by a preload
-   * or view, to continue syncing.
-   *
-   * Defaults is 0.
-   *
-   * @deprecated Use ttl instead
-   */
-  maxRecentQueries?: number | undefined;
-
-  /**
    * Changes to queries are sent to server in batches. This option controls
    * the number of milliseconds to wait before sending the next batch.
    *

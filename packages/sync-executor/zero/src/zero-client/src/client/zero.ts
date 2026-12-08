@@ -420,7 +420,6 @@ export class Zero<
       disconnectTimeoutMs = DEFAULT_DISCONNECT_TIMEOUT_MS,
       schema,
       batchViewUpdates = applyViewUpdates => applyViewUpdates(),
-      maxRecentQueries = 0,
       slowMaterializeThreshold = 5_000,
     } = options;
 
@@ -705,7 +704,6 @@ export class Zero<
         this.#sendIfConnected([msg[0], body]);
       },
       rep.watch.bind(rep),
-      maxRecentQueries,
       options.queryChangeThrottleMs ?? DEFAULT_QUERY_CHANGE_THROTTLE_MS,
       slowMaterializeThreshold,
       error => {

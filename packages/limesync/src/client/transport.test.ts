@@ -2830,6 +2830,42 @@ function installWithQueries(
 }
 
 describe('Orez HTTP desired-query sync', () => {
+  test('keeps a query a finished one-shot read used desired for its ttl', async () => {
+    const ops: any[] = []
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = recordRequest(input, init)
+      ops.push(...(request.body.queries?.patch ?? []))
+      return jsonResponse({
+        cookie: 1,
+        lastMutationIDChanges: {},
+        rowsPatch: [
+          { op: 'clear' },
+          {
+            op: 'put',
+            tableName: 'user_record',
+            value: { user_id: 'u1', display_name: 'reader' },
+          },
+        ],
+        gotQueries: ackQueries(request.body),
+      })
+    })
+    install(fetch)
+    const zero = createZero()
+    const read = async () =>
+      expect(await zero.run(zero.query.user, { type: 'complete' })).toMatchObject([
+        { id: 'u1', name: 'reader' },
+      ])
+    // a reader polling the same query must not drop and re-add it on the server
+    for (let reads = 0; reads < 3; reads++) await read()
+    // a ttl of none still leaves at once
+    await zero.run(zero.query.project, { type: 'complete', ttl: 'none' })
+    await eventually(() => expect(ops.at(-1)?.op).toBe('del'))
+    const userHash = ops.find((op) => op.ast?.table === 'user_record')?.hash
+    expect(ops.filter((op) => op.op === 'del').map((op) => op.hash === userHash)).toEqual(
+      [false]
+    )
+  })
+
   test('ships desired queries with pull state (transformed AST) and emits server got-query ack', async () => {
     const requests: RequestRecord[] = []
     const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
