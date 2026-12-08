@@ -935,7 +935,8 @@ export function createOrezDataWorker<
       runOptions: { force?: boolean } = {}
     ): Promise<unknown> {
       this.orezAssertApplicationSchemaVersion(requestedSchemaVersion)
-      const client = this.applicationSqlLocalClient(instance)
+      // a migration is trusted one-shot work sized by the data it moves
+      const client = this.applicationSqlLocalClient(instance, { maintenance: true })
       const finishingRestore = this.orezRestoreInProgress()
       if (finishingRestore) {
         if (!runOptions.force) {

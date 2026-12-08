@@ -27,6 +27,7 @@ export interface RowWriteBudgetTrip {
 }
 
 export interface RowWriteBudgetStatus {
+  /** Billable rows the budget counts: everything but trusted maintenance. */
   windowRows: number
   billableRows: number
   logicalRows: number
@@ -42,7 +43,12 @@ export interface RowWriteBudgetStatus {
   trippedBudget: number | null
 }
 
-type RowWriteSample = { at: number; billableRows: number; logicalRows: number }
+type RowWriteSample = {
+  at: number
+  billableRows: number
+  maintenanceRows: number
+  logicalRows: number
+}
 
 /** Structured error used by CF-facing layers to return an HTTP 429. */
 export class WriteBudgetExceededError extends Error {
@@ -78,6 +84,7 @@ export class RollingRowWriteBudget {
   readonly #now: () => number
   #samples: RowWriteSample[] = []
   #billableRows = 0
+  #maintenanceRows = 0
   #logicalRows = 0
   #trip: RowWriteBudgetTrip | null = null
 
@@ -100,6 +107,7 @@ export class RollingRowWriteBudget {
       this.#samples[remove]!.at + this.#bucketMs <= cutoff
     ) {
       this.#billableRows -= this.#samples[remove]!.billableRows
+      this.#maintenanceRows -= this.#samples[remove]!.maintenanceRows
       this.#logicalRows -= this.#samples[remove]!.logicalRows
       remove++
     }
@@ -111,7 +119,7 @@ export class RollingRowWriteBudget {
     this.#prune(now)
     const windowStartedAt = this.#samples[0]?.at ?? null
     return {
-      windowRows: this.#billableRows,
+      windowRows: this.#billableRows - this.#maintenanceRows,
       billableRows: this.#billableRows,
       logicalRows: this.#logicalRows,
       budget: this.#budgetRows,
@@ -136,7 +144,7 @@ export class RollingRowWriteBudget {
       this.#prune(this.#now())
       this.#trip = {
         at: this.#now(),
-        windowRows: this.#billableRows,
+        windowRows: this.#billableRows - this.#maintenanceRows,
         budget: this.#budgetRows,
         windowMs: this.#windowMs,
       }
@@ -156,7 +164,7 @@ export class RollingRowWriteBudget {
     const bucketAt = Math.floor(now / this.#bucketMs) * this.#bucketMs
     const last = this.#samples[this.#samples.length - 1]
     if (last?.at === bucketAt) return last
-    const sample = { at: bucketAt, billableRows: 0, logicalRows: 0 }
+    const sample = { at: bucketAt, billableRows: 0, maintenanceRows: 0, logicalRows: 0 }
     this.#samples.push(sample)
     return sample
   }
@@ -170,10 +178,12 @@ export class RollingRowWriteBudget {
     return this.#chargeBillable(rowsWritten, false)
   }
 
-  // trusted maintenance retains the sticky trip while charging actual work.
+  /**
+   * Trusted one-shot maintenance (a schema migration) is billed but never
+   * counted against the budget: it neither trips the circuit nor leaves rows
+   * that trip the next ordinary write, and it leaves a sticky trip in place.
+   */
   recordMaintenanceBillable(rowsWritten: unknown): RowWriteBudgetStatus {
-    if (this.#trip === null)
-      throw new Error('maintenance requires a closed write circuit')
     return this.#chargeBillable(rowsWritten, true)
   }
 
@@ -183,18 +193,20 @@ export class RollingRowWriteBudget {
     const sample = this.#sample()
     sample.billableRows += rows
     this.#billableRows += rows
-    if (!maintenance && this.#billableRows > this.#budgetRows) {
+    if (maintenance) {
+      sample.maintenanceRows += rows
+      this.#maintenanceRows += rows
+      return this.status()
+    }
+    const counted = this.#billableRows - this.#maintenanceRows
+    if (counted > this.#budgetRows) {
       this.#trip = {
         at: this.#now(),
-        windowRows: this.#billableRows,
+        windowRows: counted,
         budget: this.#budgetRows,
         windowMs: this.#windowMs,
       }
-      throw new WriteBudgetExceededError(
-        this.#billableRows,
-        this.#budgetRows,
-        this.#windowMs
-      )
+      throw new WriteBudgetExceededError(counted, this.#budgetRows, this.#windowMs)
     }
     return this.status()
   }
@@ -252,6 +264,7 @@ export class RollingRowWriteBudget {
   reopen(): RowWriteBudgetStatus {
     this.#samples = []
     this.#billableRows = 0
+    this.#maintenanceRows = 0
     this.#logicalRows = 0
     this.#trip = null
     return this.status()

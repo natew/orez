@@ -539,7 +539,9 @@ class ApplicationSqlSessionTarget extends RpcTarget {
     readonly sessionID: string,
     readonly readOnly: boolean,
     readonly priority: ApplicationSqlSessionPriority,
-    readonly telemetry: SqlTelemetrySample | null
+    readonly telemetry: SqlTelemetrySample | null,
+    /** trusted one-shot maintenance: billed, never held to the write budget */
+    readonly maintenance = false
   ) {
     super()
   }
@@ -729,10 +731,8 @@ export class ZeroDO extends DurableObject {
   private recoveryFailure: { transactionId: string | null; reason: string } | null = null
   private restoringForeignKeys = false
   private diagnosticSql = false
-  private maintenanceSession: ApplicationSqlSessionTarget | null = null
   private maintenanceSql = false
   private rollbackSql = false
-  private writeBudgetReopening = false
   private backupMaintenance = false
   private inStorageTransaction = false
   protected changeLogRetention: ChangeLogRetentionOptions | undefined
@@ -1460,20 +1460,9 @@ export class ZeroDO extends DurableObject {
         { error: 'application SQLite recovery failed' },
         { status: 409 }
       )
-    if (this.maintenanceSession)
-      return Response.json(
-        { error: 'maintenance owns the application SQLite writer' },
-        { status: 409 }
-      )
-    this.writeBudgetReopening = true
-    let status
-    try {
-      await this.ctx.storage.delete(WRITE_BUDGET_TRIPPED_KEY)
-      this.writeBudgetTripStatement = undefined
-      status = this.writeBudget.reopen()
-    } finally {
-      this.writeBudgetReopening = false
-    }
+    await this.ctx.storage.delete(WRITE_BUDGET_TRIPPED_KEY)
+    this.writeBudgetTripStatement = undefined
+    const status = this.writeBudget.reopen()
     console.log(
       JSON.stringify({
         event: 'orez_do_write_budget_reopened',
@@ -2309,7 +2298,7 @@ export class ZeroDO extends DurableObject {
     session: ApplicationSqlSessionTarget | undefined,
     work: () => T
   ): T {
-    if (!session || this.maintenanceSession !== session) return work()
+    if (!session?.maintenance) return work()
     if (session.state !== 'closed') this.assertApplicationSqlSession(session)
     this.maintenanceSql = true
     try {
@@ -2741,13 +2730,15 @@ export class ZeroDO extends DurableObject {
   private async withLocalApplicationSqlSession<Value>(
     readOnly: boolean,
     work: (session: ApplicationSqlSessionTarget) => Value | Promise<Value>,
-    priority: ApplicationSqlSessionPriority = 'normal'
+    priority: ApplicationSqlSessionPriority = 'normal',
+    maintenance = false
   ): Promise<Value> {
     this.assertApplicationSqlRecovery()
-    const session = this.openApplicationSqlSession(crypto.randomUUID(), {
-      readOnly,
-      priority,
-    })
+    const session = this.openApplicationSqlSession(
+      crypto.randomUUID(),
+      { readOnly, priority },
+      maintenance
+    )
     try {
       await session.begin()
       const value = await work(session)
@@ -2775,15 +2766,28 @@ export class ZeroDO extends DurableObject {
    * 2.8s of durable-object cpu — 92% of it spent idle between statements. the
    * statements, their order and their transaction semantics are unchanged; only
    * the transport is.
+   *
+   * `maintenance` marks trusted one-shot work such as a schema migration: its
+   * writes are billed but never held to the write budget, so a migration sized
+   * by the data it moves cannot trip the circuit and strand the namespace
+   * unmigrated.
    */
   protected applicationSqlLocalClient(
     namespace: string,
-    options: Pick<ApplicationSqlClientOptions, 'priority'> = {}
+    options: Pick<ApplicationSqlClientOptions, 'priority'> & {
+      maintenance?: boolean
+    } = {}
   ): ApplicationSqlClient {
     const run = <Value>(
       readOnly: boolean,
       work: (session: ApplicationSqlSessionTarget) => Promise<Value>
-    ) => this.withLocalApplicationSqlSession(readOnly, work, options.priority ?? 'normal')
+    ) =>
+      this.withLocalApplicationSqlSession(
+        readOnly,
+        work,
+        options.priority ?? 'normal',
+        options.maintenance === true
+      )
     const transaction = <Value>(
       readOnly: boolean,
       compileQuery: ZeroDOQueryCompiler,
@@ -2810,46 +2814,6 @@ export class ZeroDO extends DurableObject {
         transaction(false, compileQuery, work, queryBudget),
       readTransaction: (compileQuery, work, queryBudget) =>
         transaction(true, compileQuery, work, queryBudget),
-    }
-  }
-
-  /**
-   * trusted subclass administrative caller; never exposed by the base RPC/fetch.
-   * the subclass owns authentication, fixed transformations and cross-object
-   * maintenance coordination. ordinary SQL remains behind the sticky circuit.
-   */
-  protected async applicationSqlMaintenanceTransaction<Value>(
-    compileQuery: ZeroDOQueryCompiler,
-    work: ApplicationSqlTransactionWork<Value>
-  ): Promise<Value> {
-    if (
-      this.maintenanceSession ||
-      this.writeBudgetReopening ||
-      this.writeBudgetDisabled ||
-      !this.writeBudget.status().tripped
-    ) {
-      throw new Error('maintenance requires an exclusively closed write circuit')
-    }
-    const session = this.openApplicationSqlSession(crypto.randomUUID(), {
-      readOnly: false,
-    })
-    this.maintenanceSession = session
-    try {
-      await session.begin()
-      const persisted = await this.ctx.storage.get(WRITE_BUDGET_TRIPPED_KEY)
-      if (!persisted || !this.writeBudget.status().tripped)
-        throw new Error('maintenance requires a persisted closed write circuit')
-      const value = await work(
-        applicationSqlSessionTransaction(session, false, compileQuery)
-      )
-      await session.commit()
-      return value
-    } catch (error) {
-      await session.rollback()
-      throw error
-    } finally {
-      if (session.state !== 'closed') session[Symbol.dispose]()
-      this.maintenanceSession = null
     }
   }
 
@@ -2956,7 +2920,8 @@ export class ZeroDO extends DurableObject {
 
   private openApplicationSqlSession(
     sessionID: string,
-    options: ApplicationSqlSessionOptions = {}
+    options: ApplicationSqlSessionOptions = {},
+    maintenance = false
   ): ApplicationSqlSessionTarget {
     this.assertApplicationSqlRecovery()
     if (!sessionID) throw new TypeError('application SQLite session id is required')
@@ -2979,7 +2944,8 @@ export class ZeroDO extends DurableObject {
       sessionID,
       options.readOnly === true,
       priority,
-      this.startSqlTelemetrySample()
+      this.startSqlTelemetrySample(),
+      maintenance
     )
   }
 
@@ -3274,23 +3240,25 @@ export class ZeroDO extends DurableObject {
     const sample = this.startSqlTelemetrySample()
     const name = queryName?.trim() || `${plan.rootTable}:${plan.planHash}`
     try {
-      const result = await this.atomically(() =>
-        executeTransactionQueryPlan<Result>(
-          plan,
-          (sql, params) => {
-            this.assertApplicationSqlStatement(session, sql)
-            session.statements++
-            return this.executeSQL(
-              sql,
-              params,
-              undefined,
-              session.sessionID,
-              session.telemetry,
-              sample
-            ).rows
-          },
-          { queryName, budget: queryBudget }
-        )
+      const result = await this.atomically(
+        () =>
+          executeTransactionQueryPlan<Result>(
+            plan,
+            (sql, params) => {
+              this.assertApplicationSqlStatement(session, sql)
+              session.statements++
+              return this.executeSQL(
+                sql,
+                params,
+                undefined,
+                session.sessionID,
+                session.telemetry,
+                sample
+              ).rows
+            },
+            { queryName, budget: queryBudget }
+          ),
+        session
       )
       this.emitSqlTelemetry('orez_sql_query_sample', name, 'success', sample)
       return result

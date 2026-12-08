@@ -756,6 +756,56 @@ describe('ZeroDO transactional CDC integration', () => {
     )
   })
 
+  it('bills a schema migration without holding it to the write budget', async () => {
+    const { sql, nativeDb } = await createWorkerCore()
+    const { ZeroDO } = await import('./worker.js')
+    let boot: Promise<void> | undefined
+    const transaction = <T>(work: () => T): T => {
+      nativeDb.exec('BEGIN')
+      try {
+        const value = work()
+        nativeDb.exec('COMMIT')
+        return value
+      } catch (error) {
+        nativeDb.exec('ROLLBACK')
+        throw error
+      }
+    }
+    const zero = new ZeroDO(
+      {
+        id: { name: 'ns:named', toString: () => 'named-object-id' },
+        storage: {
+          sql,
+          get: async () => undefined,
+          put: async () => {},
+          transaction: async <T>(work: () => T) => transaction(work),
+          transactionSync: transaction,
+        },
+        blockConcurrencyWhile(work: () => Promise<void>) {
+          boot ??= work()
+          return boot
+        },
+      } as any,
+      { OREZ_DO_WRITE_BUDGET_ROWS: '50' } as any
+    )
+    await boot
+    const rows = (table: string) =>
+      `INSERT INTO ${table} (id) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) SELECT 'row-' || i FROM n`
+    const migration = (zero as any).applicationSqlLocalClient('named', {
+      maintenance: true,
+    })
+    await migration.exec('CREATE TABLE moved (id TEXT PRIMARY KEY)')
+    await migration.exec(rows('moved'))
+
+    expect(zero.writeBudget.status()).toMatchObject({ tripped: false, windowRows: 0 })
+    expect(zero.writeBudget.status().billableRows).toBeGreaterThan(100)
+    const app = (zero as any).applicationSqlLocalClient('named')
+    await app.exec("INSERT INTO moved (id) VALUES ('after')")
+    await app.exec('CREATE TABLE copied (id TEXT PRIMARY KEY)')
+    await expect(app.exec(rows('copied'))).rejects.toThrow(/write budget exceeded/)
+    expect(zero.writeBudget.status().tripped).toBe(true)
+  })
+
   it('captures a published side effect even when the initiating table is private', async () => {
     const { sql, zero } = await createWorkerCore()
     sql.exec('CREATE TABLE channel (id TEXT PRIMARY KEY, touched INTEGER NOT NULL)')

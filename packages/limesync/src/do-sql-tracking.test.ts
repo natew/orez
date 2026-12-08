@@ -25,13 +25,29 @@ describe('trackedChangeRow', () => {
 })
 
 describe('RollingRowWriteBudget', () => {
+  it('bills maintenance without counting it toward the budget', () => {
+    const meter = new RollingRowWriteBudget({
+      budgetRows: 10,
+      windowMs: 1000,
+      now: () => 100,
+    })
+    meter.recordMaintenanceBillable(50)
+    meter.recordBillable(10)
+    expect(meter.status()).toMatchObject({
+      tripped: false,
+      windowRows: 10,
+      billableRows: 60,
+    })
+    expect(() => meter.recordBillable(1)).toThrow(WriteBudgetExceededError)
+    expect(meter.trip()).toMatchObject({ windowRows: 11, budget: 10 })
+  })
+
   it('charges maintenance while retaining the exact sticky trip and ordinary refusal', () => {
     const meter = new RollingRowWriteBudget({
       budgetRows: 10,
       windowMs: 1000,
       now: () => 100,
     })
-    expect(() => meter.recordMaintenanceBillable(1)).toThrow('closed write circuit')
     meter.recordBillable(3)
     meter.forceTrip()
     const trip = structuredClone(meter.trip())
