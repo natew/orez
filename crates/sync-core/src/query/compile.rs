@@ -554,41 +554,31 @@ pub struct CompiledRelated {
 }
 
 // compile one related subquery into the child rows it contributes: child rows
-// correlated (child.childField = parent.parentField) to a PARENT row-set given
-// as an already-compiled `(parent_sql)` subquery. `parent_table` names the
-// parent rows' table so the parentField columns can be validated. this composes
-// recursively: the returned child SQL is itself a valid parent_sql for the
-// child's own related subqueries, which is how nested related-of-related is
-// walked. `depth` keeps the correlation aliases unique across nesting levels.
+// correlated (child.childField = parent.parentField) to a parent row-set given
+// as its distinct correlation keys, one Vec per parent key (NULL-free: a NULL
+// never correlates). keys are bound, not re-derived from the parent's SQL: an
+// embedded parent query re-ran once per nesting level, and a bounded child
+// probed it once per row of the whole child table, so every recompute read
+// the child table end to end. bound keys let the child's correlation index
+// seek just the parents' children. returns one statement per tile of keys
+// within `bind_limit`; a tile holds whole correlation partitions, so a
+// per-parent limit ranks the same rows tiled or not.
 pub(crate) fn compile_related_of(
-    parent_sql: &str,
-    parent_params: &[SqlValue],
     parent_table: &str,
     rel: &CorrelatedSubquery,
+    keys: &[Vec<SqlValue>],
     tables: &Tables,
-    depth: usize,
-) -> Result<CompiledRelated, EngineError> {
+    bind_limit: usize,
+) -> Result<Vec<CompiledRelated>, EngineError> {
     let mut c = Compiler::new(tables);
     let child = &rel.subquery;
     c.check_table(&child.table)?;
 
-    let rc = format!("rc{depth}");
-    let rp = format!("rp{depth}");
-    let mut corr: Vec<String> = Vec::new();
+    let rc = "rc";
+    let mut corr_columns: Vec<String> = Vec::new();
     for (pf, cf) in rel.parent_field.iter().zip(rel.child_field.iter()) {
         c.check_column(parent_table, pf)?;
-        c.check_column(&child.table, cf)?;
-        corr.push(format!(
-            "{}.{} = {}.{}",
-            quote_ident(&rc),
-            quote_ident(
-                tables
-                    .physical_column(&child.table, cf)
-                    .expect("validated child column has physical mapping")
-            ),
-            quote_ident(&rp),
-            quote_ident(pf)
-        ));
+        corr_columns.push(c.qualified_column(&child.table, rc, cf)?);
     }
     let ct = quote_ident(
         tables
@@ -600,7 +590,7 @@ pub(crate) fn compile_related_of(
         .ok_or_else(|| reject(format!("unknown table '{}'", child.table)))?;
     let primary_key = child_spec.primary_key.clone();
     let child_projection = tables
-        .projected_columns(&child.table, Some(&rc))
+        .projected_columns(&child.table, Some(rc))
         .expect("validated child table has projected columns");
     let logical_projection = child_spec
         .columns
@@ -616,73 +606,27 @@ pub(crate) fn compile_related_of(
         .collect::<Vec<_>>()
         .join(", ");
 
-    // an UNBOUNDED related child is a row SET: a plain correlated join (row order
-    // is immaterial, the client re-sorts). params: the parent subquery (in the
-    // JOIN) binds first, then the child filter.
-    if child.limit.is_none() && child.start.is_none() {
-        let mut params = parent_params.to_vec();
-        let where_sql = match &child.where_ {
-            Some(cond) => format!(" WHERE {}", c.compile_condition(cond, &child.table, &rc)?),
-            None => String::new(),
-        };
-        params.extend(c.params);
-        let sql = format!(
-            "SELECT DISTINCT {child_projection} FROM {ct} AS {rc} JOIN ({parent_sql}) AS {rp} ON {on}{where_sql}",
-            on = corr.join(" AND "),
-        );
-        return Ok(CompiledRelated {
-            sql,
-            params,
-            child_table: child.table.clone(),
-            primary_key,
-        });
-    }
-
-    // a BOUNDED related child carries a per-parent limit and/or start cursor
-    // (e.g. `.related('tasks', q => q.orderBy('rank','desc').limit(3))` or a
-    // `.one()`). correlate each child to the parent row-set with EXISTS, apply the
-    // child WHERE + start cursor, then for a limit rank rows WITHIN each
-    // parent-correlation partition and keep the top N. params in textual order:
-    // parent (EXISTS) -> start cursor -> child where -> limit.
-    let mut params = parent_params.to_vec();
-    let exists = format!(
-        "EXISTS (SELECT 1 FROM ({parent_sql}) AS {rp} WHERE {})",
-        corr.join(" AND ")
-    );
-    let mut inner: Vec<String> = vec![exists];
-    if let Some(cursor) = c.compile_start(child, &rc)? {
-        inner.push(cursor);
+    // the child filter after the correlation: start cursor, then child where.
+    // params in textual order: keys -> start cursor -> child where -> limit.
+    let mut filters: Vec<String> = Vec::new();
+    if let Some(cursor) = c.compile_start(child, rc)? {
+        filters.push(cursor);
     }
     if let Some(cond) = &child.where_ {
-        inner.push(c.compile_condition(cond, &child.table, &rc)?);
+        filters.push(c.compile_condition(cond, &child.table, rc)?);
     }
-    let where_clause = inner.join(" AND ");
+    let filter_params = std::mem::take(&mut c.params);
 
-    // build the window ordering (no binds) BEFORE consuming c.params for a limit.
+    // a bounded child (`.related('tasks', q => q.orderBy('rank').limit(3))` or a
+    // `.one()`) ranks rows within each parent-correlation partition and keeps
+    // the top N. the ROW_NUMBER rank alias must NOT collide with a real child
+    // column, else `{rc}_w.<alias>` resolves to the application column and the
+    // `<= limit` filter compares the wrong value (GAP-2c). derive one proven
+    // absent from the child's schema. SQLite identifiers are ASCII
+    // case-insensitive, so the absence check must be too (RESIDUAL-2c).
     let window = match child.limit {
         Some(limit) => {
-            let partition: Vec<String> = rel
-                .child_field
-                .iter()
-                .map(|cf| {
-                    format!(
-                        "{}.{}",
-                        quote_ident(&rc),
-                        quote_ident(
-                            tables
-                                .physical_column(&child.table, cf)
-                                .expect("validated child column has physical mapping")
-                        )
-                    )
-                })
-                .collect();
-            let order_terms = c.order_by_terms(child, &rc)?;
-            // the ROW_NUMBER rank alias must NOT collide with a real child column,
-            // else `{rc}_w.<alias>` resolves to the application column and the
-            // `<= limit` filter compares the wrong value (GAP-2c). derive one proven
-            // absent from the child's schema. SQLite identifiers are ASCII
-            // case-insensitive, so the absence check must be too (RESIDUAL-2c: a
-            // column `_ZSYNC_RN` would otherwise shadow `_zsync_rn`).
+            let order_terms = c.order_by_terms(child, rc)?;
             let mut rank_alias = String::from("_zsync_rn");
             while child_spec.columns.iter().any(|(col, _)| {
                 col.eq_ignore_ascii_case(rank_alias.as_str())
@@ -692,38 +636,58 @@ pub(crate) fn compile_related_of(
             }) {
                 rank_alias.push('_');
             }
-            Some((limit, partition, order_terms, rank_alias))
+            Some((limit, order_terms, rank_alias))
         }
         None => None,
     };
-    params.extend(c.params);
 
-    let sql = if let Some((limit, partition, order_terms, rank_alias)) = window {
-        // per-parent window: PARTITION BY the correlation child columns, ORDER BY
-        // the child's orderBy + pk tie-breaker, keep rank <= limit. the extra rank
-        // column is ignored by the row reader (it reads only schema columns).
-        let order_sql = if order_terms.is_empty() {
-            String::new()
-        } else {
-            format!(" ORDER BY {}", order_terms.join(", "))
-        };
-        params.push(SqlValue::Integer(limit));
-        format!(
-            "SELECT {logical_projection} FROM (SELECT {child_projection}, ROW_NUMBER() OVER (PARTITION BY {part}{order}) AS {rank_alias} \
-             FROM {ct} AS {rc} WHERE {where_clause}) AS {rc}_w WHERE {rc}_w.{rank_alias} <= ?",
-            part = partition.join(", "),
-            order = order_sql,
-        )
+    let width = corr_columns.len().max(1);
+    let fixed = filter_params.len() + usize::from(window.is_some());
+    let per_tile = (bind_limit.saturating_sub(fixed) / width).max(1);
+    let lhs = if corr_columns.len() == 1 {
+        corr_columns[0].clone()
     } else {
-        // start cursor with no limit: the cursor already bounds the set, so a
-        // deduped correlated select suffices.
-        format!("SELECT DISTINCT {child_projection} FROM {ct} AS {rc} WHERE {where_clause}")
+        format!("({})", corr_columns.join(", "))
     };
-
-    Ok(CompiledRelated {
-        sql,
-        params,
-        child_table: child.table.clone(),
-        primary_key,
-    })
+    let hole = if width == 1 {
+        "?".to_string()
+    } else {
+        format!("({})", vec!["?"; width].join(", "))
+    };
+    let mut out = Vec::new();
+    for tile in keys.chunks(per_tile) {
+        let mut params: Vec<SqlValue> = tile.iter().flatten().cloned().collect();
+        params.extend(filter_params.iter().cloned());
+        let mut wheres = vec![format!(
+            "{lhs} IN ({})",
+            vec![hole.as_str(); tile.len()].join(", ")
+        )];
+        wheres.extend(filters.iter().cloned());
+        let where_clause = wheres.join(" AND ");
+        let sql = match &window {
+            Some((limit, order_terms, rank_alias)) => {
+                let order_sql = if order_terms.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ORDER BY {}", order_terms.join(", "))
+                };
+                params.push(SqlValue::Integer(*limit));
+                format!(
+                    "SELECT {logical_projection} FROM (SELECT {child_projection}, ROW_NUMBER() OVER (PARTITION BY {part}{order_sql}) AS {rank_alias} \
+                     FROM {ct} AS {rc} WHERE {where_clause}) AS {rc}_w WHERE {rc}_w.{rank_alias} <= ?",
+                    part = corr_columns.join(", "),
+                )
+            }
+            // the start cursor (if any) already bounds an unlimited child, and
+            // each child row matches exactly one key, so no dedupe is needed.
+            None => format!("SELECT {child_projection} FROM {ct} AS {rc} WHERE {where_clause}"),
+        };
+        out.push(CompiledRelated {
+            sql,
+            params,
+            child_table: child.table.clone(),
+            primary_key: primary_key.clone(),
+        });
+    }
+    Ok(out)
 }

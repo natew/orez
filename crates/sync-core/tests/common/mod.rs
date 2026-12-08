@@ -59,6 +59,23 @@ impl SyncDb for TestDb {
     }
 
     fn query(&mut self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>, DbError> {
+        Ok(self.query_steps(sql, params)?.0)
+    }
+
+    fn reads_stored_values_intact(&self) -> bool {
+        true
+    }
+}
+
+impl TestDb {
+    // the rows plus the SQLite VM steps the statement took: the closest local
+    // stand-in for the rows a Durable Object bills as read, since a scan pays
+    // steps for every row it visits whether or not the row is returned.
+    pub fn query_steps(
+        &mut self,
+        sql: &str,
+        params: &[SqlValue],
+    ) -> Result<(Vec<Row>, u64), DbError> {
         let binds: Vec<Sqlite> = params.iter().map(to_sqlite).collect();
         let mut stmt = self
             .conn
@@ -83,11 +100,9 @@ impl SyncDb for TestDb {
                 values,
             });
         }
-        Ok(rows_out)
-    }
-
-    fn reads_stored_values_intact(&self) -> bool {
-        true
+        drop(rows);
+        let steps = stmt.get_status(rusqlite::StatementStatus::VmStep) as u64;
+        Ok((rows_out, steps))
     }
 }
 

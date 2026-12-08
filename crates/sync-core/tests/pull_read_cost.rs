@@ -18,9 +18,12 @@ struct Meter {
     db: TestDb,
     pub stmts: u64,
     pub rows: u64,
+    // SQLite VM steps across every query: rows visited, returned or not
+    pub steps: u64,
     pub log: Vec<String>,
     // SQLite VM steps of each collector delete, recorded as the pull runs them
     pub collector_steps: Vec<(String, i32)>,
+    pub query_steps: Vec<(u64, String)>,
 }
 
 impl Meter {
@@ -36,16 +39,20 @@ impl Meter {
             db,
             stmts: 0,
             rows: 0,
+            steps: 0,
             log: Vec::new(),
             collector_steps: Vec::new(),
+            query_steps: Vec::new(),
         }
     }
 
     fn reset(&mut self) {
         self.stmts = 0;
         self.rows = 0;
+        self.steps = 0;
         self.log.clear();
         self.collector_steps.clear();
+        self.query_steps.clear();
     }
 
     fn short(line: &str) -> String {
@@ -85,8 +92,10 @@ impl SyncDb for Meter {
     fn query(&mut self, sql: &str, params: &[SqlValue]) -> Result<Vec<Row>, DbError> {
         self.stmts += 1;
         self.log.push(format!("query {sql}"));
-        let rows = self.db.query(sql, params)?;
+        let (rows, steps) = self.db.query_steps(sql, params)?;
         self.rows += rows.len() as u64;
+        self.steps += steps;
+        self.query_steps.push((steps, sql.to_string()));
         Ok(rows)
     }
 }
@@ -672,4 +681,231 @@ fn abandoned_group_collector_does_not_scan_live_membership() {
             "collector scanned live membership: {vm} VM steps"
         );
     }
+}
+
+// A production-shaped client group: ~40 queries (half desired, half retained
+// after the client stopped desiring them) over a project's agent feed, chat
+// threads with their per-message part details, and part-detail windows, every
+// one behind the project-membership permission EXISTS. Tables carry the replica
+// indexes Contrast creates (projectId, threadId, createdAt, messageId) and no
+// others. The pull carries no query change; an agent streamed one part detail
+// and one event since the cookie, which is what a running factory does between
+// every pull. It used to read about 1.15M VM steps: every thread query re-ran,
+// each re-running its parent query once per dependent level and scanning the
+// whole part-detail table.
+fn chat_tables() -> sync_core::Tables {
+    sync_core::Tables::from_zero_schema(&json!({ "tables": {
+        "project": { "columns": { "id": {"type":"string"}, "state": {"type":"string"} }, "primaryKey": ["id"] },
+        "projectMember": { "columns": { "id": {"type":"string"}, "projectId": {"type":"string"},
+            "userId": {"type":"string"}, "role": {"type":"string"} }, "primaryKey": ["id"] },
+        "message": { "columns": { "id": {"type":"string"}, "projectId": {"type":"string"},
+            "threadId": {"type":"string"}, "role": {"type":"string"}, "content": {"type":"string"},
+            "createdAt": {"type":"number"} }, "primaryKey": ["id"] },
+        "messagePartDetail": { "columns": { "id": {"type":"string"}, "messageId": {"type":"string"},
+            "projectId": {"type":"string"}, "partIndex": {"type":"number"},
+            "chunkIndex": {"type":"number"}, "content": {"type":"string"} }, "primaryKey": ["id"] },
+        "agentEvent": { "columns": { "id": {"type":"string"}, "projectId": {"type":"string"},
+            "agentId": {"type":"string"}, "type": {"type":"string"}, "content": {"type":"string"},
+            "createdAt": {"type":"number"} }, "primaryKey": ["id"] },
+        "sootTask": { "columns": { "id": {"type":"string"}, "projectId": {"type":"string"},
+            "title": {"type":"string"}, "createdAt": {"type":"number"} }, "primaryKey": ["id"] },
+    }}))
+    .unwrap()
+}
+
+const CHAT_DDL: &str = "
+    CREATE TABLE project (id TEXT, state TEXT, PRIMARY KEY (id));
+    CREATE TABLE projectMember (id TEXT, projectId TEXT, userId TEXT, role TEXT, PRIMARY KEY (id));
+    CREATE INDEX pm_project ON projectMember (projectId);
+    CREATE INDEX pm_user ON projectMember (userId);
+    CREATE TABLE message (id TEXT, projectId TEXT, threadId TEXT, role TEXT, content TEXT,
+      createdAt REAL, PRIMARY KEY (id));
+    CREATE INDEX message_project ON message (projectId);
+    CREATE INDEX message_thread ON message (threadId);
+    CREATE INDEX message_created ON message (createdAt);
+    CREATE TABLE messagePartDetail (id TEXT, messageId TEXT, projectId TEXT, partIndex REAL,
+      chunkIndex REAL, content TEXT, PRIMARY KEY (id));
+    CREATE INDEX mpd_project ON messagePartDetail (projectId);
+    CREATE INDEX mpd_message ON messagePartDetail (messageId);
+    CREATE TABLE agentEvent (id TEXT, projectId TEXT, agentId TEXT, type TEXT, content TEXT,
+      createdAt REAL, PRIMARY KEY (id));
+    CREATE INDEX ae_project ON agentEvent (projectId);
+    CREATE INDEX ae_created ON agentEvent (createdAt);
+    CREATE TABLE sootTask (id TEXT, projectId TEXT, title TEXT, createdAt REAL, PRIMARY KEY (id));
+    CREATE INDEX task_project ON sootTask (projectId);
+    INSERT INTO project VALUES ('p1', 'active');
+    INSERT INTO projectMember VALUES ('pm1', 'p1', 'u1', 'owner'), ('pm2', 'p1', 'u2', 'viewer');
+    WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i + 1 FROM n WHERE i < 239)
+      INSERT INTO message SELECT 'm' || i, 'p1', 't' || (i % 8), 'assistant', 'c', i FROM n;
+    WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i + 1 FROM n WHERE i < 2879)
+      INSERT INTO messagePartDetail SELECT 'd' || i, 'm' || (i / 12), 'p1', (i % 12) / 4, i % 4, 'x' FROM n;
+    WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i + 1 FROM n WHERE i < 2999)
+      INSERT INTO agentEvent SELECT 'e' || i, 'p1', 'a' || (i % 6), 'log', 'x', i FROM n;
+    WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i + 1 FROM n WHERE i < 59)
+      INSERT INTO sootTask SELECT 'k' || i, 'p1', 'task', i FROM n;
+";
+
+fn simple(col: &str, op: &str, value: Value) -> Value {
+    json!({ "type": "simple", "op": op, "left": { "type": "column", "name": col },
+            "right": { "type": "literal", "value": value } })
+}
+
+// the permission every Contrast query carries: the row's project is live and
+// the user is a member of it
+fn project_permission() -> Value {
+    json!({ "type": "correlatedSubquery", "op": "EXISTS", "related": {
+    "correlation": { "parentField": ["projectId"], "childField": ["id"] },
+    "subquery": { "table": "project", "alias": "zsubq_project", "where": { "type": "and", "conditions": [
+        simple("state", "!=", json!("deleted")),
+        { "type": "correlatedSubquery", "op": "EXISTS", "related": {
+            "correlation": { "parentField": ["id"], "childField": ["projectId"] },
+            "subquery": { "table": "projectMember", "alias": "zsubq_projectMember",
+              "where": { "type": "and", "conditions": [
+                simple("userId", "=", json!("u1")),
+                { "type": "or", "conditions": [
+                    simple("role", "=", json!("owner")), simple("role", "=", json!("viewer")) ] },
+              ]}}}},
+    ]}}}})
+}
+
+fn permitted(table: &str, mut conditions: Vec<Value>, rest: Value) -> Value {
+    conditions.insert(0, project_permission());
+    let mut ast = json!({ "table": table, "where": { "type": "and", "conditions": conditions } });
+    for (key, value) in rest.as_object().unwrap() {
+        ast[key] = value.clone();
+    }
+    ast
+}
+
+fn chat_queries() -> Vec<(String, Value)> {
+    let mut queries = Vec::new();
+    queries.push((
+        "events".to_string(),
+        permitted(
+            "agentEvent",
+            vec![simple("projectId", "=", json!("p1"))],
+            json!({ "orderBy": [["createdAt", "desc"]], "limit": 200 }),
+        ),
+    ));
+    for a in 0..6 {
+        queries.push((
+            format!("agent{a}"),
+            permitted(
+                "agentEvent",
+                vec![simple("agentId", "=", json!(format!("a{a}")))],
+                json!({ "orderBy": [["createdAt", "desc"]], "limit": 10 }),
+            ),
+        ));
+    }
+    for t in 0..8 {
+        queries.push((
+            format!("thread{t}"),
+            permitted(
+                "message",
+                vec![simple("threadId", "=", json!(format!("t{t}")))],
+                json!({ "orderBy": [["createdAt", "desc"], ["id", "desc"]], "limit": 50,
+                  "related": [{ "correlation": { "parentField": ["id"], "childField": ["messageId"] },
+                    "subquery": { "table": "messagePartDetail", "alias": "partDetails", "limit": 16,
+                      "orderBy": [["partIndex", "asc"], ["chunkIndex", "asc"]],
+                      "where": simple("partIndex", ">=", json!(-1)) }}] }),
+            ),
+        ));
+    }
+    for m in 0..12 {
+        queries.push((
+            format!("window{m}"),
+            permitted(
+                "messagePartDetail",
+                vec![
+                    simple("messageId", "=", json!(format!("m{}", 200 + m))),
+                    simple("partIndex", ">=", json!(2)),
+                ],
+                json!({ "orderBy": [["partIndex", "asc"], ["chunkIndex", "asc"]], "limit": 64 }),
+            ),
+        ));
+    }
+    for k in 0..14 {
+        queries.push((
+            format!("task{k}"),
+            permitted(
+                "sootTask",
+                vec![simple("createdAt", ">=", json!(k * 4))],
+                json!({ "orderBy": [["createdAt", "asc"]], "limit": 3 }),
+            ),
+        ));
+    }
+    queries
+}
+
+#[test]
+fn production_shaped_group_no_query_change_pull_read_cost() {
+    let tables = chat_tables();
+    let mut h = Meter::new();
+    h.db.conn.execute_batch(CHAT_DDL).unwrap();
+    init_schema(&mut h, &tables).unwrap();
+    init_query_schema(&mut h).unwrap();
+    let queries = chat_queries();
+    let put: Vec<Value> = queries
+        .iter()
+        .map(|(hash, ast)| json!({ "op": "put", "hash": hash, "ast": ast }))
+        .collect();
+    let pull = |h: &mut Meter, body: Value| {
+        h.transaction(|db| handle_query_pull(db, &tables, 4096, &body, "u1"))
+            .unwrap()
+    };
+    let first = pull(
+        &mut h,
+        json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": Value::Null,
+                "queries": { "version": 1, "patch": put } }),
+    );
+    // the client moved on from half its threads and windows; those stay
+    // retained, as in production, where most of a group's queries are undesired
+    let dels: Vec<Value> = queries
+        .iter()
+        .filter(|(hash, _)| {
+            [
+                "thread2", "thread3", "thread4", "thread5", "thread6", "thread7",
+            ]
+            .contains(&hash.as_str())
+                || hash.starts_with("window") && hash.as_str() > "window1"
+                || hash.starts_with("task") && hash.as_str() > "task3"
+        })
+        .map(|(hash, _)| json!({ "op": "del", "hash": hash }))
+        .collect();
+    let settled = pull(
+        &mut h,
+        json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": first["cookie"],
+                "queries": { "version": 2, "baseVersion": 1, "patch": dels } }),
+    );
+    // an agent streams the next chunk of its current message and logs an event
+    h.db.conn
+        .execute_batch(
+            "INSERT INTO messagePartDetail VALUES ('d-new', 'm232', 'p1', 3, 0, 'x');
+             INSERT INTO agentEvent VALUES ('e-new', 'p1', 'a1', 'log', 'x', 5000);",
+        )
+        .unwrap();
+    h.reset();
+    let resp = pull(
+        &mut h,
+        json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": settled["cookie"] }),
+    );
+    let puts = resp["rowsPatch"].as_array().unwrap();
+    assert!(
+        puts.iter().any(|op| op["value"]["id"] == "d-new")
+            && puts.iter().any(|op| op["value"]["id"] == "e-new"),
+        "the streamed rows must reach the client: {puts:?}"
+    );
+    h.query_steps.sort_by(|a, b| b.0.cmp(&a.0));
+    println!(
+        "no-query-change pull: {} statements, {} rows returned, {} VM steps",
+        h.stmts, h.rows, h.steps
+    );
+    for (steps, sql) in h.query_steps.iter().take(8) {
+        println!("  {steps:7} {}", Meter::short(sql));
+    }
+    // most of what is left is the event feed's own recompute, which sorts the
+    // project's events because SQLite picks the projectId index over createdAt.
+    assert!(h.stmts < 50, "pull issued {} statements", h.stmts);
+    assert!(h.rows < 2_000, "pull returned {} rows", h.rows);
+    assert!(h.steps < 250_000, "pull took {} VM steps", h.steps);
 }

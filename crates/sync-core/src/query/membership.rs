@@ -1214,51 +1214,254 @@ fn collect_positive_exists<'a>(cond: &'a Condition, out: &mut Vec<&'a Correlated
 
 // walk a query's dependent subtree (related output + positive-EXISTS filter
 // subqueries), adding every correlated child (and grandchild, recursively) row
-// to the query's live member set. `parent_sql` is the compiled SQL of the
-// parent row-set at this level; each dependent subquery is joined to it and its
-// own SQL becomes the parent for the next level down.
+// to the query's live member set. `parent_rows` are the rows of the parent
+// row-set at this level; each dependent subquery is correlated to their
+// distinct keys and its own rows become the parents for the next level down.
 #[allow(clippy::too_many_arguments)]
 fn collect_dependent_rows(
     db: &mut dyn SyncDb,
     tables: &Tables,
-    parent_sql: &str,
-    parent_params: &[SqlValue],
+    parent_rows: &[Row],
     parent_table: &str,
     ast: &Ast,
-    depth: usize,
     live: &mut BTreeSet<(String, String)>,
     values: &mut BTreeMap<(String, String), Row>,
     isolate_errors: bool,
 ) -> Result<(), EngineError> {
     for sub in dependent_subqueries(ast) {
-        let cr = compile_related_of(parent_sql, parent_params, parent_table, sub, tables, depth)?;
-        let child_spec = tables.get(&cr.child_table).ok_or_else(|| {
+        let mut seen = BTreeSet::new();
+        let keys: Vec<Vec<SqlValue>> = parent_rows
+            .iter()
+            .filter_map(|row| {
+                sub.parent_field
+                    .iter()
+                    .map(|field| row.get(field).filter(|v| **v != SqlValue::Null).cloned())
+                    .collect::<Option<Vec<_>>>()
+            })
+            .filter(|key| seen.insert(format!("{key:?}")))
+            .collect();
+        if keys.is_empty() {
+            continue;
+        }
+        let child_spec = tables.get(&sub.subquery.table).ok_or_else(|| {
             EngineError::internal(format!(
                 "dependent child table '{}' missing",
-                cr.child_table
+                sub.subquery.table
             ))
         })?;
-        for row in query_member_rows(db, child_spec, &cr.sql, &cr.params, isolate_errors)? {
-            let pk_obj = raw_pk(child_spec, &row);
-            let key = canonical_pk(child_spec, &pk_obj);
-            live.insert((cr.child_table.clone(), key.clone()));
-            values.insert((cr.child_table.clone(), key), row);
+        let mut child_rows = Vec::new();
+        for cr in compile_related_of(parent_table, sub, &keys, tables, SQL_BIND_LIMIT)? {
+            child_rows.extend(query_member_rows(
+                db,
+                child_spec,
+                &cr.sql,
+                &cr.params,
+                isolate_errors,
+            )?);
         }
-        // the child row-set is the parent for the child's own dependent subqueries
         collect_dependent_rows(
             db,
             tables,
-            &cr.sql,
-            &cr.params,
-            &cr.child_table,
+            &child_rows,
+            &sub.subquery.table,
             &sub.subquery,
-            depth + 1,
             live,
             values,
             isolate_errors,
         )?;
+        for row in child_rows {
+            let key = canonical_pk(child_spec, &raw_pk(child_spec, &row));
+            live.insert((sub.subquery.table.clone(), key.clone()));
+            values.insert((sub.subquery.table.clone(), key), row);
+        }
     }
     Ok(())
+}
+
+// every subquery of `ast` below its root, at any depth: EXISTS filters and
+// related output alike
+fn all_subqueries<'a>(ast: &'a Ast, out: &mut Vec<&'a CorrelatedSubquery>) {
+    fn walk<'a>(cond: &'a Condition, out: &mut Vec<&'a CorrelatedSubquery>) {
+        match cond {
+            Condition::Exists { related, .. } => {
+                out.push(related);
+                all_subqueries(&related.subquery, out);
+            }
+            Condition::And(conds) | Condition::Or(conds) => {
+                conds.iter().for_each(|c| walk(c, out));
+            }
+            Condition::Simple { .. } => {}
+        }
+    }
+    if let Some(cond) = &ast.where_ {
+        walk(cond, out);
+    }
+    for rel in &ast.related {
+        out.push(rel);
+        all_subqueries(&rel.subquery, out);
+    }
+}
+
+// where a touched row of `table` sits in a query below its root: the root's
+// direct related outputs keyed by the root's whole primary key, or None when the
+// table also sits anywhere else (an EXISTS filter, a deeper level), where a
+// touched row's effect on membership is not cheaply localized
+fn keyed_children<'a>(
+    ast: &'a Ast,
+    root_pk: &[String],
+    table: &str,
+) -> Option<Vec<&'a CorrelatedSubquery>> {
+    let mut subs = Vec::new();
+    all_subqueries(ast, &mut subs);
+    let occurrences = subs.iter().filter(|s| s.subquery.table == table).count();
+    let keyed: Vec<_> = ast
+        .related
+        .iter()
+        .filter(|rel| {
+            rel.subquery.table == table
+                && rel.parent_field.len() == root_pk.len()
+                && root_pk.iter().all(|col| rel.parent_field.contains(col))
+        })
+        .collect();
+    (keyed.len() == occurrences).then_some(keyed)
+}
+
+// the hashes among `hashes` holding any of `keys` (canonical pks of `table`)
+fn member_hashes(
+    db: &mut dyn SyncDb,
+    group: &str,
+    table: &str,
+    hashes: &[&str],
+    keys: &[String],
+) -> Result<BTreeSet<String>, EngineError> {
+    let mut out = BTreeSet::new();
+    let budget = SQL_BIND_LIMIT - 2;
+    for hash_chunk in hashes.chunks(budget / 2) {
+        for key_chunk in keys.chunks(budget - hash_chunk.len()) {
+            let mut params = vec![text(group), text(table)];
+            params.extend(hash_chunk.iter().map(|h| text(*h)));
+            params.extend(key_chunk.iter().map(|k| text(k.as_str())));
+            for row in db.query(
+                &format!(
+                    "SELECT DISTINCT hash FROM _zsync_query_rows
+                     WHERE clientGroupID = ? AND rowTable = ?
+                       AND hash IN ({}) AND rowPk IN ({})",
+                    vec!["?"; hash_chunk.len()].join(", "),
+                    vec!["?"; key_chunk.len()].join(", "),
+                ),
+                &params,
+            )? {
+                out.insert(str_col(row.get("hash"))?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+// touched rows of a related-output child table, narrowed per query: a touched
+// child row can change a query's membership only if it is already a member
+// (it may leave, or its data changed) or it now correlates to a member parent
+// (it may enter that parent's window). a part streamed into one message
+// otherwise recomputed every thread query holding any message, each reading
+// all its messages' parts. the correlation is read once per (table, keys) and
+// mapped to the parent's member key, so the check is a few index probes.
+fn related_child_relevance(
+    db: &mut dyn SyncDb,
+    tables: &Tables,
+    group: &str,
+    checks: &[(&ActiveQuery, &str, &CorrelatedSubquery)],
+    changed: &BTreeMap<&str, Vec<&str>>,
+) -> Result<BTreeSet<String>, EngineError> {
+    let mut relevant = BTreeSet::new();
+    let mut by_table: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (q, table, _) in checks {
+        by_table.entry(table).or_default().push(q.hash.as_str());
+    }
+    for (table, hashes) in by_table {
+        let keys: Vec<String> = changed[table].iter().map(|k| k.to_string()).collect();
+        relevant.extend(member_hashes(db, group, table, &hashes, &keys)?);
+    }
+    // the remaining queries, grouped by (root, child table, correlation): the
+    // touched child rows' correlation values are read once per group and probed
+    // as the root's member keys
+    type Correlation<'a> = (&'a str, &'a str, &'a [String], &'a [String]);
+    let mut groups: BTreeMap<Correlation<'_>, Vec<&str>> = BTreeMap::new();
+    for (q, table, rel) in checks {
+        if !relevant.contains(&q.hash) {
+            groups
+                .entry((&q.root_table, table, &rel.child_field, &rel.parent_field))
+                .or_default()
+                .push(q.hash.as_str());
+        }
+    }
+    for ((root, table, child_field, parent_field), hashes) in groups {
+        let root_spec = tables
+            .get(root)
+            .ok_or_else(|| EngineError::internal("narrowed query root table missing"))?;
+        let child_spec = tables
+            .get(table)
+            .ok_or_else(|| EngineError::internal("narrowed child table missing"))?;
+        let physical = |col: &str| {
+            tables
+                .physical_column(table, col)
+                .map(quote_ident)
+                .ok_or_else(|| EngineError::internal(format!("column '{table}.{col}' missing")))
+        };
+        let projection = child_field
+            .iter()
+            .zip(parent_field)
+            .map(|(cf, pf)| Ok(format!("{} AS {}", physical(cf)?, quote_ident(pf))))
+            .collect::<Result<Vec<_>, EngineError>>()?
+            .join(", ");
+        let pk_cols = child_spec
+            .primary_key
+            .iter()
+            .map(|col| physical(col))
+            .collect::<Result<Vec<_>, EngineError>>()?;
+        let (lhs, hole) = if pk_cols.len() == 1 {
+            (pk_cols[0].clone(), "?".to_string())
+        } else {
+            (
+                format!("({})", pk_cols.join(", ")),
+                format!("({})", vec!["?"; pk_cols.len()].join(", ")),
+            )
+        };
+        let physical_table = quote_ident(
+            tables
+                .physical_name(table)
+                .ok_or_else(|| EngineError::internal("narrowed child table missing"))?,
+        );
+        let mut parents = BTreeSet::new();
+        for key_chunk in changed[table].chunks(SQL_BIND_LIMIT / pk_cols.len()) {
+            let mut params = Vec::new();
+            for key in key_chunk {
+                let pk: Value = serde_json::from_str(key).unwrap_or(Value::Null);
+                params.extend(
+                    child_spec
+                        .primary_key
+                        .iter()
+                        .map(|col| json_pk_to_sql(pk.get(col))),
+                );
+            }
+            for row in db.query(
+                &format!(
+                    "SELECT {projection} FROM {physical_table} WHERE {lhs} IN ({})",
+                    vec![hole.as_str(); key_chunk.len()].join(", ")
+                ),
+                &params,
+            )? {
+                if parent_field
+                    .iter()
+                    .all(|pf| !matches!(row.get(pf), Some(SqlValue::Null) | None))
+                {
+                    parents.insert(canonical_pk(root_spec, &raw_pk(root_spec, &row)));
+                }
+            }
+        }
+        let parents: Vec<String> = parents.into_iter().collect();
+        relevant.extend(member_hashes(db, group, root, &hashes, &parents)?);
+    }
+    Ok(relevant)
 }
 
 // touched-pk narrowing, batched over every narrowable query at once: a pull
@@ -1286,16 +1489,40 @@ fn batched_relevance(
 ) -> Result<BTreeSet<String>, EngineError> {
     let mut relevant = BTreeSet::new();
     let mut by_table: BTreeMap<&str, Vec<&ActiveQuery>> = BTreeMap::new();
-    for &q in candidates {
-        if q.deps
-            .iter()
-            .any(|table| table != &q.root_table && changed.contains_key(table.as_str()))
-        {
-            relevant.insert(q.hash.clone());
-        } else {
+    let mut child_checks: Vec<(&ActiveQuery, &str, &CorrelatedSubquery)> = Vec::new();
+    'query: for &q in candidates {
+        let root_pk = &tables
+            .get(&q.root_table)
+            .ok_or_else(|| EngineError::internal("narrowed query root table missing"))?
+            .primary_key;
+        let mut checks = Vec::new();
+        for table in q.deps.iter().filter(|t| changed.contains_key(t.as_str())) {
+            match keyed_children(&q.ast, root_pk, table) {
+                Some(children) if table == &q.root_table || !children.is_empty() => {
+                    checks.extend(children.into_iter().map(|rel| (q, table.as_str(), rel)));
+                }
+                _ => {
+                    relevant.insert(q.hash.clone());
+                    continue 'query;
+                }
+            }
+        }
+        child_checks.extend(checks);
+        if changed.contains_key(q.root_table.as_str()) {
             by_table.entry(&q.root_table).or_default().push(q);
         }
     }
+    relevant.extend(related_child_relevance(
+        db,
+        tables,
+        group,
+        &child_checks,
+        changed,
+    )?);
+    by_table.retain(|_, queries| {
+        queries.retain(|q| !relevant.contains(&q.hash));
+        !queries.is_empty()
+    });
     let mut union_sql = String::new();
     let mut union_params = Vec::new();
     let mut union_terms = 0;
@@ -1694,14 +1921,8 @@ pub(crate) fn recompute_group_with_rehydrate(
         let mut query_values: BTreeMap<(String, String), Row> = BTreeMap::new();
         let result = (|| -> Result<(), EngineError> {
             let compiled = compile(ast, tables)?;
-            for row in query_member_rows(db, spec, &compiled.sql, &compiled.params, isolate_errors)?
-            {
-                let pk_obj = raw_pk(spec, &row);
-                let key = canonical_pk(spec, &pk_obj);
-                live.insert((q.root_table.clone(), key.clone()));
-                query_values.insert((q.root_table.clone(), key), row);
-            }
-
+            let rows =
+                query_member_rows(db, spec, &compiled.sql, &compiled.params, isolate_errors)?;
             // dependent rows (related output + positive-EXISTS filter subqueries),
             // walked recursively. a parent membership change re-runs these joins, so
             // children follow their parents even when the child table was untouched.
@@ -1710,15 +1931,19 @@ pub(crate) fn recompute_group_with_rehydrate(
             collect_dependent_rows(
                 db,
                 tables,
-                &compiled.sql,
-                &compiled.params,
+                &rows,
                 &ast.table,
                 ast,
-                0,
                 &mut live,
                 &mut query_values,
                 isolate_errors,
             )?;
+            for row in rows {
+                let pk_obj = raw_pk(spec, &row);
+                let key = canonical_pk(spec, &pk_obj);
+                live.insert((q.root_table.clone(), key.clone()));
+                query_values.insert((q.root_table.clone(), key), row);
+            }
             Ok(())
         })();
         if let Err(error) = result {
