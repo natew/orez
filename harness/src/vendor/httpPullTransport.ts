@@ -40,8 +40,8 @@ type GotQueryPatchOp = { op: 'clear' } | { op: 'put' | 'del'; hash: string }
 // to resolve. name+args is the auth-sensitive path: the permission transform
 // stays server-side, so a client cannot forge the AST.
 type QueryPatchOp =
-  | { op: 'put'; hash: string; ast: unknown }
-  | { op: 'put'; hash: string; name: string; args: readonly unknown[] }
+  | { op: 'put'; hash: string; ast: unknown; ttl?: number }
+  | { op: 'put'; hash: string; name: string; args: readonly unknown[]; ttl?: number }
   | { op: 'del'; hash: string }
   | { op: 'clear' }
 
@@ -433,15 +433,18 @@ class ZeroHttpSocket {
         const name = (op as { name?: string }).name ?? ''
         const args = ((op as { args?: readonly unknown[] }).args ??
           []) as readonly unknown[]
+        // Zero's clamped ttl: 0 lets the server drop the rows at once
+        const ttl = typeof op.ttl === 'number' ? { ttl: op.ttl } : {}
         if (this.state.queryForward) {
-          this.desiredQueryPatch.push({ op: 'put', hash: op.hash, name, args })
+          this.desiredQueryPatch.push({ op: 'put', hash: op.hash, name, args, ...ttl })
         } else if (inline !== undefined) {
-          this.desiredQueryPatch.push({ op: 'put', hash: op.hash, ast: inline })
+          this.desiredQueryPatch.push({ op: 'put', hash: op.hash, ast: inline, ...ttl })
         } else if (transform) {
           this.desiredQueryPatch.push({
             op: 'put',
             hash: op.hash,
             ast: transform(name, args),
+            ...ttl,
           })
         }
       }

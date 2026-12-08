@@ -461,6 +461,8 @@ pub fn register_query(
         ),
         None => (None, 0, retain_inactive),
     };
+    // Zero keeps a query for the longest ttl any client asked for
+    let retain_inactive = retain_inactive || prev_retain;
     let changed = prev_ast.as_deref() != Some(ast_text.as_str()) || prev_tv != transform_version;
     let retain = SqlValue::Integer(retain_inactive.into());
 
@@ -700,7 +702,12 @@ pub(crate) fn collect_abandoned_client_groups(
     // within one retention window of the floor. A group with no seen row at
     // all is caught by the same test, which is what collects membership
     // orphaned by an older engine.
-    for table in ["_zsync_query_rows", "_zsync_row_refs", "_zsync_query_state"] {
+    for table in [
+        "_zsync_query_rows",
+        "_zsync_row_refs",
+        "_zsync_query_state",
+        "_zsync_query_inactive",
+    ] {
         db.exec(
             &format!(
                 "DELETE FROM {table} WHERE clientGroupID IN (
@@ -897,7 +904,12 @@ struct ActiveQuery {
 // JOIN walked every client's every desire (clients x queries scanned per pull);
 // the probe touches one index row per query instead. _zsync_queries rows are
 // unique by primary key, so no DISTINCT is needed.
-fn active_queries(db: &mut dyn SyncDb, group: &str) -> Result<Vec<ActiveQuery>, EngineError> {
+// an undesired query whose stored AST no longer parses is returned by hash
+// alone, to be dropped: nothing consumes it, so it must not fail the pull.
+fn active_queries(
+    db: &mut dyn SyncDb,
+    group: &str,
+) -> Result<(Vec<ActiveQuery>, Vec<String>), EngineError> {
     let rows = db.query(
         "SELECT q.hash AS hash, q.ast AS ast, q.rootTable AS rootTable, q.deps AS deps,
            EXISTS (
@@ -913,21 +925,31 @@ fn active_queries(db: &mut dyn SyncDb, group: &str) -> Result<Vec<ActiveQuery>, 
         &[text(group)],
     )?;
     let mut out = Vec::new();
+    let mut broken = Vec::new();
     for row in &rows {
         let hash = str_col(row.get("hash"))?;
         let ast_text = str_col(row.get("ast"))?;
         let root_table = str_col(row.get("rootTable"))?;
         let deps: Vec<String> =
             serde_json::from_str(&str_col(row.get("deps"))?).unwrap_or_default();
-        let ast_json: Value = serde_json::from_str(&ast_text)
-            .map_err(|e| EngineError::internal(format!("stored query ast is not json: {e}")))?;
-        let ast = parse_ast(&ast_json)?;
+        let desired = row.get("desired") == Some(&SqlValue::Integer(1));
+        let ast = serde_json::from_str::<Value>(&ast_text)
+            .map_err(|e| EngineError::internal(format!("stored query ast is not json: {e}")))
+            .and_then(|ast_json| parse_ast(&ast_json));
+        let ast = match ast {
+            Ok(ast) => ast,
+            Err(_) if !desired => {
+                broken.push(hash);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         out.push(ActiveQuery {
             hash,
             ast,
             root_table,
             deps,
-            desired: row.get("desired") == Some(&SqlValue::Integer(1)),
+            desired,
             retain_inactive: row.get("retainInactive") == Some(&SqlValue::Integer(1)),
             inactive_since: match row.get("since") {
                 Some(SqlValue::Integer(v)) => Some(*v),
@@ -935,7 +957,7 @@ fn active_queries(db: &mut dyn SyncDb, group: &str) -> Result<Vec<ActiveQuery>, 
             },
         });
     }
-    Ok(out)
+    Ok((out, broken))
 }
 
 pub(crate) fn validate_active_queries(
@@ -943,11 +965,13 @@ pub(crate) fn validate_active_queries(
     tables: &Tables,
     group: &str,
 ) -> Result<(), EngineError> {
-    validate_queries(tables, &active_queries(db, group)?)
+    validate_queries(tables, &active_queries(db, group)?.0)
 }
 
+// only a desired query can fail a pull; an undesired one that stops validating
+// is dropped instead (retire_inactive_queries).
 fn validate_queries(tables: &Tables, queries: &[ActiveQuery]) -> Result<(), EngineError> {
-    for query in queries {
+    for query in queries.iter().filter(|query| query.desired) {
         super::opacity::validate_encrypted_column_usage(tables, &query.ast)?;
     }
     Ok(())
@@ -1534,11 +1558,15 @@ const RETAINED_INACTIVE_QUERIES: usize = 64;
 // client replaced by its next session, or a query evicted from a client's
 // recent-query cache, is re-desired moments later, and dropping it on the del
 // made that re-put rewrite every member row and reference. returns the queries
-// to drop now and removes them from `queries`.
+// to drop now and removes them from `queries`. a query is dropped at once
+// when it has no membership to keep (never computed, or broken by a schema or
+// encryption change), since nothing consumes an undesired query.
 fn retire_inactive_queries(
     db: &mut dyn SyncDb,
+    tables: &Tables,
     group: &str,
     queries: &mut Vec<ActiveQuery>,
+    computed: &BTreeSet<String>,
     version: i64,
     floor: i64,
 ) -> Result<BTreeSet<String>, EngineError> {
@@ -1550,8 +1578,12 @@ fn retire_inactive_queries(
                 &[text(group), text(&q.hash)],
             )?,
             (true, None) => {}
-            // ttl 0: dropped as soon as no client desires it
-            (false, since) if !q.retain_inactive => {
+            // ttl 0 drops as soon as no client desires it
+            (false, since)
+                if !q.retain_inactive
+                    || !computed.contains(&q.hash)
+                    || super::opacity::validate_encrypted_column_usage(tables, &q.ast).is_err() =>
+            {
                 undesired.push((i64::MIN, since.is_some(), q.hash.clone()))
             }
             (false, since) => {
@@ -1563,12 +1595,6 @@ fn retire_inactive_queries(
     let mut expired = BTreeSet::new();
     for (i, (since, stamped, hash)) in undesired.into_iter().enumerate() {
         if since < floor || i >= RETAINED_INACTIVE_QUERIES {
-            if stamped {
-                db.exec(
-                    "DELETE FROM _zsync_query_inactive WHERE clientGroupID = ? AND hash = ?",
-                    &[text(group), text(&hash)],
-                )?;
-            }
             expired.insert(hash);
         } else if !stamped {
             db.exec(
@@ -1595,8 +1621,11 @@ pub(crate) fn recompute_group_with_rehydrate(
         floor,
         isolate_errors,
     } = options;
-    let mut queries = active_queries(db, group)?;
-    let expired = retire_inactive_queries(db, group, &mut queries, version, floor)?;
+    let (mut queries, broken) = active_queries(db, group)?;
+    let mut computed: BTreeSet<String> = read_query_state(db, group)?;
+    let mut expired =
+        retire_inactive_queries(db, tables, group, &mut queries, &computed, version, floor)?;
+    expired.extend(broken);
     validate_queries(tables, &queries)?;
 
     // recomputation narrowing (plan algorithm step 2): a query is recomputed only
@@ -1608,7 +1637,6 @@ pub(crate) fn recompute_group_with_rehydrate(
     for (table, key) in changed {
         touched.entry(table).or_default().push(key);
     }
-    let mut computed: BTreeSet<String> = read_query_state(db, group)?;
     // touched-pk narrowing, resolved once for every narrowable query: which
     // computed, non-rehydrated, dependency-touched queries have a touched row
     // that is a member or a predicate match. batched_relevance answers for all
@@ -1647,9 +1675,16 @@ pub(crate) fn recompute_group_with_rehydrate(
         if computed.contains(&q.hash) && !rehydrate_query && !relevant.contains(&q.hash) {
             continue;
         }
-        let spec = tables.get(&q.root_table).ok_or_else(|| {
-            EngineError::internal(format!("query root table '{}' missing", q.root_table))
-        })?;
+        let Some(spec) = tables.get(&q.root_table) else {
+            if !q.desired {
+                expired.insert(q.hash.clone());
+                continue;
+            }
+            return Err(EngineError::internal(format!(
+                "query root table '{}' missing",
+                q.root_table
+            )));
+        };
         let ast = &q.ast;
 
         // the query's live members = root rows + related-output child rows, keyed
@@ -1687,6 +1722,10 @@ pub(crate) fn recompute_group_with_rehydrate(
             Ok(())
         })();
         if let Err(error) = result {
+            if !q.desired {
+                expired.insert(q.hash.clone());
+                continue;
+            }
             if !isolate_errors || !error.corrupt_storage {
                 return Err(error);
             }
@@ -1731,7 +1770,11 @@ pub(crate) fn recompute_group_with_rehydrate(
             departures.push((hash.clone(), table.clone(), pk.clone()));
             *ref_delta.entry((table, pk)).or_insert(0) -= 1;
         }
-        for table in ["_zsync_queries", "_zsync_query_state"] {
+        for table in [
+            "_zsync_queries",
+            "_zsync_query_state",
+            "_zsync_query_inactive",
+        ] {
             db.exec(
                 &format!("DELETE FROM {table} WHERE clientGroupID = ? AND hash = ?"),
                 &[text(group), text(hash)],

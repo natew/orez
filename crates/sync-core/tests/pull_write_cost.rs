@@ -289,6 +289,36 @@ fn remounting_a_query_writes_the_same_rows_at_any_window_size() {
     );
 }
 
+// A component that mounts and unmounts between two pulls ships a put and a del
+// of the same query in one patch. Nothing ever consumed it, so it must not be
+// materialized and retained.
+#[test]
+fn a_query_put_and_deleted_in_one_patch_writes_no_membership() {
+    let mut h = Host::new(true);
+    h.init();
+    for i in 0..200 {
+        h.exec(&format!(
+            "INSERT INTO item_record VALUES ('i{i}','l{i}',{i}.0,0,NULL)"
+        ));
+    }
+    let first = h.pull_as("c1", "g1", json!(null), "u1").unwrap();
+    let body = json!({
+        "clientID": "c1", "clientGroupID": "g1", "cookie": first["cookie"],
+        "queries": { "version": 2, "patch": [
+            { "op": "put", "hash": "flash", "ast": { "table": "item", "orderBy": [["rank", "desc"], ["id", "asc"]] } },
+            { "op": "del", "hash": "flash" },
+        ] },
+    });
+    let (written, response) = writes(&mut h, |h| {
+        let tables = h.tables.clone();
+        let retain = h.retain;
+        h.db.transaction(|db| handle_query_pull(db, &tables, retain, &body, "u1"))
+            .unwrap()
+    });
+    assert!(response["rowsPatch"].as_array().unwrap().is_empty());
+    assert!(written <= 7, "a flashed query wrote {written} rows");
+}
+
 // Bytes, not rows, are what a native host pays: every row change rewrites the
 // whole active ledger segment, so a steady trickle of single-row writes against
 // a nearly full segment is the worst case. metered as wal growth on a

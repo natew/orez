@@ -489,3 +489,94 @@ fn projection_and_clear_relationship_correlation_remain_allowed() {
     )
     .unwrap();
 }
+
+fn pull(
+    db: &mut TestDb,
+    tables: &Tables,
+    client: &str,
+    cookie: Value,
+    patch: Value,
+    active: &[&str],
+) -> Result<Value, sync_core::EngineError> {
+    let mut body =
+        json!({ "clientID": client, "clientGroupID": "group", "cookie": cookie, "queries": patch });
+    if !active.is_empty() {
+        body["activeClients"] = json!(active);
+    }
+    db.transaction(|d| handle_query_pull(d, tables, 4096, &body, "user"))
+}
+
+fn retained_db() -> TestDb {
+    let mut db = TestDb::memory();
+    db.conn
+        .execute_batch(
+            "CREATE TABLE messages (message_id TEXT PRIMARY KEY, route_key TEXT, secret_blob TEXT, details_blob TEXT);
+             CREATE TABLE attachments (attachment_id TEXT PRIMARY KEY, message_id TEXT, body_blob TEXT)",
+        )
+        .unwrap();
+    init_schema(&mut db, &clear_tables()).unwrap();
+    init_query_schema(&mut db).unwrap();
+    db
+}
+
+// an undesired query is retained, but nothing consumes it: a schema change
+// that makes it invalid drops it instead of failing every pull of its group.
+#[test]
+fn an_undesired_query_invalidated_by_a_schema_change_never_fails_a_pull() {
+    let mut db = retained_db();
+    let put = |hash: &str, ast: Value| json!({ "version": 1, "patch": [{ "op": "put", "hash": hash, "ast": ast }] });
+    let first = pull(
+        &mut db,
+        &clear_tables(),
+        "c1",
+        json!(null),
+        put("q", simple(column("secret"), literal("x"))),
+        &[],
+    )
+    .unwrap();
+    // secret becomes encrypted and the client drops the query
+    let del = json!({ "version": 2, "patch": [{ "op": "del", "hash": "q" }] });
+    pull(&mut db, &tables(), "c1", first["cookie"].clone(), del, &[]).unwrap();
+    // a new session of the group replaces c1
+    pull(
+        &mut db,
+        &tables(),
+        "c2",
+        json!(null),
+        put("ok", json!({ "table": "message" })),
+        &["c2"],
+    )
+    .unwrap();
+
+    let mut db = retained_db();
+    pull(
+        &mut db,
+        &clear_tables(),
+        "c1",
+        json!(null),
+        put("q", simple(column("route"), literal("r"))),
+        &[],
+    )
+    .unwrap();
+    // the route column is dropped and a new session replaces c1
+    let mut schema = encrypted_schema();
+    for table in schema["tables"].as_object_mut().unwrap().values_mut() {
+        for column in table["columns"].as_object_mut().unwrap().values_mut() {
+            column.as_object_mut().unwrap().remove("encrypted");
+        }
+    }
+    schema["tables"]["message"]["columns"]
+        .as_object_mut()
+        .unwrap()
+        .remove("route");
+    let dropped = Tables::from_zero_schema(&schema).unwrap();
+    pull(
+        &mut db,
+        &dropped,
+        "c2",
+        json!(null),
+        put("ok", json!({ "table": "message" })),
+        &["c2"],
+    )
+    .unwrap();
+}

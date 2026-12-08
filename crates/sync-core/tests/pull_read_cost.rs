@@ -631,9 +631,14 @@ fn abandoned_group_collector_does_not_scan_live_membership() {
         }
     }
     let steps = collected.expect("a real pull must run the collector");
-    assert_eq!(steps.len(), 3, "one delete per membership table");
+    assert_eq!(steps.len(), 4, "one delete per membership table");
 
-    for table in ["_zsync_query_rows", "_zsync_row_refs", "_zsync_query_state"] {
+    for table in [
+        "_zsync_query_rows",
+        "_zsync_row_refs",
+        "_zsync_query_state",
+        "_zsync_query_inactive",
+    ] {
         for group in ["g-expired", "g-orphan"] {
             assert_eq!(count(&mut h, table, group), 0, "{table} kept {group}");
         }
