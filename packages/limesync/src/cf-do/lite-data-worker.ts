@@ -828,7 +828,9 @@ export function createOrezDataWorker<
         applicationSql: (namespace = this.orezInstance, clientOptions = {}) => {
           const instance = canonical(namespace)
           return instance === this.orezInstance
-            ? this.applicationSqlLocalClient(instance, clientOptions)
+            ? this.applicationSqlLocalClient(instance, {
+                priority: clientOptions.priority,
+              })
             : createApplicationSqlClient(
                 this.orezEnv.ZERO_SQL_DO,
                 instance,
@@ -970,8 +972,10 @@ export function createOrezDataWorker<
         }
       }
       const attemptKey = this.orezSchemaAttemptKey()
+      // an earlier attempt with no recorded outcome was killed mid-run (cpu,
+      // memory, eviction); it counts as failed so repeated kills still suspend
       this.orezStorage.sql.exec(
-        `INSERT INTO ${attemptTable} (id, version, attempt_count, last_error) VALUES (1, ?, 1, NULL) ON CONFLICT (id) DO UPDATE SET version = excluded.version, attempt_count = CASE WHEN version = excluded.version THEN attempt_count + 1 ELSE 1 END, last_error = CASE WHEN version = excluded.version THEN last_error ELSE NULL END`,
+        `INSERT INTO ${attemptTable} (id, version, attempt_count, last_error) VALUES (1, ?, 1, NULL) ON CONFLICT (id) DO UPDATE SET version = excluded.version, attempt_count = CASE WHEN version = excluded.version THEN attempt_count + 1 ELSE 1 END, last_error = CASE WHEN version = excluded.version THEN COALESCE(last_error, 'the previous schema run stopped before it finished') ELSE NULL END`,
         attemptKey
       )
       this.orezSchemaRunVersion = schemaVersion

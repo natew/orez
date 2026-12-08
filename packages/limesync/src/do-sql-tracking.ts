@@ -181,7 +181,7 @@ export class RollingRowWriteBudget {
   /**
    * Trusted one-shot maintenance (a schema migration) is billed but never
    * counted against the budget: it neither trips the circuit nor leaves rows
-   * that trip the next ordinary write, and it leaves a sticky trip in place.
+   * that trip the next ordinary write.
    */
   recordMaintenanceBillable(rowsWritten: unknown): RowWriteBudgetStatus {
     return this.#chargeBillable(rowsWritten, true)

@@ -857,7 +857,9 @@ export class ZeroDO extends DurableObject {
   }
 
   private recordWriteBudgetRows(rows: number, statement?: SqlWriteMeasurement): void {
-    if (this.maintenanceSql || (this.rollbackSql && this.writeBudget.status().tripped)) {
+    // undoing writes cannot loop on its own, and boot recovery may be undoing a
+    // migration's journal before the meter has any of its rows
+    if (this.maintenanceSql || this.rollbackSql) {
       this.writeBudget.recordMaintenanceBillable(rows)
       return
     }
@@ -1010,7 +1012,6 @@ export class ZeroDO extends DurableObject {
         mutation &&
         !this.writeBudgetDisabled &&
         !this.backupMaintenance &&
-        !this.maintenanceSql &&
         !this.rollbackSql &&
         !this.restoringForeignKeys
       )
@@ -2770,7 +2771,7 @@ export class ZeroDO extends DurableObject {
    * `maintenance` marks trusted one-shot work such as a schema migration: its
    * writes are billed but never held to the write budget, so a migration sized
    * by the data it moves cannot trip the circuit and strand the namespace
-   * unmigrated.
+   * unmigrated. A circuit an ordinary runaway tripped still refuses it.
    */
   protected applicationSqlLocalClient(
     namespace: string,
