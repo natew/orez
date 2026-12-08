@@ -367,3 +367,71 @@ fn rejects_empty_upstream_page_behind_head() {
     assert_eq!(err.status, 500);
     assert_eq!(sync_core::upstream_watermark(&mut db).unwrap(), 1);
 }
+
+struct Recorder<'a> {
+    db: &'a mut TestDb,
+    sql: Vec<String>,
+}
+
+impl SyncDb for Recorder<'_> {
+    fn exec(
+        &mut self,
+        sql: &str,
+        params: &[sync_core::SqlValue],
+    ) -> Result<(), sync_core::DbError> {
+        self.sql.push(sql.to_string());
+        self.db.exec(sql, params)
+    }
+    fn query(
+        &mut self,
+        sql: &str,
+        params: &[sync_core::SqlValue],
+    ) -> Result<Vec<sync_core::Row>, sync_core::DbError> {
+        self.db.query(sql, params)
+    }
+}
+
+// cloudflare bills an index write for every indexed column an update assigns,
+// so reassigning unchanged columns multiplies the cost of every ingested edit.
+#[test]
+fn an_update_assigns_only_the_columns_its_old_image_says_changed() {
+    let (mut db, tables) = setup();
+    let insert = UpstreamBatch {
+        watermark: 1,
+        optional_columns: Default::default(),
+        changes: vec![change(1, "INSERT", Some(item("a", "one")), None)],
+    };
+    apply_upstream(&mut db, &tables, &insert).unwrap();
+    let mut recorder = Recorder {
+        db: &mut db,
+        sql: Vec::new(),
+    };
+    let update = UpstreamBatch {
+        watermark: 3,
+        optional_columns: Default::default(),
+        changes: vec![
+            change(2, "UPDATE", Some(item("a", "two")), Some(item("a", "one"))),
+            change(3, "UPDATE", Some(item("a", "two")), Some(item("a", "two"))),
+        ],
+    };
+    apply_upstream(&mut recorder, &tables, &update).unwrap();
+    let upserts: Vec<_> = recorder
+        .sql
+        .iter()
+        .filter_map(|sql| {
+            sql.split_once(" ON CONFLICT ")
+                .map(|(_, action)| action.to_string())
+        })
+        .collect();
+    assert_eq!(
+        upserts,
+        [
+            r#"("item_id") DO UPDATE SET "item_label" = excluded."item_label""#,
+            r#"("item_id") DO NOTHING"#,
+        ]
+    );
+    assert_eq!(
+        db.query(&item_sql("SELECT label FROM item"), &[]).unwrap()[0].values[0],
+        sync_core::SqlValue::Text("two".into())
+    );
+}

@@ -249,6 +249,7 @@ fn same_key(spec: &TableSpec, a: &Map<String, Value>, b: &Map<String, Value>) ->
         .all(|column| a.get(column) == b.get(column))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn upsert_row_into(
     db: &mut dyn SyncDb,
     tables: &Tables,
@@ -256,6 +257,7 @@ fn upsert_row_into(
     target: &str,
     spec: &TableSpec,
     row: &Map<String, Value>,
+    previous: Option<&Map<String, Value>>,
     feed: &mut FeedRows,
 ) -> Result<(), EngineError> {
     let absent = reconcile_row(table, tables, spec, row, feed)?;
@@ -278,9 +280,15 @@ fn upsert_row_into(
             )
         })
         .collect::<Vec<_>>();
+    // an update names only the columns its old image says changed: cloudflare
+    // bills an index write for every indexed column a write assigns, changed
+    // or not.
     let updates = columns
         .iter()
         .filter(|column| !spec.primary_key.contains(column))
+        .filter(|column| {
+            previous.is_none_or(|old| old.get(column.as_str()) != row.get(column.as_str()))
+        })
         .map(|column| {
             let column = quote_ident(
                 tables
@@ -337,6 +345,7 @@ fn apply_change_to(
                 .row_data
                 .as_ref()
                 .ok_or_else(|| EngineError::bad_request("upstream insert is missing rowData"))?,
+            None,
             feed,
         ),
         "UPDATE" => {
@@ -344,8 +353,12 @@ fn apply_change_to(
                 .row_data
                 .as_ref()
                 .ok_or_else(|| EngineError::bad_request("upstream update is missing rowData"))?;
+            let previous = change
+                .old_data
+                .as_ref()
+                .filter(|old| same_key(spec, old, row));
             if let Some(old) = &change.old_data
-                && !same_key(spec, old, row)
+                && previous.is_none()
             {
                 delete_row_from(
                     db,
@@ -357,7 +370,16 @@ fn apply_change_to(
                     feed.optional,
                 )?;
             }
-            upsert_row_into(db, tables, &change.table_name, target, spec, row, feed)
+            upsert_row_into(
+                db,
+                tables,
+                &change.table_name,
+                target,
+                spec,
+                row,
+                previous,
+                feed,
+            )
         }
         "DELETE" => delete_row_from(
             db,
@@ -954,7 +976,7 @@ pub fn apply_snapshot_page(
     let stage = stage_table_name(generation, table);
     let mut feed = FeedRows::new(feed_optional);
     for row in rows {
-        upsert_row_into(db, tables, table, &stage, spec, row, &mut feed)?;
+        upsert_row_into(db, tables, table, &stage, spec, row, None, &mut feed)?;
     }
     note_dropped_columns(db, &feed.dropped)?;
 
@@ -1440,7 +1462,7 @@ pub fn apply_upstream_snapshot(
             .physical_name(table)
             .expect("modeled table has physical mapping");
         for row in rows {
-            upsert_row_into(db, tables, table, target, spec, row, &mut feed)?;
+            upsert_row_into(db, tables, table, target, spec, row, None, &mut feed)?;
             applied += 1;
         }
     }
