@@ -49,6 +49,7 @@ type DirectView = {
 export type MaterializableZero = {
   clientID: string
   context: unknown
+  readonly closed?: boolean
   materialize(
     query: any,
     options?: { ttl?: any }
@@ -182,7 +183,9 @@ class DirectViewWrapper implements DirectView {
   }
 
   private materializeIfNeeded() {
-    if (this.view) return
+    // a swap closes the old client before zeroVersion re-renders onto the new
+    // one, so a subtree committed against the old client subscribes after close
+    if (this.view || this.zero.closed) return
     this.view = this.zero.materialize(this.query, { ttl: this.ttl })
     this.view.addListener(this.onData)
   }
