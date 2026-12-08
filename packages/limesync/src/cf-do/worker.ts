@@ -43,7 +43,6 @@ import { NumberStorageGuards } from './number-guards.js'
 import {
   appendPendingChange,
   deletePendingChanges,
-  ensurePendingChangesTable,
   rollbackPendingChanges,
 } from './row-undo.js'
 import {
@@ -724,7 +723,6 @@ export class ZeroDO extends DurableObject {
   private writeBudgetAdminToken: string | undefined
   private activeWriteMeasurements: SqlWriteMeasurement[] | null = null
   private writeBudgetTripStatement: SqlWriteMeasurement | undefined
-  private pendingChangesSchemaReady = false
   private applicationSqlWriter: ApplicationSqlSessionTarget | null = null
   private applicationSqlReaders = new Set<ApplicationSqlSessionTarget>()
   private backupSnapshotID: string | null = null
@@ -3498,7 +3496,6 @@ export class ZeroDO extends DurableObject {
 
   protected invalidateSchemaCaches(): void {
     this.watermarks.invalidateCache()
-    this.pendingChangesSchemaReady = false
     // memoized application table shapes revert with the SQLite row on rollback,
     // so every path that discards a transaction must also discard this map
     this.tableSchemas.clear()
@@ -4077,9 +4074,7 @@ export class ZeroDO extends DurableObject {
   }
 
   private ensurePendingTrackedChangesTable() {
-    if (this.pendingChangesSchemaReady) return
-    ensurePendingChangesTable(this.sql)
-    this.pendingChangesSchemaReady = true
+    this.cdc.ensurePendingTable()
   }
 
   private rollbackPendingTrackedChanges(transactionID: string): number {

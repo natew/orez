@@ -2,6 +2,8 @@
 import BedrockSqlite from 'bedrock-sqlite'
 import { describe, expect, it, vi } from 'vitest'
 
+import { ensurePendingChangesTable } from './cdc.js'
+
 vi.mock('cloudflare:workers', () => ({
   DurableObject: class {},
   RpcTarget: class {},
@@ -246,6 +248,7 @@ describe('ZeroDO schema table maintenance', () => {
     const zero = Object.create(ZeroDO.prototype) as any
     zero.sql = sql
     zero.watermarks = new DurableWatermarkState(sql)
+    zero.cdc = { ensurePendingTable: () => ensurePendingChangesTable(sql) }
 
     zero.appendTrackedChange({
       tableName: 'zero_0.clients',
@@ -284,6 +287,7 @@ describe('ZeroDO schema table maintenance', () => {
     const zero = Object.create(ZeroDO.prototype) as any
     zero.sql = sql
     zero.watermarks = new DurableWatermarkState(sql)
+    zero.cdc = { ensurePendingTable: () => ensurePendingChangesTable(sql) }
 
     zero.appendTrackedChange({
       tableName: 'zero_0.clients',
@@ -309,6 +313,7 @@ describe('ZeroDO schema table maintenance', () => {
     const zero = Object.create(ZeroDO.prototype) as any
     zero.sql = sql
     zero.watermarks = new DurableWatermarkState(sql)
+    zero.cdc = { ensurePendingTable: () => ensurePendingChangesTable(sql) }
 
     for (const id of ['first', 'second', 'third']) {
       zero.appendTrackedChange({

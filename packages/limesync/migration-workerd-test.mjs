@@ -370,15 +370,17 @@ try {
   // session before the two migration writers. its overhead writes no rows.
   // the first migration of a namespace also creates the three schema state
   // tables (one existence probe, three CREATE statements, six schema rows).
-  // compared with the old unprotected ledger: 10 first-use CDC metadata writes,
-  // plus 5 per ledger insert (capture1,drain1,pending2,cleanup1), total20.
+  // compared with the old unprotected ledger: first-use CDC metadata writes,
+  // plus per ledger insert the capture trigger's pending journal row in and out
+  // and naming the transaction once. reading that journal back at commit and
+  // the context lookup add a few reads.
   // the history-size comparison below forbids a ledger scan or snapshot.
   assert.deepEqual(cost, {
-    rowsRead: 508,
-    rowsWritten: 70,
+    rowsRead: 511,
+    rowsWritten: 67,
     sessions: 3,
     readSessions: 1,
-    statements: 110,
+    statements: 109,
     callbacks: 0,
   })
   // the retained ledger history must add no scan or snapshot cost.

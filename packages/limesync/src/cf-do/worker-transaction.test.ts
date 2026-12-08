@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 
+import { ensurePendingChangesTable } from './cdc.js'
+
 vi.mock('cloudflare:workers', () => ({ DurableObject: class {}, RpcTarget: class {} }))
 
 type TransactionWork<T> = () => T | Promise<T>
@@ -68,6 +70,7 @@ async function createTestZero(transaction: <T>(work: TransactionWork<T>) => Prom
     capturesTable: () => false,
     drain: () => [],
     ensureTable: vi.fn(() => true),
+    ensurePendingTable: () => ensurePendingChangesTable(storage.sql),
     finishSchemaChange() {},
     invalidateSchema() {},
     reload() {},

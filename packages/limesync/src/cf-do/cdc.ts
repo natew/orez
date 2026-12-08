@@ -707,19 +707,23 @@ export class TransactionalCdc {
   #context: string | undefined
   #drained = 0
   #undrained = 0
+  #pendingReady = false
 
   constructor(private readonly sql: DurableSqlStorage) {
-    if (this.tableExists(CDC_TABLES)) this.ensureTables()
+    // the capture tables include the pending journal, so without them no
+    // capture row can be waiting to drain
+    const captured = this.tableExists(CDC_TABLES)
+    if (captured) this.ensureTables()
     this.#registrations = this.loadRegistrations()
     this.#active = this.#registrations.size > 0
-    this.loadDrainMark()
+    this.loadDrainMark(captured)
     this.upgradeTriggers()
   }
 
-  private loadDrainMark(): void {
+  private loadDrainMark(pendingExists = this.tableExists(PENDING_CHANGES_TABLE)): void {
     this.#drained = 0
     this.#undrained = 0
-    if (!this.tableExists(PENDING_CHANGES_TABLE)) return
+    if (!pendingExists) return
     const row = this.sql
       .exec(
         'SELECT COALESCE(MAX(id), 0) AS last, ' +
@@ -737,8 +741,10 @@ export class TransactionalCdc {
    * after boot recovery, whose schema rollback can restore older triggers.
    */
   upgradeTriggers(): void {
+    let upgraded = false
     for (const [physicalTableName, registration] of [...this.#registrations]) {
       if (registration.version === CDC_SCHEMA_VERSION) continue
+      upgraded = true
       this.ensureTable(
         {
           physicalTableName,
@@ -749,7 +755,8 @@ export class TransactionalCdc {
         true
       )
     }
-    if (this.tableExists(RETIRED_CDC_BUFFER))
+    // only an older version's triggers wrote the buffer
+    if (upgraded && this.tableExists(RETIRED_CDC_BUFFER))
       this.sql.exec(`DROP TABLE ${quoteIdent(RETIRED_CDC_BUFFER)}`)
   }
 
@@ -776,6 +783,7 @@ export class TransactionalCdc {
     // triggers back, so no cached verification can survive even a failed load.
     this.#verified.clear()
     this.#context = undefined
+    this.#pendingReady = false
     this.loadDrainMark()
     const registrations = this.loadRegistrations()
     this.#registrations = registrations
@@ -865,14 +873,19 @@ export class TransactionalCdc {
         `ALTER TABLE ${quoteIdent(CDC_TABLES)} ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0`
       )
     }
-    ensurePendingChangesTable(this.sql)
+    this.ensurePendingTable()
+    // no row until a transaction is named; triggers read a missing row as ''
     this.sql.exec(
       `CREATE TABLE IF NOT EXISTS ${quoteIdent(CDC_CONTEXT)} (` +
         'id INTEGER PRIMARY KEY CHECK (id = 1), transaction_id TEXT NOT NULL)'
     )
-    this.sql.exec(
-      `INSERT OR IGNORE INTO ${quoteIdent(CDC_CONTEXT)} (id, transaction_id) VALUES (1, '')`
-    )
+  }
+
+  /** The pending journal, created or upgraded once per loaded capture state. */
+  ensurePendingTable(): void {
+    if (this.#pendingReady) return
+    ensurePendingChangesTable(this.sql)
+    this.#pendingReady = true
   }
 
   private tableExists(table: string): boolean {
@@ -1013,7 +1026,7 @@ export class TransactionalCdc {
       '(transaction_id, physical_table_name, table_name, publish, op, ' +
       'row_journal, old_journal, new_rowid, old_rowid, undoable)'
     const head =
-      `(SELECT transaction_id FROM ${quoteIdent(CDC_CONTEXT)} WHERE id = 1), ` +
+      `COALESCE((SELECT transaction_id FROM ${quoteIdent(CDC_CONTEXT)} WHERE id = 1), ''), ` +
       `${quoteLiteral(registration.physicalTableName)}, ${logicalTable}, ` +
       `${registration.publish ? 1 : 0}`
 
@@ -1169,11 +1182,12 @@ export class TransactionalCdc {
     this.#context ??= String(
       this.sql
         .exec(`SELECT transaction_id FROM ${quoteIdent(CDC_CONTEXT)} WHERE id = 1`)
-        .one()?.transaction_id ?? ''
+        .toArray()[0]?.transaction_id ?? ''
     )
     if (this.#context === transactionID) return
     this.sql.exec(
-      `UPDATE ${quoteIdent(CDC_CONTEXT)} SET transaction_id = ? WHERE id = 1`,
+      `INSERT INTO ${quoteIdent(CDC_CONTEXT)} (id, transaction_id) VALUES (1, ?) ` +
+        'ON CONFLICT (id) DO UPDATE SET transaction_id = excluded.transaction_id',
       transactionID
     )
     this.#context = transactionID
