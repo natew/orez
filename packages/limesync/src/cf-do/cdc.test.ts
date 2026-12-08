@@ -248,6 +248,31 @@ describe('TransactionalCdc', () => {
     ])
   })
 
+  it('still drains a change no statement drained before capture state reloads', () => {
+    const { sql, nativeDb } = createSqliteStorage()
+    nativeDb.exec('PRAGMA foreign_keys = ON')
+    sql.exec('CREATE TABLE parent (id INTEGER PRIMARY KEY)')
+    sql.exec(
+      'CREATE TABLE child (id INTEGER PRIMARY KEY, parentId INTEGER REFERENCES parent(id) ON DELETE CASCADE)'
+    )
+    sql.exec('INSERT INTO parent VALUES (1)')
+    sql.exec('INSERT INTO child VALUES (1, 1)')
+    const cdc = new TransactionalCdc(sql)
+    cdc.syncTables([{ physicalTableName: 'child', tableName: 'public.child' }])
+    cdc.setTransaction('')
+    // a statement the owner never drains, whose cascade deletes a captured child
+    sql.exec('DELETE FROM parent')
+    cdc.reload()
+    sql.exec('INSERT INTO child VALUES (2, NULL)')
+
+    expect(
+      cdc.drain().map(({ op, rowData, oldData }) => ({ op, rowData, oldData }))
+    ).toEqual([
+      { op: 'DELETE', rowData: null, oldData: { id: 1, parentId: 1 } },
+      { op: 'INSERT', rowData: { id: 2, parentId: null }, oldData: null },
+    ])
+  })
+
   it('fails closed without clearing live registrations when persisted metadata is corrupt', () => {
     const { sql } = createSqliteStorage()
     sql.exec('CREATE TABLE item (id INTEGER PRIMARY KEY, body TEXT)')

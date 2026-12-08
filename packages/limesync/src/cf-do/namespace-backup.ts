@@ -97,7 +97,8 @@ export function isNamespaceBackupTableExcluded(
     name.startsWith('_orez_bk_') ||
     /^[A-Za-z0-9_]+_0\.(?:clients|mutations)$/.test(name) ||
     excludedTables.has(name) ||
-    REPLICATION_BOOKKEEPING_TABLES.has(name)
+    REPLICATION_BOOKKEEPING_TABLES.has(name) ||
+    CDC_CAPTURE_STATE_TABLES.has(name)
   )
 }
 
@@ -168,6 +169,10 @@ export interface NamespaceBackupManager<Env> {
     failed: number
   }>
 }
+
+// live capture state, never restored: the context names the running
+// transaction, and version 3 staged changes in the buffer.
+const CDC_CAPTURE_STATE_TABLES = new Set(['_orez_cdc_context', '_orez_cdc_buffer'])
 
 const REPLICATION_BOOKKEEPING_TABLES = new Set([
   '_zero_changes',
@@ -930,10 +935,9 @@ export function createNamespaceBackupManager<Env>(
         ])
     )
     // a captured-table drop rewrites `_orez_cdc_tables` in that same statement,
-    // and capture triggers read `_orez_cdc_context`, so both have to outlive
-    // every other drop. an older backup can then replace a live object instead
-    // of dying on the missing registry.
-    const cdcBookkeeping = ['_orez_cdc_tables', '_orez_cdc_context']
+    // so the registry has to outlive every other drop. an older backup can then
+    // replace a live object instead of dying on the missing registry.
+    const cdcBookkeeping = ['_orez_cdc_tables']
     for (const name of dropNames) {
       if (cdcBookkeeping.includes(name)) continue
       const dependencies = new Set(dropDependencies.get(name) ?? [])

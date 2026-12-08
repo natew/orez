@@ -700,34 +700,43 @@ export class TransactionalCdc {
   #registrations = new Map<string, Registration>()
   #verified = new Set<string>()
   // what the context row holds (unknown after an aborted transaction), and
-  // the last pending row drained: rows present when capture state is loaded
-  // belong to statements that already settled them.
+  // the last pending row drained. a row present when capture state loads was
+  // settled by its statement, except one written outside a transaction by a
+  // statement that never drained (a foreign-key action of DDL): the first
+  // drain still takes those, from the oldest.
   #context: string | undefined
   #drained = 0
+  #undrained = 0
 
   constructor(private readonly sql: DurableSqlStorage) {
     if (this.tableExists(CDC_TABLES)) this.ensureTables()
     this.#registrations = this.loadRegistrations()
     this.#active = this.#registrations.size > 0
-    this.#drained = this.lastPendingID()
-    this.rebuildRetiredTriggers()
+    this.loadDrainMark()
+    this.upgradeTriggers()
   }
 
-  private lastPendingID(): number {
-    if (!this.tableExists(PENDING_CHANGES_TABLE)) return 0
-    return Number(
-      this.sql
-        .exec(`SELECT COALESCE(MAX(id), 0) AS id FROM ${PENDING_CHANGES_TABLE}`)
-        .one()?.id ?? 0
-    )
+  private loadDrainMark(): void {
+    this.#drained = 0
+    this.#undrained = 0
+    if (!this.tableExists(PENDING_CHANGES_TABLE)) return
+    const row = this.sql
+      .exec(
+        'SELECT COALESCE(MAX(id), 0) AS last, ' +
+          "COALESCE(MIN(CASE WHEN transaction_id = '' THEN id END), 0) AS undrained " +
+          `FROM ${PENDING_CHANGES_TABLE}`
+      )
+      .one()
+    this.#drained = Number(row?.last ?? 0)
+    this.#undrained = Number(row?.undrained ?? 0)
   }
 
   /**
    * Rebuild triggers an older version generated before any statement runs, so
-   * no write can reach the retired staging table, then drop it.
+   * no write can reach the retired staging table, then drop it. Runs again
+   * after boot recovery, whose schema rollback can restore older triggers.
    */
-  private rebuildRetiredTriggers(): void {
-    if (!this.tableExists(RETIRED_CDC_BUFFER)) return
+  upgradeTriggers(): void {
     for (const [physicalTableName, registration] of [...this.#registrations]) {
       if (registration.version === CDC_SCHEMA_VERSION) continue
       this.ensureTable(
@@ -740,7 +749,8 @@ export class TransactionalCdc {
         true
       )
     }
-    this.sql.exec(`DROP TABLE ${quoteIdent(RETIRED_CDC_BUFFER)}`)
+    if (this.tableExists(RETIRED_CDC_BUFFER))
+      this.sql.exec(`DROP TABLE ${quoteIdent(RETIRED_CDC_BUFFER)}`)
   }
 
   get active(): boolean {
@@ -766,7 +776,7 @@ export class TransactionalCdc {
     // triggers back, so no cached verification can survive even a failed load.
     this.#verified.clear()
     this.#context = undefined
-    this.#drained = this.lastPendingID()
+    this.loadDrainMark()
     const registrations = this.loadRegistrations()
     this.#registrations = registrations
     this.#active = this.#registrations.size > 0
@@ -1174,12 +1184,17 @@ export class TransactionalCdc {
       .exec(
         'SELECT id, transaction_id, physical_table_name, table_name, publish, op, ' +
           'row_journal, old_journal, new_rowid, old_rowid ' +
-          `FROM ${PENDING_CHANGES_TABLE} WHERE id > ? AND (row_journal IS NOT NULL OR old_journal IS NOT NULL) ORDER BY id`,
-        this.#drained
+          `FROM ${PENDING_CHANGES_TABLE} ` +
+          "WHERE (id > ? OR (? > 0 AND id >= ? AND transaction_id = '')) " +
+          'AND (row_journal IS NOT NULL OR old_journal IS NOT NULL) ORDER BY id',
+        this.#drained,
+        this.#undrained,
+        this.#undrained
       )
       .toArray()
+    this.#undrained = 0
     if (rows.length === 0) return []
-    this.#drained = Number(rows[rows.length - 1]!.id)
+    this.#drained = Math.max(this.#drained, Number(rows[rows.length - 1]!.id))
     return rows.map((row) => {
       const rowJournal = parseJournalRecord(row.row_journal)
       const oldJournal = parseJournalRecord(row.old_journal)

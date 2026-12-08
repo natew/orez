@@ -1084,10 +1084,9 @@ describe('namespace backup restore', () => {
 
     const messageDrop = drops.indexOf('DROP TABLE IF EXISTS "message"')
     const registryDrop = drops.indexOf('DROP TABLE IF EXISTS "_orez_cdc_tables"')
-    const contextDrop = drops.indexOf('DROP TABLE IF EXISTS "_orez_cdc_context"')
     expect(messageDrop).toBeGreaterThanOrEqual(0)
     expect(messageDrop).toBeLessThan(registryDrop)
-    expect(messageDrop).toBeLessThan(contextDrop)
+    expect(drops).not.toContain('DROP TABLE IF EXISTS "_orez_cdc_context"')
     expect(db.prepare('SELECT id FROM message').all()).toEqual([{ id: 'restored' }])
     expect(
       db
@@ -1095,7 +1094,7 @@ describe('namespace backup restore', () => {
           "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '\\_orez\\_cdc\\_%' ESCAPE '\\'"
         )
         .all()
-    ).toEqual([])
+    ).toEqual([{ name: '_orez_cdc_context' }])
     db.close()
   })
 

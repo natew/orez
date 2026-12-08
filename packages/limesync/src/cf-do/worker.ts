@@ -1093,6 +1093,8 @@ export class ZeroDO extends DurableObject {
         }
       }
       if (!this.recoveryFailure) {
+        // a recovered schema rollback can bring back an older version's triggers
+        this.atomicallySync(() => this.cdc.upgradeTriggers())
         this.dropZeroHttpJournalResidue()
         this.dropBackupSnapshotTables()
         this.atomicallySync(() => this.numberGuards?.reconcile())
