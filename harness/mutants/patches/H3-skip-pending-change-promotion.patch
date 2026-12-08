@@ -1,21 +1,31 @@
 diff --git a/packages/limesync/src/cf-do/worker.ts b/packages/limesync/src/cf-do/worker.ts
 --- a/packages/limesync/src/cf-do/worker.ts
 +++ b/packages/limesync/src/cf-do/worker.ts
-@@ -2714,17 +2714,7 @@ export class ZeroDO extends DurableObject<Env> {
+@@ -4115,27 +4115,7 @@ export class ZeroDO extends DurableObject {
    private commitPendingTrackedChanges(transactionID: string): number {
      this.ensurePendingTrackedChangesTable()
      this.watermarks.ensureTables()
+-    // captured rows carry only their journal; their wire image is derived here
 -    const rows = this.sql
 -      .exec(
--        `INSERT INTO _zero_changes (table_name, op, row_data, old_data)
--         SELECT table_name, op, row_data, old_data
+-        `SELECT table_name, op, row_data, old_data, row_journal, old_journal
 -         FROM _zero_pending_changes
 -         WHERE transaction_id = ? AND publish != 0
--         ORDER BY id
--         RETURNING watermark`,
+-         ORDER BY id`,
 -        transactionID
 -      )
 -      .toArray()
+-      .flatMap((row) =>
+-        this.sql
+-          .exec(
+-            'INSERT INTO _zero_changes (table_name, op, row_data, old_data) VALUES (?, ?, ?, ?) RETURNING watermark',
+-            row.table_name,
+-            row.op,
+-            pendingWireImage(row.row_data, row.row_journal),
+-            pendingWireImage(row.old_data, row.old_journal)
+-          )
+-          .toArray()
+-      )
 +    const rows: Record<string, unknown>[] = []
      let watermark = 0
      for (const row of rows) watermark = Math.max(watermark, Number(row.watermark ?? 0))
