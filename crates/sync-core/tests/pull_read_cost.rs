@@ -690,9 +690,9 @@ fn abandoned_group_collector_does_not_scan_live_membership() {
 // indexes Contrast creates (projectId, threadId, createdAt, messageId) and no
 // others. The pull carries no query change; an agent streamed one part detail
 // and one event since the cookie, which is what a running factory does between
-// every pull. It used to read about 1.15M VM steps: every thread query re-ran,
+// every pull. It used to take about 1.15M VM steps: every thread query re-ran,
 // each re-running its parent query once per dependent level and scanning the
-// whole part-detail table.
+// whole part-detail table, and the event feed sorted every event.
 fn chat_tables() -> sync_core::Tables {
     sync_core::Tables::from_zero_schema(&json!({ "tables": {
         "project": { "columns": { "id": {"type":"string"}, "state": {"type":"string"} }, "primaryKey": ["id"] },
@@ -725,7 +725,6 @@ const CHAT_DDL: &str = "
     CREATE INDEX message_created ON message (createdAt);
     CREATE TABLE messagePartDetail (id TEXT, messageId TEXT, projectId TEXT, partIndex REAL,
       chunkIndex REAL, content TEXT, PRIMARY KEY (id));
-    CREATE INDEX mpd_project ON messagePartDetail (projectId);
     CREATE INDEX mpd_message ON messagePartDetail (messageId);
     CREATE TABLE agentEvent (id TEXT, projectId TEXT, agentId TEXT, type TEXT, content TEXT,
       createdAt REAL, PRIMARY KEY (id));
@@ -903,9 +902,10 @@ fn production_shaped_group_no_query_change_pull_read_cost() {
     for (steps, sql) in h.query_steps.iter().take(8) {
         println!("  {steps:7} {}", Meter::short(sql));
     }
-    // most of what is left is the event feed's own recompute, which sorts the
-    // project's events because SQLite picks the projectId index over createdAt.
+    // what is left is the one thread whose message streamed (its messages'
+    // part windows) and the two event windows the new event entered, each
+    // re-read from its members rather than the table.
     assert!(h.stmts < 50, "pull issued {} statements", h.stmts);
     assert!(h.rows < 2_000, "pull returned {} rows", h.rows);
-    assert!(h.steps < 250_000, "pull took {} VM steps", h.steps);
+    assert!(h.steps < 80_000, "pull took {} VM steps", h.steps);
 }

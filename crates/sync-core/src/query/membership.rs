@@ -1464,6 +1464,109 @@ fn related_child_relevance(
     Ok(relevant)
 }
 
+// a recomputed query's root rows from its current root members and its
+// touched root rows alone, when that provably equals evaluating it over the
+// whole table; None when it does not. a project-wide feed (`projectId = ?
+// ORDER BY createdAt LIMIT 200`) otherwise re-read and sorted every row of the
+// table on each new event, since every row of a project namespace matches the
+// projectId index the planner picks.
+//
+// every row outside the pool is unchanged since the membership was exact, and
+// so is every filter table (an untouched EXISTS subtree). without a limit, a
+// row is a member exactly when it matches, so the matching pool is the answer.
+// with a limit n, a window that held fewer than n rows had no matching row
+// outside it. a full window's outside rows all rank below its unchanged
+// members; the pool's top n is exact when it pushed the lowest unchanged
+// member out or ends on it, and otherwise (a touched row ranks last, or rows
+// left) an outside row might belong.
+fn pooled_root_rows(
+    db: &mut dyn SyncDb,
+    tables: &Tables,
+    spec: &TableSpec,
+    ast: &Ast,
+    durable: &BTreeSet<(String, String)>,
+    touched: &BTreeMap<&str, Vec<&str>>,
+    isolate_errors: bool,
+) -> Result<Option<Vec<Row>>, EngineError> {
+    if ast.start.is_some() {
+        return Ok(None);
+    }
+    let mut subs = Vec::new();
+    all_subqueries(ast, &mut subs);
+    if subs.iter().any(|s| s.subquery.table == ast.table) {
+        return Ok(None);
+    }
+    let mut filters = Vec::new();
+    if let Some(cond) = &ast.where_ {
+        collect_exists(cond, &mut filters);
+    }
+    for sub in filters {
+        let mut tree = vec![sub];
+        all_subqueries(&sub.subquery, &mut tree);
+        if tree
+            .iter()
+            .any(|s| touched.contains_key(s.subquery.table.as_str()))
+        {
+            return Ok(None);
+        }
+    }
+    let members: BTreeSet<&str> = durable
+        .iter()
+        .filter(|(table, _)| table == &ast.table)
+        .map(|(_, pk)| pk.as_str())
+        .collect();
+    let changed: BTreeSet<&str> = touched
+        .get(ast.table.as_str())
+        .map(|keys| keys.iter().copied().collect())
+        .unwrap_or_default();
+    let pool: Vec<Value> = members
+        .union(&changed)
+        .map(|key| {
+            let pk: Value = serde_json::from_str(key).unwrap_or(Value::Null);
+            Value::Array(
+                spec.primary_key
+                    .iter()
+                    .map(|col| pk.get(col).cloned().unwrap_or(Value::Null))
+                    .collect(),
+            )
+        })
+        .collect();
+    let compiled = super::compile::compile_over(ast, tables, Some(Value::Array(pool).to_string()))?;
+    let rows = query_member_rows(db, spec, &compiled.sql, &compiled.params, isolate_errors)?;
+    let Some(limit) = ast.limit else {
+        return Ok(Some(rows));
+    };
+    if (members.len() as i64) < limit {
+        return Ok(Some(rows));
+    }
+    let unchanged: BTreeSet<&str> = members.difference(&changed).copied().collect();
+    let ranked: Vec<String> = rows
+        .iter()
+        .map(|row| canonical_pk(spec, &raw_pk(spec, row)))
+        .collect();
+    let kept = ranked
+        .iter()
+        .filter(|key| unchanged.contains(key.as_str()))
+        .count();
+    let exact = !unchanged.is_empty()
+        && ranked.len() as i64 == limit
+        && (kept < unchanged.len()
+            || ranked
+                .last()
+                .is_some_and(|key| unchanged.contains(key.as_str())));
+    Ok(exact.then_some(rows))
+}
+
+fn collect_exists<'a>(cond: &'a Condition, out: &mut Vec<&'a CorrelatedSubquery>) {
+    match cond {
+        Condition::Exists { related, .. } => out.push(related),
+        Condition::And(conds) | Condition::Or(conds) => {
+            conds.iter().for_each(|c| collect_exists(c, out));
+        }
+        Condition::Simple { .. } => {}
+    }
+}
+
 // touched-pk narrowing, batched over every narrowable query at once: a pull
 // that missed another client's writes since its cookie must test each touched
 // row against each query on its table. per query that was two statements (a
@@ -1919,10 +2022,20 @@ pub(crate) fn recompute_group_with_rehydrate(
         // treat every member uniformly regardless of which table it came from.
         let mut live: BTreeSet<(String, String)> = BTreeSet::new();
         let mut query_values: BTreeMap<(String, String), Row> = BTreeMap::new();
+        let durable = read_query_row_keys(db, group, &q.hash)?;
         let result = (|| -> Result<(), EngineError> {
-            let compiled = compile(ast, tables)?;
-            let rows =
-                query_member_rows(db, spec, &compiled.sql, &compiled.params, isolate_errors)?;
+            let pooled = if computed.contains(&q.hash) && !rehydrate_query {
+                pooled_root_rows(db, tables, spec, ast, &durable, &touched, isolate_errors)?
+            } else {
+                None
+            };
+            let rows = match pooled {
+                Some(rows) => rows,
+                None => {
+                    let compiled = compile(ast, tables)?;
+                    query_member_rows(db, spec, &compiled.sql, &compiled.params, isolate_errors)?
+                }
+            };
             // dependent rows (related output + positive-EXISTS filter subqueries),
             // walked recursively. a parent membership change re-runs these joins, so
             // children follow their parents even when the child table was untouched.
@@ -1959,7 +2072,7 @@ pub(crate) fn recompute_group_with_rehydrate(
                 &[text(group), text(&q.hash)],
             )?;
             computed.remove(&q.hash);
-            failed_keys.extend(read_query_row_keys(db, group, &q.hash)?);
+            failed_keys.extend(durable);
             errors.insert(q.hash.clone(), error.message);
             continue;
         }
@@ -1972,7 +2085,6 @@ pub(crate) fn recompute_group_with_rehydrate(
             rehydrate_rows.extend(live.iter().cloned());
         }
 
-        let durable = read_query_row_keys(db, group, &q.hash)?;
         for key in live.difference(&durable) {
             arrivals.push((q.hash.clone(), key.0.clone(), key.1.clone()));
             *ref_delta.entry(key.clone()).or_insert(0) += 1;

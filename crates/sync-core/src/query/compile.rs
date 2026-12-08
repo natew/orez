@@ -129,18 +129,38 @@ impl<'a> Compiler<'a> {
     // the root query: SELECT physical columns AS logical keys FROM the physical
     // table WHERE ...
     // ORDER BY ... LIMIT ?
-    fn compile_root(&mut self, ast: &Ast) -> Result<String, EngineError> {
+    // `pool` restricts the rows to a JSON array of primary keys (each an array
+    // in primary-key order), bound as the first parameter. the pool drives the
+    // join, so the table is reached by key seeks whatever its other indexes.
+    fn compile_root(&mut self, ast: &Ast, pool: Option<String>) -> Result<String, EngineError> {
         self.check_table(&ast.table)?;
         let alias = self.alias();
         let projection = self
             .tables
             .projected_columns(&ast.table, Some(&alias))
             .expect("validated table has projected columns");
-        let mut sql = format!(
-            "SELECT {projection} FROM {t} AS {a}",
-            a = quote_ident(&alias),
-            t = quote_ident(self.physical_table(&ast.table)?)
-        );
+        let table = quote_ident(self.physical_table(&ast.table)?);
+        let mut wheres: Vec<String> = Vec::new();
+        let mut sql = match pool {
+            None => format!(
+                "SELECT {projection} FROM {table} AS {}",
+                quote_ident(&alias)
+            ),
+            Some(pool) => {
+                self.params.push(SqlValue::Text(pool));
+                let spec = self.tables.get(&ast.table).expect("validated table");
+                for (i, pk) in spec.primary_key.iter().enumerate() {
+                    wheres.push(format!(
+                        "{} = json_extract(_zsync_pool.value, '$[{i}]')",
+                        self.qualified_column(&ast.table, &alias, pk)?
+                    ));
+                }
+                format!(
+                    "SELECT {projection} FROM json_each(?) AS _zsync_pool CROSS JOIN {table} AS {}",
+                    quote_ident(&alias)
+                )
+            }
+        };
 
         // validate ordering columns up front so start-cursor / order-by can rely
         // on them existing
@@ -148,7 +168,6 @@ impl<'a> Compiler<'a> {
             self.check_column(&ast.table, &part.column)?;
         }
 
-        let mut wheres: Vec<String> = Vec::new();
         if let Some(cond) = &ast.where_ {
             wheres.push(self.compile_condition(cond, &ast.table, &alias)?);
         }
@@ -528,9 +547,19 @@ pub fn compile_predicate_probe(ast: &Ast, tables: &Tables) -> Result<PredicatePr
 }
 
 pub fn compile(ast: &Ast, tables: &Tables) -> Result<CompiledQuery, EngineError> {
+    compile_over(ast, tables, None)
+}
+
+// the query evaluated over only the rows whose primary keys `pool` lists (see
+// compile_root)
+pub(crate) fn compile_over(
+    ast: &Ast,
+    tables: &Tables,
+    pool: Option<String>,
+) -> Result<CompiledQuery, EngineError> {
     super::opacity::validate_encrypted_column_usage(tables, ast)?;
     let mut c = Compiler::new(tables);
-    let sql = c.compile_root(ast)?;
+    let sql = c.compile_root(ast, pool)?;
     let primary_key = tables
         .get(&ast.table)
         .ok_or_else(|| reject(format!("unknown table '{}'", ast.table)))?
