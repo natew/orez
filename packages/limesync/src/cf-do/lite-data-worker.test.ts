@@ -748,7 +748,7 @@ describe('createOrezDataWorker', () => {
     }
     zero.tableSchemas = new Map([['widget', oldTable]])
     zero.watermarks = { invalidateCache: () => {} }
-    zero.cdc = { reload: () => {} }
+    zero.cdc = { reload: () => {}, endTransaction: () => {} }
     zero.orezStorage = {
       sql: {
         exec: () => ({ toArray: () => [] }),
@@ -843,7 +843,7 @@ describe('createOrezDataWorker', () => {
     }
     zero.tableSchemas = new Map([['widget', oldTable]])
     zero.watermarks = { invalidateCache: () => {} }
-    zero.cdc = { reload: () => {} }
+    zero.cdc = { reload: () => {}, endTransaction: () => {} }
     zero.orezStorage = {
       sql: {
         exec: () => ({ toArray: () => [] }),

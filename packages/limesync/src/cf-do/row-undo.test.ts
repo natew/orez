@@ -9,7 +9,7 @@
 import BedrockSqlite from 'bedrock-sqlite'
 import { describe, expect, it } from 'vitest'
 
-import { suspendTriggers, TransactionalCdc } from './cdc.js'
+import { pendingWireImage, suspendTriggers, TransactionalCdc } from './cdc.js'
 import {
   appendPendingChange,
   ensurePendingChangesTable,
@@ -44,25 +44,9 @@ function trackedWrite(
   expect(
     cdc.ensureTable({ physicalTableName: table, tableName: `public.${table}` })
   ).toBe(true)
+  cdc.setTransaction(TX)
   sql.exec(statement, ...params)
   const captured = cdc.drain()
-  ensurePendingChangesTable(sql)
-  for (const change of captured) {
-    appendPendingChange(sql, {
-      transactionID: TX,
-      physicalTableName: change.physicalTableName,
-      tableName: change.tableName,
-      publish: true,
-      op: change.op,
-      rowData: change.rowData,
-      oldData: change.oldData,
-      rowJournal: change.rowJournal,
-      oldJournal: change.oldJournal,
-      newRowid: change.newRowid,
-      oldRowid: change.oldRowid,
-      undoable: true,
-    })
-  }
   return captured
 }
 
@@ -149,11 +133,11 @@ describe('row undo: lossless storage journal', () => {
     expect(captured[4].oldData).toMatchObject({ v: '-Infinity' })
     const pendingWire = sql
       .exec(
-        `SELECT old_data FROM _zero_pending_changes WHERE transaction_id = ? ORDER BY id`,
+        `SELECT old_data, old_journal FROM _zero_pending_changes WHERE transaction_id = ? ORDER BY id`,
         TX
       )
       .toArray()
-      .map((row) => JSON.parse(String(row.old_data)).v)
+      .map((row) => JSON.parse(pendingWireImage(row.old_data, row.old_journal)!).v)
     expect(pendingWire.slice(3)).toEqual(['Infinity', '-Infinity'])
     rollbackPendingChanges(sql, TX)
 

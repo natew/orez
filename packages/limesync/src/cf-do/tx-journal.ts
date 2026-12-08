@@ -31,6 +31,7 @@
 
 import {
   journalValueSqlBinding,
+  PENDING_CHANGES_TABLE,
   restoreTriggers,
   suspendTriggers,
   tableIdentity,
@@ -72,7 +73,6 @@ const CDC_REGISTRATION_TABLE = '_orez_cdc_tables'
  * this file, and the classifier below has to read the table to refuse a
  * mid-transaction snapshot.
  */
-export const PENDING_CHANGES_TABLE = '_zero_pending_changes'
 
 /**
  * the retired zero-http engine's change journal. its `_zsync_tr_*` AFTER
@@ -100,7 +100,7 @@ const INTERNAL_TABLES = new Set([
   TX_MANIFEST_TABLE,
   TX_SCHEMA_TABLE,
   CDC_REGISTRATION_TABLE,
-  '_orez_cdc_buffer',
+  '_orez_cdc_context',
   PENDING_CHANGES_TABLE,
   '_zero_changes',
   '_zero_change_state',
@@ -592,10 +592,10 @@ export function snapshotTxSchema(
  * silently off on a table the system believes is captured. Registration
  * therefore reverts wholesale, exactly as the triggers it describes do.
  *
- * Deliberately NOT extended to `_orez_cdc_buffer`, its sibling in
- * INTERNAL_TABLES. The buffer is drained and cleared by every statement (see
- * `drain`), so it holds in-flight changes rather than state describing a table;
- * restoring it would re-emit change records for writes the rollback just undid.
+ * Deliberately NOT extended to `_orez_cdc_context`, its sibling in
+ * INTERNAL_TABLES. It names the transaction the running statement belongs to,
+ * which the owner sets before every captured statement, rather than state
+ * describing a table.
  */
 function readCdcRegistrations(sql: DurableSqlStorage): CdcRegistrationSnapshot[] {
   const registrationTableExists = sql

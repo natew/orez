@@ -667,9 +667,9 @@ describe('stale namespace migration replay cost', () => {
         )
         .one()
     ).toEqual({ applied_at: 1 })
-    // four changed ledger rows now receive capture, drain, pending and cleanup
-    // writes, plus one registration. this protects ledger rollback as well.
-    expect(core.written.reduce((rows, write) => rows + write.rows, 0)).toBe(28)
+    // four changed ledger rows now receive a journal entry in and out, plus one
+    // registration and the capture context. this protects ledger rollback as well.
+    expect(core.written.reduce((rows, write) => rows + write.rows, 0)).toBe(23)
 
     core.start()
     await migrationModule.orezAppSchema.migrate({

@@ -19,7 +19,7 @@ const META = {
   observedAt: 2_000,
 }
 
-function sixRowCapturedUpdate(indexes = 0): WriteAttributionCollector {
+function fourRowCapturedUpdate(indexes = 0): WriteAttributionCollector {
   const collector = new WriteAttributionCollector()
   collector.recordPhysical('UPDATE file SET body = ? WHERE id = ?', 2 + indexes)
   collector.noteTriggerCaptures(1)
@@ -29,13 +29,8 @@ function sixRowCapturedUpdate(indexes = 0): WriteAttributionCollector {
     visibility: 'synced',
     publish: true,
   })
-  collector.recordPhysical('DELETE FROM "_orez_cdc_buffer" WHERE seq = ?', 1)
   collector.recordPhysical(
-    'INSERT INTO _zero_pending_changes (transaction_id, table_name, op) VALUES (?, ?, ?)',
-    1
-  )
-  collector.recordPhysical(
-    'INSERT INTO _zero_changes (table_name, op, row_data, old_data) SELECT table_name, op, row_data, old_data FROM _zero_pending_changes WHERE transaction_id = ?',
+    'INSERT INTO _zero_changes (table_name, op, row_data, old_data) VALUES (?, ?, ?, ?) RETURNING watermark',
     1
   )
   collector.recordPhysical(
@@ -62,11 +57,13 @@ describe('write attribution classification', () => {
       op: 'UPDATE',
     })
     expect(
-      classifyPhysicalStatement('DELETE FROM "_orez_cdc_buffer" WHERE seq = 1')
+      classifyPhysicalStatement(
+        'UPDATE "_orez_cdc_context" SET transaction_id = ? WHERE id = 1'
+      )
     ).toEqual({
-      source: 'cdc_buffer',
-      table: '_orez_cdc_buffer',
-      op: 'DELETE',
+      source: 'bookkeeping',
+      table: '_orez_cdc_context',
+      op: 'UPDATE',
     })
     expect(
       classifyPhysicalStatement(
@@ -173,11 +170,11 @@ describe('write attribution reconciliation', () => {
     ).toThrow(/complete write attribution cannot include unclassified rows/)
   })
 
-  it('reconciles the six-row captured-update collector to physicalTotal', () => {
-    const summary = sixRowCapturedUpdate().summarize(META)
+  it('reconciles the four-row captured-update collector to physicalTotal', () => {
+    const summary = fourRowCapturedUpdate().summarize(META)
     assertWriteAttributionReconciles(summary)
     assertNoForbiddenAttributionFields(summary as unknown as Record<string, unknown>)
-    expect(summary.physicalTotal).toBe(9)
+    expect(summary.physicalTotal).toBe(7)
     expect(summary.logicalTotal).toBe(1)
     expect(summary.rustVisibleRows).toBe(1)
     expect(summary.complete).toBe(true)
@@ -193,8 +190,8 @@ describe('write attribution reconciliation', () => {
           indexRows: 0,
         },
       ],
-      cdcBuffer: 2,
-      pendingChanges: 2,
+      cdcBuffer: 1,
+      pendingChanges: 1,
       zeroChanges: 1,
       bookkeeping: 3,
       backupMeta: 0,
@@ -203,9 +200,9 @@ describe('write attribution reconciliation', () => {
   })
 
   it('counts measurable index rows on the application statement after trigger capture', () => {
-    const summary = sixRowCapturedUpdate(2).summarize(META)
+    const summary = fourRowCapturedUpdate(2).summarize(META)
     assertWriteAttributionReconciles(summary)
-    expect(summary.physicalTotal).toBe(11)
+    expect(summary.physicalTotal).toBe(9)
     expect(summary.breakdown.application[0]).toMatchObject({
       table: 'file',
       logicalRows: 1,
@@ -239,7 +236,7 @@ describe('write attribution reconciliation', () => {
   })
 
   it('omits sql, params, and production identifiers from the summary object', () => {
-    const summary = sixRowCapturedUpdate().summarize(META)
+    const summary = fourRowCapturedUpdate().summarize(META)
     expect(Object.keys(summary)).not.toEqual(
       expect.arrayContaining([...FORBIDDEN_FROM_KEYS])
     )
@@ -247,22 +244,22 @@ describe('write attribution reconciliation', () => {
   })
 
   it('includes backup-marker upserts in physicalTotal as backupMeta', () => {
-    const collector = sixRowCapturedUpdate()
+    const collector = fourRowCapturedUpdate()
     collector.recordPhysical(
       'INSERT INTO _orez_backup_meta (id, write_seq) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET write_seq = write_seq + 1',
       1
     )
     const summary = collector.summarize(META)
     assertWriteAttributionReconciles(summary)
-    expect(summary.physicalTotal).toBe(10)
+    expect(summary.physicalTotal).toBe(8)
     expect(summary.breakdown.backupMeta).toBe(1)
     expect(summary.breakdown.bookkeeping).toBe(3)
   })
 
   it('zeros rustVisibleRows when the application transaction rolled back', () => {
-    const committed = sixRowCapturedUpdate().summarize(META)
+    const committed = fourRowCapturedUpdate().summarize(META)
     expect(committed.rustVisibleRows).toBe(1)
-    const rolled = sixRowCapturedUpdate().summarize({ ...META, outcome: 'rolled_back' })
+    const rolled = fourRowCapturedUpdate().summarize({ ...META, outcome: 'rolled_back' })
     assertWriteAttributionReconciles(rolled)
     expect(rolled.logicalTotal).toBe(1)
     expect(rolled.rustVisibleRows).toBe(0)

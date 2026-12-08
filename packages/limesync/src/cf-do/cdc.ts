@@ -3,22 +3,19 @@ import { sqlStatementTokens, stripPublicPrefix } from '../do-sql-tracking.js'
 import type { TrackedOperation } from './tx-journal.js'
 import type { DurableSqlStorage } from './watermark.js'
 
-/** Bump whenever the generated trigger bodies or buffer shape change. */
-export const CDC_SCHEMA_VERSION = 3
+/** Bump whenever the generated trigger bodies change. */
+export const CDC_SCHEMA_VERSION = 4
 
+export const PENDING_CHANGES_TABLE = '_zero_pending_changes'
 const CDC_TABLES = '_orez_cdc_tables'
-const CDC_BUFFER = '_orez_cdc_buffer'
+// the transaction the running statement belongs to, read by every capture
+// trigger; '' outside a transaction.
+const CDC_CONTEXT = '_orez_cdc_context'
+// version 3 triggers staged each change here before it was copied into the
+// pending journal; dropped once every trigger is rebuilt.
+const RETIRED_CDC_BUFFER = '_orez_cdc_buffer'
 const CDC_TRIGGER_PREFIX = '_orez_cdc_'
 const JSON_OBJECT_COLUMNS_PER_CHUNK = 50
-const CDC_BUFFER_COLUMNS = [
-  'seq',
-  'table_name',
-  'op',
-  'row_json',
-  'old_json',
-  'new_rowid',
-  'old_rowid',
-]
 
 export interface CdcTableRegistration {
   /** Physical, flattened SQLite table name. */
@@ -56,6 +53,10 @@ export interface CapturedRowChange {
   oldRowid: string | null
   /** Omitted for normal published changes; false means rollback-only. */
   publish?: boolean
+  /** The pending journal row the capture trigger wrote. */
+  pendingID: number
+  /** The transaction the statement ran in, or '' outside one. */
+  transactionID: string
 }
 
 export interface SuspendedCdcTable {
@@ -623,6 +624,53 @@ export function schemaChangeTargets(sql: string): string[] {
   return [...targets]
 }
 
+export function ensurePendingChangesTable(sql: DurableSqlStorage): void {
+  sql.exec(
+    `CREATE TABLE IF NOT EXISTS ${PENDING_CHANGES_TABLE} (` +
+      'id INTEGER PRIMARY KEY AUTOINCREMENT, ' +
+      'transaction_id TEXT NOT NULL, ' +
+      'physical_table_name TEXT, ' +
+      'table_name TEXT NOT NULL, ' +
+      'publish INTEGER NOT NULL DEFAULT 1, ' +
+      "op TEXT NOT NULL CHECK (op IN ('INSERT', 'UPDATE', 'DELETE')), " +
+      'row_data TEXT, ' +
+      'old_data TEXT, ' +
+      'row_journal TEXT, ' +
+      'old_journal TEXT, ' +
+      'new_rowid TEXT, ' +
+      'old_rowid TEXT, ' +
+      'undoable INTEGER NOT NULL DEFAULT 0, ' +
+      'created_at INTEGER NOT NULL DEFAULT (unixepoch()))'
+  )
+  const columns = sql
+    .exec(`PRAGMA table_info(${PENDING_CHANGES_TABLE})`)
+    .toArray()
+    .map((column) => String(column.name ?? ''))
+  if (!columns.includes('physical_table_name')) {
+    sql.exec(`ALTER TABLE ${PENDING_CHANGES_TABLE} ADD COLUMN physical_table_name TEXT`)
+  }
+  if (!columns.includes('publish')) {
+    sql.exec(
+      `ALTER TABLE ${PENDING_CHANGES_TABLE} ADD COLUMN publish INTEGER NOT NULL DEFAULT 1`
+    )
+  }
+  for (const column of ['row_journal', 'old_journal', 'new_rowid', 'old_rowid']) {
+    if (columns.includes(column)) continue
+    sql.exec(`ALTER TABLE ${PENDING_CHANGES_TABLE} ADD COLUMN ${column} TEXT`)
+  }
+  if (!columns.includes('undoable')) {
+    sql.exec(
+      `ALTER TABLE ${PENDING_CHANGES_TABLE} ADD COLUMN undoable INTEGER NOT NULL DEFAULT 0`
+    )
+    // Rows written before the typed journal claimed row-level undo but only
+    // carry the lossy Zero wire image, where a blob is indistinguishable from
+    // text and an int64 is already rounded. Restoring from that would corrupt
+    // the table, so mark them undoable and let rollback fail loudly on them
+    // rather than silently revive a wrong value.
+    sql.exec(`UPDATE ${PENDING_CHANGES_TABLE} SET undoable = 1`)
+  }
+}
+
 interface Registration {
   tableName: string
   columns: string[]
@@ -634,11 +682,13 @@ interface Registration {
 /**
  * Transactional logical-row capture for the authoritative SQLite database.
  *
- * Generated AFTER triggers write full before/after row images to a staging
- * table in the same SQLite statement as the application write. The owner
- * drains that staging table before its storage transaction returns and moves
- * the rows to either `_zero_changes` or `_zero_pending_changes`. Consequently
- * a failed statement or storage transaction cannot leave an orphaned change.
+ * Generated AFTER triggers write full before/after row images into the pending
+ * journal in the same SQLite statement as the application write, under the
+ * transaction the owner named in the context row. A change outside a
+ * transaction is committed to `_zero_changes` before the storage transaction
+ * returns; one inside waits in the journal for its commit or rollback.
+ * Consequently a failed statement or storage transaction cannot leave an
+ * orphaned change.
  *
  * Every mutator of the in-memory registration cache runs inside the owner's
  * storage transaction, so the cache can outlive an abort that rolled its SQLite
@@ -649,11 +699,48 @@ export class TransactionalCdc {
   #active = false
   #registrations = new Map<string, Registration>()
   #verified = new Set<string>()
+  // what the context row holds (unknown after an aborted transaction), and
+  // the last pending row drained: rows present when capture state is loaded
+  // belong to statements that already settled them.
+  #context: string | undefined
+  #drained = 0
 
   constructor(private readonly sql: DurableSqlStorage) {
     if (this.tableExists(CDC_TABLES)) this.ensureTables()
     this.#registrations = this.loadRegistrations()
     this.#active = this.#registrations.size > 0
+    this.#drained = this.lastPendingID()
+    this.rebuildRetiredTriggers()
+  }
+
+  private lastPendingID(): number {
+    if (!this.tableExists(PENDING_CHANGES_TABLE)) return 0
+    return Number(
+      this.sql
+        .exec(`SELECT COALESCE(MAX(id), 0) AS id FROM ${PENDING_CHANGES_TABLE}`)
+        .one()?.id ?? 0
+    )
+  }
+
+  /**
+   * Rebuild triggers an older version generated before any statement runs, so
+   * no write can reach the retired staging table, then drop it.
+   */
+  private rebuildRetiredTriggers(): void {
+    if (!this.tableExists(RETIRED_CDC_BUFFER)) return
+    for (const [physicalTableName, registration] of [...this.#registrations]) {
+      if (registration.version === CDC_SCHEMA_VERSION) continue
+      this.ensureTable(
+        {
+          physicalTableName,
+          tableName: registration.tableName,
+          publish: registration.publish,
+          ...(registration.automatic ? { automatic: true } : null),
+        },
+        true
+      )
+    }
+    this.sql.exec(`DROP TABLE ${quoteIdent(RETIRED_CDC_BUFFER)}`)
   }
 
   get active(): boolean {
@@ -678,6 +765,8 @@ export class TransactionalCdc {
     // Verification is different: an aborted transaction may have rolled its
     // triggers back, so no cached verification can survive even a failed load.
     this.#verified.clear()
+    this.#context = undefined
+    this.#drained = this.lastPendingID()
     const registrations = this.loadRegistrations()
     this.#registrations = registrations
     this.#active = this.#registrations.size > 0
@@ -766,27 +855,13 @@ export class TransactionalCdc {
         `ALTER TABLE ${quoteIdent(CDC_TABLES)} ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0`
       )
     }
-    // The buffer only ever holds rows for the statement being drained, so a
-    // shape change from an older schema version can simply replace it.
-    const bufferColumns = this.sql
-      .exec(`PRAGMA table_info(${quoteIdent(CDC_BUFFER)})`)
-      .toArray()
-      .map((column) => String(column.name ?? ''))
-    if (
-      bufferColumns.length > 0 &&
-      !CDC_BUFFER_COLUMNS.every((column) => bufferColumns.includes(column))
-    ) {
-      this.sql.exec(`DROP TABLE IF EXISTS ${quoteIdent(CDC_BUFFER)}`)
-    }
+    ensurePendingChangesTable(this.sql)
     this.sql.exec(
-      `CREATE TABLE IF NOT EXISTS ${quoteIdent(CDC_BUFFER)} (` +
-        'seq INTEGER PRIMARY KEY, ' +
-        'table_name TEXT NOT NULL, ' +
-        "op TEXT NOT NULL CHECK (op IN ('INSERT', 'UPDATE', 'DELETE')), " +
-        'row_json TEXT, ' +
-        'old_json TEXT, ' +
-        'new_rowid TEXT, ' +
-        'old_rowid TEXT)'
+      `CREATE TABLE IF NOT EXISTS ${quoteIdent(CDC_CONTEXT)} (` +
+        'id INTEGER PRIMARY KEY CHECK (id = 1), transaction_id TEXT NOT NULL)'
+    )
+    this.sql.exec(
+      `INSERT OR IGNORE INTO ${quoteIdent(CDC_CONTEXT)} (id, transaction_id) VALUES (1, '')`
     )
   }
 
@@ -921,18 +996,25 @@ export class TransactionalCdc {
     const oldRow = jsonObject('OLD', columns)
     const newRowid = rowidSql('NEW', identity)
     const oldRowid = rowidSql('OLD', identity)
+    // each change lands in the pending journal directly, under the
+    // transaction the owner named in the context row before the statement.
     const insertInto =
-      `INSERT INTO ${quoteIdent(CDC_BUFFER)} ` +
-      '(table_name, op, row_json, old_json, new_rowid, old_rowid)'
+      `INSERT INTO ${PENDING_CHANGES_TABLE} ` +
+      '(transaction_id, physical_table_name, table_name, publish, op, ' +
+      'row_journal, old_journal, new_rowid, old_rowid, undoable)'
+    const head =
+      `(SELECT transaction_id FROM ${quoteIdent(CDC_CONTEXT)} WHERE id = 1), ` +
+      `${quoteLiteral(registration.physicalTableName)}, ${logicalTable}, ` +
+      `${registration.publish ? 1 : 0}`
 
     return [
       `CREATE TRIGGER ${insertName} AFTER INSERT ON ${physicalTable} BEGIN ` +
-        `${insertInto} VALUES (${logicalTable}, 'INSERT', ${newRow}, NULL, ${newRowid}, NULL); END`,
+        `${insertInto} VALUES (${head}, 'INSERT', ${newRow}, NULL, ${newRowid}, NULL, 1); END`,
       `CREATE TRIGGER ${updateName} AFTER UPDATE ON ${physicalTable} ` +
         `WHEN ${changedWhen(columns)} BEGIN ` +
-        `${insertInto} VALUES (${logicalTable}, 'UPDATE', ${newRow}, ${oldRow}, ${newRowid}, ${oldRowid}); END`,
+        `${insertInto} VALUES (${head}, 'UPDATE', ${newRow}, ${oldRow}, ${newRowid}, ${oldRowid}, 1); END`,
       `CREATE TRIGGER ${deleteName} AFTER DELETE ON ${physicalTable} BEGIN ` +
-        `${insertInto} VALUES (${logicalTable}, 'DELETE', NULL, ${oldRow}, NULL, ${oldRowid}); END`,
+        `${insertInto} VALUES (${head}, 'DELETE', NULL, ${oldRow}, NULL, ${oldRowid}, 1); END`,
     ]
   }
 
@@ -1071,30 +1153,40 @@ export class TransactionalCdc {
     this.#active = this.#registrations.size > 0
   }
 
-  /** Drain all changes captured by the just-completed SQLite statement. */
+  /** Name the transaction the next statement's captured changes belong to. */
+  setTransaction(transactionID: string): void {
+    if (!this.#active || this.#context === transactionID) return
+    this.sql.exec(
+      `UPDATE ${quoteIdent(CDC_CONTEXT)} SET transaction_id = ? WHERE id = 1`,
+      transactionID
+    )
+    this.#context = transactionID
+  }
+
+  endTransaction(transactionID: string): void {
+    if (this.#context === transactionID) this.setTransaction('')
+  }
+
+  /** The changes captured since the last drain, oldest first. */
   drain(): CapturedRowChange[] {
     if (!this.#active) return []
     const rows = this.sql
       .exec(
-        `SELECT seq, table_name, op, row_json, old_json, new_rowid, old_rowid ` +
-          `FROM ${quoteIdent(CDC_BUFFER)} ORDER BY seq`
+        'SELECT id, transaction_id, physical_table_name, table_name, publish, op, ' +
+          'row_journal, old_journal, new_rowid, old_rowid ' +
+          `FROM ${PENDING_CHANGES_TABLE} WHERE id > ? AND (row_journal IS NOT NULL OR old_journal IS NOT NULL) ORDER BY id`,
+        this.#drained
       )
       .toArray()
     if (rows.length === 0) return []
-    this.sql.exec(`DELETE FROM ${quoteIdent(CDC_BUFFER)}`)
+    this.#drained = Number(rows[rows.length - 1]!.id)
     return rows.map((row) => {
-      const tableName = String(row.table_name)
-      const physicalTableName =
-        [...this.#registrations].find(
-          ([, registration]) => registration.tableName === tableName
-        )?.[0] ?? stripPublicPrefix(tableName)
-      const registration = this.#registrations.get(physicalTableName)
-      const rowJournal = parseJournalRecord(row.row_json)
-      const oldJournal = parseJournalRecord(row.old_json)
-      const publish = registration?.publish !== false
+      const rowJournal = parseJournalRecord(row.row_journal)
+      const oldJournal = parseJournalRecord(row.old_journal)
+      const publish = Number(row.publish) !== 0
       return {
-        physicalTableName,
-        tableName,
+        physicalTableName: String(row.physical_table_name),
+        tableName: String(row.table_name),
         op: String(row.op) as CapturedRowChange['op'],
         rowData: publish ? journalToWire(rowJournal) : null,
         oldData: publish ? journalToWire(oldJournal) : null,
@@ -1102,8 +1194,17 @@ export class TransactionalCdc {
         oldJournal,
         newRowid: row.new_rowid === null ? null : String(row.new_rowid),
         oldRowid: row.old_rowid === null ? null : String(row.old_rowid),
+        pendingID: Number(row.id),
+        transactionID: String(row.transaction_id),
         ...(publish ? null : { publish: false }),
       }
     })
   }
+}
+
+/** A pending row's Zero wire image, kept as text or derived from its journal. */
+export function pendingWireImage(data: unknown, journal: unknown): string | null {
+  if (data !== null && data !== undefined) return String(data)
+  const wire = journalToWire(parseJournalRecord(journal))
+  return wire ? JSON.stringify(wire) : null
 }

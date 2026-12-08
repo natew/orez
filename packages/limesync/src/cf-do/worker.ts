@@ -27,6 +27,7 @@ import {
 } from './application-sql.js'
 import {
   TransactionalCdc,
+  pendingWireImage,
   schemaChangeTargets,
   rowMutationTargets,
   type CapturedRowChange,
@@ -3682,6 +3683,7 @@ export class ZeroDO extends DurableObject {
       )
     const invalidCells =
       checkGuard && !preserving ? this.numberGuards?.invalidCells() : undefined
+    this.cdc.setTransaction(transactionID || track?.transactionID || '')
     const suspendedCdc = this.cdc.beginSchemaChange(sql)
     let cursor: ReturnType<DurableSqlStorage['exec']>
     try {
@@ -3732,13 +3734,7 @@ export class ZeroDO extends DurableObject {
         attribution.recordUncapturedLogical(changes)
       }
     } catch {}
-    for (const change of captured) {
-      this.appendCapturedChange(
-        change,
-        transactionID || track?.transactionID,
-        !snapshotted.has(change.physicalTableName)
-      )
-    }
+    this.settleCapturedChanges(captured, snapshotted)
 
     // Backward compatibility for callers that have not yet supplied the
     // physical SQLite table identity needed to install a trigger. Once a
@@ -4007,25 +4003,46 @@ export class ZeroDO extends DurableObject {
   }
 
   /** Record a trigger-captured change, before-images and row identity included. */
-  private appendCapturedChange(
-    change: CapturedRowChange,
-    transactionID?: string,
-    undoable = true
+  /**
+   * Capture triggers write each change into the pending journal under the
+   * statement's transaction. One outside a transaction is committed at once; a
+   * table whose rollback a snapshot owns keeps only its published changes,
+   * which no longer undo row by row.
+   */
+  private settleCapturedChanges(
+    captured: readonly CapturedRowChange[],
+    snapshotted: ReadonlySet<string>
   ) {
-    this.appendTrackedChange({
-      tableName: change.tableName,
-      op: change.op,
-      rowData: change.rowData,
-      oldData: change.oldData,
-      transactionID,
-      physicalTableName: change.physicalTableName,
-      publish: change.publish !== false,
-      rowJournal: change.rowJournal,
-      oldJournal: change.oldJournal,
-      newRowid: change.newRowid,
-      oldRowid: change.oldRowid,
-      undoable,
-    })
+    const removed: number[] = []
+    const kept: number[] = []
+    for (const change of captured) {
+      const publish = change.publish !== false
+      if (!change.transactionID) {
+        if (publish) {
+          this.appendCommittedTrackedChange(
+            change.tableName,
+            change.op,
+            change.rowData,
+            change.oldData
+          )
+        }
+        removed.push(change.pendingID)
+      } else if (snapshotted.has(change.physicalTableName)) {
+        ;(publish ? kept : removed).push(change.pendingID)
+      }
+    }
+    if (removed.length > 0) {
+      this.sql.exec(
+        `DELETE FROM _zero_pending_changes WHERE id IN (${removed.map(() => '?').join(', ')})`,
+        ...removed
+      )
+    }
+    if (kept.length > 0) {
+      this.sql.exec(
+        `UPDATE _zero_pending_changes SET undoable = 0 WHERE id IN (${kept.map(() => '?').join(', ')})`,
+        ...kept
+      )
+    }
   }
 
   private appendTrackedChange(change: {
@@ -4036,10 +4053,6 @@ export class ZeroDO extends DurableObject {
     transactionID?: string
     physicalTableName?: string
     publish?: boolean
-    rowJournal?: Record<string, string> | null
-    oldJournal?: Record<string, string> | null
-    newRowid?: string | null
-    oldRowid?: string | null
     undoable?: boolean
   }) {
     const publish = change.publish !== false
@@ -4054,10 +4067,6 @@ export class ZeroDO extends DurableObject {
         op: change.op,
         rowData: change.rowData,
         oldData: change.oldData,
-        rowJournal: change.rowJournal ?? null,
-        oldJournal: change.oldJournal ?? null,
-        newRowid: change.newRowid ?? null,
-        oldRowid: change.oldRowid ?? null,
         undoable: change.undoable === true,
       })
       return
@@ -4106,17 +4115,27 @@ export class ZeroDO extends DurableObject {
   private commitPendingTrackedChanges(transactionID: string): number {
     this.ensurePendingTrackedChangesTable()
     this.watermarks.ensureTables()
+    // captured rows carry only their journal; their wire image is derived here
     const rows = this.sql
       .exec(
-        `INSERT INTO _zero_changes (table_name, op, row_data, old_data)
-         SELECT table_name, op, row_data, old_data
+        `SELECT table_name, op, row_data, old_data, row_journal, old_journal
          FROM _zero_pending_changes
          WHERE transaction_id = ? AND publish != 0
-         ORDER BY id
-         RETURNING watermark`,
+         ORDER BY id`,
         transactionID
       )
       .toArray()
+      .flatMap((row) =>
+        this.sql
+          .exec(
+            'INSERT INTO _zero_changes (table_name, op, row_data, old_data) VALUES (?, ?, ?, ?) RETURNING watermark',
+            row.table_name,
+            row.op,
+            pendingWireImage(row.row_data, row.row_journal),
+            pendingWireImage(row.old_data, row.old_journal)
+          )
+          .toArray()
+      )
     let watermark = 0
     for (const row of rows) watermark = Math.max(watermark, Number(row.watermark ?? 0))
     if (watermark > 0) {
@@ -4131,6 +4150,8 @@ export class ZeroDO extends DurableObject {
 
   private deletePendingTrackedChanges(transactionID: string): number {
     this.ensurePendingTrackedChangesTable()
+    // a capture outside any statement must not land under an ended transaction
+    this.cdc.endTransaction(transactionID)
     return deletePendingChanges(this.sql, transactionID)
   }
 

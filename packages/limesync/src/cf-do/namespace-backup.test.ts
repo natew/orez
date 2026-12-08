@@ -1023,11 +1023,11 @@ describe('namespace backup restore', () => {
       'CREATE TABLE _orez_cdc_tables (physical_table TEXT PRIMARY KEY, table_name TEXT NOT NULL)'
     )
     db.exec(
-      'CREATE TABLE _orez_cdc_buffer (seq INTEGER PRIMARY KEY, table_name TEXT, op TEXT)'
+      'CREATE TABLE _orez_cdc_context (seq INTEGER PRIMARY KEY, table_name TEXT, op TEXT)'
     )
     db.exec(
       `CREATE TRIGGER "_orez_cdc_message_insert" AFTER INSERT ON message BEGIN
-        INSERT INTO "_orez_cdc_buffer" (table_name, op) VALUES ('message', 'INSERT');
+        INSERT INTO "_orez_cdc_context" (table_name, op) VALUES ('message', 'INSERT');
       END`
     )
     db.exec("INSERT INTO _orez_cdc_tables VALUES ('message', 'public.message')")
@@ -1055,7 +1055,7 @@ describe('namespace backup restore', () => {
             if (
               target &&
               target !== '_orez_cdc_tables' &&
-              target !== '_orez_cdc_buffer' &&
+              target !== '_orez_cdc_context' &&
               db
                 .prepare(
                   "SELECT 1 AS ok FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ? AND name GLOB '_orez_cdc_*'"
@@ -1084,10 +1084,10 @@ describe('namespace backup restore', () => {
 
     const messageDrop = drops.indexOf('DROP TABLE IF EXISTS "message"')
     const registryDrop = drops.indexOf('DROP TABLE IF EXISTS "_orez_cdc_tables"')
-    const bufferDrop = drops.indexOf('DROP TABLE IF EXISTS "_orez_cdc_buffer"')
+    const contextDrop = drops.indexOf('DROP TABLE IF EXISTS "_orez_cdc_context"')
     expect(messageDrop).toBeGreaterThanOrEqual(0)
     expect(messageDrop).toBeLessThan(registryDrop)
-    expect(messageDrop).toBeLessThan(bufferDrop)
+    expect(messageDrop).toBeLessThan(contextDrop)
     expect(db.prepare('SELECT id FROM message').all()).toEqual([{ id: 'restored' }])
     expect(
       db

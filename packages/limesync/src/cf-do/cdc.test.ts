@@ -195,10 +195,56 @@ describe('TransactionalCdc', () => {
     sql.exec("INSERT INTO item VALUES (1, 'captured')")
 
     expect(sql.exec('SELECT schema_version FROM _orez_cdc_tables').toArray()).toEqual([
-      { schema_version: 3 },
+      { schema_version: 4 },
     ])
     expect(cdc.drain()).toMatchObject([
       { tableName: 'public.item', op: 'INSERT', rowData: { id: 1, body: 'captured' } },
+    ])
+  })
+
+  it('rebuilds staging triggers from an older version before any write reaches them', () => {
+    const { sql } = createSqliteStorage()
+    sql.exec('CREATE TABLE item (id INTEGER PRIMARY KEY, body TEXT)')
+    sql.exec('CREATE TABLE other (id INTEGER PRIMARY KEY, body TEXT)')
+    new TransactionalCdc(sql).syncTables([
+      { physicalTableName: 'item', tableName: 'public.item' },
+      { physicalTableName: 'other', tableName: 'public.other' },
+    ])
+    // a version 3 namespace: its triggers staged every change in a buffer table
+    sql.exec(
+      'CREATE TABLE _orez_cdc_buffer (seq INTEGER PRIMARY KEY, table_name TEXT NOT NULL, ' +
+        'op TEXT NOT NULL, row_json TEXT, old_json TEXT, new_rowid TEXT, old_rowid TEXT)'
+    )
+    for (const { name, tbl_name: table } of sql
+      .exec(
+        "SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '%_insert'"
+      )
+      .toArray()) {
+      sql.exec(`DROP TRIGGER "${String(name)}"`)
+      sql.exec(
+        `CREATE TRIGGER "${String(name)}" AFTER INSERT ON ${String(table)} BEGIN ` +
+          `INSERT INTO _orez_cdc_buffer (table_name, op) VALUES ('public.${String(table)}', 'INSERT'); END`
+      )
+    }
+    sql.exec('UPDATE _orez_cdc_tables SET schema_version = 3')
+
+    const cdc = new TransactionalCdc(sql)
+    cdc.setTransaction('')
+    // no ensure for `other`: a write that reaches it only as a side effect
+    sql.exec("INSERT INTO other VALUES (1, 'side effect')")
+
+    expect(
+      sql.exec("SELECT name FROM sqlite_master WHERE name = '_orez_cdc_buffer'").toArray()
+    ).toEqual([])
+    expect(
+      sql.exec('SELECT DISTINCT schema_version FROM _orez_cdc_tables').toArray()
+    ).toEqual([{ schema_version: 4 }])
+    expect(cdc.drain()).toMatchObject([
+      {
+        tableName: 'public.other',
+        op: 'INSERT',
+        rowData: { id: 1, body: 'side effect' },
+      },
     ])
   })
 

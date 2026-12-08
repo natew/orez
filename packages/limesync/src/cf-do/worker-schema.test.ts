@@ -114,18 +114,27 @@ class FakeChangeSql {
       })
       return new FakeResult()
     }
-    if (sql.startsWith('INSERT INTO _zero_changes (table_name, op')) {
+    if (sql.startsWith('SELECT table_name, op, row_data, old_data, row_journal')) {
       const transactionID = String(params[0])
-      const pending = this.pending
-        .filter((change) => change.transaction_id === transactionID)
-        .sort((a, b) => a.id - b.id)
-      const watermarks: Array<{ watermark: number }> = []
-      for (const change of pending) {
-        const watermark = Math.max(0, ...this.changes.map((row) => row.watermark)) + 1
-        this.changes.push({ watermark, ...change, created_at: 1_700_000_000 })
-        watermarks.push({ watermark })
-      }
-      return new FakeResult(watermarks)
+      return new FakeResult(
+        this.pending
+          .filter((change) => change.transaction_id === transactionID)
+          .sort((a, b) => a.id - b.id)
+          .map((change) => ({ ...change, row_journal: null, old_journal: null }))
+      )
+    }
+    if (sql.startsWith('INSERT INTO _zero_changes (table_name, op')) {
+      const [table_name, op, row_data, old_data] = params
+      const watermark = Math.max(0, ...this.changes.map((row) => row.watermark)) + 1
+      this.changes.push({
+        watermark,
+        table_name: String(table_name),
+        op: String(op),
+        row_data: row_data === null ? null : String(row_data),
+        old_data: old_data === null ? null : String(old_data),
+        created_at: 1_700_000_000,
+      })
+      return new FakeResult([{ watermark }])
     }
     if (sql.startsWith('DELETE FROM _zero_pending_changes')) {
       const transactionID = String(params[0])
@@ -237,6 +246,7 @@ describe('ZeroDO schema table maintenance', () => {
     const zero = Object.create(ZeroDO.prototype) as any
     zero.sql = sql
     zero.watermarks = new DurableWatermarkState(sql)
+    zero.cdc = { endTransaction() {} }
 
     zero.appendTrackedChange({
       tableName: 'zero_0.clients',
@@ -275,6 +285,7 @@ describe('ZeroDO schema table maintenance', () => {
     const zero = Object.create(ZeroDO.prototype) as any
     zero.sql = sql
     zero.watermarks = new DurableWatermarkState(sql)
+    zero.cdc = { endTransaction() {} }
 
     zero.appendTrackedChange({
       tableName: 'zero_0.clients',
@@ -300,6 +311,7 @@ describe('ZeroDO schema table maintenance', () => {
     const zero = Object.create(ZeroDO.prototype) as any
     zero.sql = sql
     zero.watermarks = new DurableWatermarkState(sql)
+    zero.cdc = { endTransaction() {} }
 
     for (const id of ['first', 'second', 'third']) {
       zero.appendTrackedChange({

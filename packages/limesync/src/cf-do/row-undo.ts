@@ -1,5 +1,7 @@
 import {
+  ensurePendingChangesTable,
   journalValueSqlBinding,
+  PENDING_CHANGES_TABLE,
   parseJournalRecord,
   restoreTriggers,
   suspendTriggers,
@@ -7,63 +9,16 @@ import {
   type JournalRecord,
   type TableIdentity,
 } from './cdc.js'
-import { PENDING_CHANGES_TABLE, schemaRestoreOwnsTable } from './tx-journal.js'
+import { schemaRestoreOwnsTable } from './tx-journal.js'
 
 import type { DurableSqlStorage } from './watermark.js'
 
-export { PENDING_CHANGES_TABLE }
+export { ensurePendingChangesTable, PENDING_CHANGES_TABLE }
 
 type Op = 'INSERT' | 'UPDATE' | 'DELETE'
 
 function quoteIdent(name: string): string {
   return `"${name.replace(/"/g, '""')}"`
-}
-
-export function ensurePendingChangesTable(sql: DurableSqlStorage): void {
-  sql.exec(
-    `CREATE TABLE IF NOT EXISTS ${PENDING_CHANGES_TABLE} (` +
-      'id INTEGER PRIMARY KEY AUTOINCREMENT, ' +
-      'transaction_id TEXT NOT NULL, ' +
-      'physical_table_name TEXT, ' +
-      'table_name TEXT NOT NULL, ' +
-      'publish INTEGER NOT NULL DEFAULT 1, ' +
-      "op TEXT NOT NULL CHECK (op IN ('INSERT', 'UPDATE', 'DELETE')), " +
-      'row_data TEXT, ' +
-      'old_data TEXT, ' +
-      'row_journal TEXT, ' +
-      'old_journal TEXT, ' +
-      'new_rowid TEXT, ' +
-      'old_rowid TEXT, ' +
-      'undoable INTEGER NOT NULL DEFAULT 0, ' +
-      'created_at INTEGER NOT NULL DEFAULT (unixepoch()))'
-  )
-  const columns = sql
-    .exec(`PRAGMA table_info(${PENDING_CHANGES_TABLE})`)
-    .toArray()
-    .map((column) => String(column.name ?? ''))
-  if (!columns.includes('physical_table_name')) {
-    sql.exec(`ALTER TABLE ${PENDING_CHANGES_TABLE} ADD COLUMN physical_table_name TEXT`)
-  }
-  if (!columns.includes('publish')) {
-    sql.exec(
-      `ALTER TABLE ${PENDING_CHANGES_TABLE} ADD COLUMN publish INTEGER NOT NULL DEFAULT 1`
-    )
-  }
-  for (const column of ['row_journal', 'old_journal', 'new_rowid', 'old_rowid']) {
-    if (columns.includes(column)) continue
-    sql.exec(`ALTER TABLE ${PENDING_CHANGES_TABLE} ADD COLUMN ${column} TEXT`)
-  }
-  if (!columns.includes('undoable')) {
-    sql.exec(
-      `ALTER TABLE ${PENDING_CHANGES_TABLE} ADD COLUMN undoable INTEGER NOT NULL DEFAULT 0`
-    )
-    // Rows written before the typed journal claimed row-level undo but only
-    // carry the lossy Zero wire image, where a blob is indistinguishable from
-    // text and an int64 is already rounded. Restoring from that would corrupt
-    // the table, so mark them undoable and let rollback fail loudly on them
-    // rather than silently revive a wrong value.
-    sql.exec(`UPDATE ${PENDING_CHANGES_TABLE} SET undoable = 1`)
-  }
 }
 
 export function appendPendingChange(
@@ -76,11 +31,7 @@ export function appendPendingChange(
     op: Op
     rowData: Record<string, unknown> | null
     oldData: Record<string, unknown> | null
-    /**
-     * Present only for CDC-captured writes. Their absence means the row is
-     * published to the changefeed but rolled back by a table snapshot, so undo
-     * must skip it.
-     */
+    /** A typed journal; capture triggers write theirs directly. */
     rowJournal?: JournalRecord | null
     oldJournal?: JournalRecord | null
     newRowid?: string | null

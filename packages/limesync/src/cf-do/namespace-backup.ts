@@ -930,10 +930,10 @@ export function createNamespaceBackupManager<Env>(
         ])
     )
     // a captured-table drop rewrites `_orez_cdc_tables` in that same statement,
-    // so the registry and buffer have to outlive every other drop. an older
-    // backup can then replace a live object instead of dying on the missing
-    // registry.
-    const cdcBookkeeping = ['_orez_cdc_tables', '_orez_cdc_buffer']
+    // and capture triggers read `_orez_cdc_context`, so both have to outlive
+    // every other drop. an older backup can then replace a live object instead
+    // of dying on the missing registry.
+    const cdcBookkeeping = ['_orez_cdc_tables', '_orez_cdc_context']
     for (const name of dropNames) {
       if (cdcBookkeeping.includes(name)) continue
       const dependencies = new Set(dropDependencies.get(name) ?? [])

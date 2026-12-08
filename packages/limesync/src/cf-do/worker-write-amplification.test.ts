@@ -438,7 +438,7 @@ describe('billable write amplification on a synced namespace', () => {
     expect(write.billed).toBeGreaterThan(1_000)
   })
 
-  it('bills six rows per captured change, four of them staging churn', async () => {
+  it('bills four rows per captured change: the row, its journal entry in and out, and the changefeed', async () => {
     const ns = await controlNamespace()
     for (let index = 2; index <= 10; index++) {
       ns.sql.exec(`INSERT INTO file VALUES ('f${index}', 'p1', 'body')`)
@@ -453,15 +453,11 @@ describe('billable write amplification on a synced namespace', () => {
         const statement = write.sql.replace(/\s+/g, ' ')
         const stage = /^UPDATE file/.test(statement)
           ? 'application row + capture trigger'
-          : /^DELETE FROM "_orez_cdc_buffer"/.test(statement)
-            ? 'cdc buffer drain'
-            : /^INSERT INTO _zero_pending_changes/.test(statement)
-              ? 'pending changes insert'
-              : /^INSERT INTO _zero_changes/.test(statement)
-                ? 'changefeed insert'
-                : /^DELETE FROM _zero_pending_changes/.test(statement)
-                  ? 'pending changes delete'
-                  : 'fixed per transaction'
+          : /^INSERT INTO _zero_changes/.test(statement)
+            ? 'changefeed insert'
+            : /^DELETE FROM _zero_pending_changes/.test(statement)
+              ? 'pending changes delete'
+              : 'fixed per transaction'
         byStage[stage] = (byStage[stage] ?? 0) + write.rows
       }
       return { billed, byStage }
@@ -476,27 +472,26 @@ describe('billable write amplification on a synced namespace', () => {
 
     // the marginal cost of one more captured row, which is the number that
     // decides the Cloudflare bill on a busy namespace.
-    expect((ten.billed - one.billed) / 9).toBe(6)
+    expect((ten.billed - one.billed) / 9).toBe(4)
 
-    // and where those six go. only two are load-bearing: the application row
-    // itself and the durable changefeed row. the other four are a row's round
-    // trip through two staging tables, each of which is written then deleted.
+    // and where those four go: the application row and the journal entry its
+    // capture trigger writes, that entry's removal at commit, and the durable
+    // changefeed row.
     const perRow: Record<string, number> = {}
     for (const stage of Object.keys(ten.byStage)) {
       perRow[stage] = (ten.byStage[stage]! - (one.byStage[stage] ?? 0)) / 9
     }
     expect(perRow).toEqual({
       'application row + capture trigger': 2,
-      'cdc buffer drain': 1,
-      'pending changes insert': 1,
       'changefeed insert': 1,
       'pending changes delete': 1,
       'fixed per transaction': 0,
     })
 
-    // three rows per transaction regardless of size: the tx schema guard in and
-    // out, plus the change-state watermark bump.
-    expect(one.billed).toBe(6 + 3)
+    // five rows per transaction regardless of size: the tx schema guard in and
+    // out, the change-state watermark bump, and naming the transaction for the
+    // capture triggers and clearing it.
+    expect(one.billed).toBe(4 + 5)
   })
 
   it('bills a rollback-only write for staging churn but never a changefeed row', async () => {

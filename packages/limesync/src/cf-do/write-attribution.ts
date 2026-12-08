@@ -17,7 +17,6 @@ export type WriteOp = 'INSERT' | 'UPDATE' | 'DELETE' | 'UPSERT' | 'DDL' | 'OTHER
 
 export type PhysicalSource =
   | 'application'
-  | 'cdc_buffer'
   | 'pending_changes'
   | 'zero_changes'
   | 'bookkeeping'
@@ -88,7 +87,7 @@ const INTERNAL_SOURCE: Record<
   string,
   Exclude<PhysicalSource, 'application' | 'unclassified'>
 > = {
-  _orez_cdc_buffer: 'cdc_buffer',
+  _orez_cdc_context: 'bookkeeping',
   _zero_pending_changes: 'pending_changes',
   _zero_changes: 'zero_changes',
   _orez_tx_manifest: 'bookkeeping',
@@ -419,10 +418,6 @@ export class WriteAttributionCollector {
       const triggerRows = Math.min(Math.max(0, entry.triggerCaptureRows), entry.rows)
       const remaining = entry.rows - triggerRows
       breakdown.cdcBuffer += triggerRows
-      if (entry.source === 'cdc_buffer') {
-        breakdown.cdcBuffer += remaining
-        continue
-      }
       if (entry.source === 'pending_changes') {
         breakdown.pendingChanges += remaining
         continue

@@ -67,10 +67,12 @@ async function createTestZero(transaction: <T>(work: TransactionWork<T>) => Prom
     beginSchemaChange: () => null,
     capturesTable: () => false,
     drain: () => [],
+    endTransaction() {},
     ensureTable: vi.fn(() => true),
     finishSchemaChange() {},
     invalidateSchema() {},
     reload() {},
+    setTransaction() {},
   }
   zero.watermarks = { invalidateCache() {} }
   zero.writeBudget = {
