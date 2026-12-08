@@ -3685,7 +3685,8 @@ export class ZeroDO extends DurableObject {
       )
     const invalidCells =
       checkGuard && !preserving ? this.numberGuards?.invalidCells() : undefined
-    this.cdc.setTransaction(transactionID || track?.transactionID || '')
+    if (isSqlMutation(sql))
+      this.cdc.setTransaction(transactionID || track?.transactionID || '')
     const suspendedCdc = this.cdc.beginSchemaChange(sql)
     let cursor: ReturnType<DurableSqlStorage['exec']>
     try {
@@ -3906,6 +3907,8 @@ export class ZeroDO extends DurableObject {
       return { error: 'app', message: `unknown table ${tableName}` }
     const value = (mutation.args[0] || {}) as Record<string, unknown>
     const primaryKey = this.primaryKeyForTable(tableName, [])
+    // a push applies outside any application transaction
+    this.cdc.setTransaction('')
 
     if (action === 'insert') this.insertRow(tableName, value, primaryKey)
     else if (action === 'upsert') this.upsertRow(tableName, value, primaryKey)
@@ -3927,6 +3930,8 @@ export class ZeroDO extends DurableObject {
   private applyCrudMutation(mutation: PushMutation) {
     const arg = mutation.args[0] as { ops?: CrudOp[] } | undefined
     const ops = Array.isArray(arg?.ops) ? arg.ops : []
+    // a push applies outside any application transaction
+    this.cdc.setTransaction('')
     for (const crud of ops) {
       if (!crud?.tableName) return { error: 'app', message: 'invalid crud mutation' }
       if (!this.tableExists(crud.tableName))
@@ -4004,7 +4009,6 @@ export class ZeroDO extends DurableObject {
     this.appendTrackedChange({ tableName: tn, op, rowData, oldData })
   }
 
-  /** Record a trigger-captured change, before-images and row identity included. */
   /**
    * Capture triggers write each change into the pending journal under the
    * statement's transaction. One outside a transaction is committed at once; a
@@ -4152,8 +4156,6 @@ export class ZeroDO extends DurableObject {
 
   private deletePendingTrackedChanges(transactionID: string): number {
     this.ensurePendingTrackedChangesTable()
-    // a capture outside any statement must not land under an ended transaction
-    this.cdc.endTransaction(transactionID)
     return deletePendingChanges(this.sql, transactionID)
   }
 

@@ -488,10 +488,10 @@ describe('billable write amplification on a synced namespace', () => {
       'fixed per transaction': 0,
     })
 
-    // five rows per transaction regardless of size: the tx schema guard in and
+    // four rows per transaction regardless of size: the tx schema guard in and
     // out, the change-state watermark bump, and naming the transaction for the
-    // capture triggers and clearing it.
-    expect(one.billed).toBe(4 + 5)
+    // capture triggers.
+    expect(one.billed).toBe(4 + 4)
   })
 
   it('bills a rollback-only write for staging churn but never a changefeed row', async () => {
@@ -517,11 +517,11 @@ describe('billable write amplification on a synced namespace', () => {
     )
     expect(write.snapshots).toEqual([])
     expect(ns.written.some((w) => /^INSERT INTO _zero_changes/.test(w.sql))).toBe(false)
-    // application row + trigger buffer row, the buffer drain, the pending
-    // insert and delete, plus the tx schema guard in and out. no changefeed
-    // insert and no change-state watermark bump: those two rows are what a
-    // demote saves per write.
-    expect(write.billed).toBe(5 + 2)
+    // application row, its journal entry in and out, plus the tx schema guard
+    // in and out and naming the transaction for the capture triggers. no
+    // changefeed insert and no change-state watermark bump: those two rows are
+    // what a demote saves per write.
+    expect(write.billed).toBe(3 + 3)
   })
 
   it('counts logical rows as rows changed, not rows returned', async () => {

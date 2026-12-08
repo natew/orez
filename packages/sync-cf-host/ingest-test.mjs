@@ -171,13 +171,14 @@ try {
     callbacks: restoreNotificationStatus.attempts,
   }
   // reuse schema discovery to skip absent bookkeeping tables and non-FK tables.
-  // includes removal of two inferred capture registrations; no commit callbacks.
+  // includes removal of two inferred capture registrations and naming each
+  // writing transaction for the capture triggers; no commit callbacks.
   assert.deepEqual(restoreCost, {
-    totalChanges: 17,
-    rowsRead: 3_384,
-    rowsWritten: 26,
+    totalChanges: 21,
+    rowsRead: 3_371,
+    rowsWritten: 30,
     sessions: 6,
-    statements: 132,
+    statements: 137,
     callbacks: 0,
   })
   assert.deepEqual(

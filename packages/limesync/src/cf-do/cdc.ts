@@ -1165,16 +1165,18 @@ export class TransactionalCdc {
 
   /** Name the transaction the next statement's captured changes belong to. */
   setTransaction(transactionID: string): void {
-    if (!this.#active || this.#context === transactionID) return
+    if (!this.#active) return
+    this.#context ??= String(
+      this.sql
+        .exec(`SELECT transaction_id FROM ${quoteIdent(CDC_CONTEXT)} WHERE id = 1`)
+        .one()?.transaction_id ?? ''
+    )
+    if (this.#context === transactionID) return
     this.sql.exec(
       `UPDATE ${quoteIdent(CDC_CONTEXT)} SET transaction_id = ? WHERE id = 1`,
       transactionID
     )
     this.#context = transactionID
-  }
-
-  endTransaction(transactionID: string): void {
-    if (this.#context === transactionID) this.setTransaction('')
   }
 
   /** The changes captured since the last drain, oldest first. */
