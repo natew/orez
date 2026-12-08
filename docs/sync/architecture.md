@@ -225,6 +225,17 @@ with the clients table (`_zsync_clients`) that stores last-mutation-ids and the
 client-group to user binding. The wake socket remains advisory and carries no
 row data.
 
+## Inactive queries
+
+A query no client desires keeps its rows, and is still recomputed, until the
+retained ledger floor passes the version where it went inactive, or until its
+group holds more than 64 inactive queries. This is Zero's query TTL measured in
+ledger versions. A query put with `ttl: 0` leaves at once. A replaced client or
+an evicted recent query that is re-desired then writes a few
+bookkeeping rows instead of rewriting every member row and reference
+(`remounting_a_query_writes_the_same_rows_at_any_window_size` in
+`crates/sync-core/tests/pull_write_cost.rs`).
+
 ## Wake targeting
 
 After an ingest applies a batch or a local push commits, the Cloudflare host

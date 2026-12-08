@@ -238,8 +238,10 @@ class QueryOracle {
       }
     }
 
+    // an undesired query keeps its membership until the retained ledger floor
+    // passes it, which a trace never reaches, so every registered query counts
     const memberships = new Map<string, Map<string, Member>>()
-    for (const hash of [...this.desired].sort()) {
+    for (const hash of [...this.queries.keys()].sort()) {
       memberships.set(hash, this.evaluate(this.queries.get(hash)!))
     }
     const nextUnion = this.union(memberships)

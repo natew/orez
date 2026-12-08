@@ -563,12 +563,16 @@ async fn resolve_named_queries(
     };
     for (index, ast) in put_indices.into_iter().zip(resolved.asts) {
         let hash = patch[index]["hash"].clone();
+        let ttl = patch[index].get("ttl").cloned();
         patch[index] = json!({
             "op": "put",
             "hash": hash,
             "ast": ast,
             "transformVersion": resolved.transform_version,
         });
+        if let Some(ttl) = ttl {
+            patch[index]["ttl"] = ttl;
+        }
     }
     Ok(resolved.transform_version)
 }

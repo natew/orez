@@ -158,7 +158,7 @@ fn run_trace(seed: u64, steps: u64) {
             3 => {
                 // desire a random pool query
                 let q = rng.below(pool.len() as u64) as usize;
-                register_query(&mut db, &tables, G, pool[q].0, &pool[q].1, 0).unwrap();
+                register_query(&mut db, &tables, G, pool[q].0, &pool[q].1, 0, true).unwrap();
                 set_desire(&mut db, G, "c1", pool[q].0, 1).unwrap();
                 desired.insert(q);
             }

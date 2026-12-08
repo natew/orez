@@ -30,10 +30,11 @@ type GotQueryPatchOp = { op: 'clear' } | { op: 'put' | 'del'; hash: string }
 // a shipped desired-query put carries an AST (client-resolved by a
 // queryTransform, or an ad-hoc query's inline ast) OR name+args for the server
 // to resolve. name+args is the auth-sensitive path: the permission transform
-// stays server-side, so a client cannot forge the AST.
+// stays server-side, so a client cannot forge the AST. ttl is Zero's clamped
+// milliseconds: 0 lets the server drop the rows as soon as the query is deleted.
 type QueryPatchOp =
-  | { op: 'put'; hash: string; ast: unknown }
-  | { op: 'put'; hash: string; name: string; args: readonly unknown[] }
+  | { op: 'put'; hash: string; ast: unknown; ttl?: number }
+  | { op: 'put'; hash: string; name: string; args: readonly unknown[]; ttl?: number }
   | { op: 'del'; hash: string }
   | { op: 'clear' }
 
@@ -1011,17 +1012,19 @@ class HttpConnection implements SyncConnection {
         const name = (op as { name?: string }).name ?? ''
         const args = ((op as { args?: readonly unknown[] }).args ??
           []) as readonly unknown[]
+        const ttl = typeof op.ttl === 'number' ? { ttl: op.ttl } : {}
         this.queryNames.set(op.hash, { name: name || 'legacy', args })
         if (name && transform) {
           this.queryPatch.push({
             op: 'put',
             hash: op.hash,
             ast: transform(name, args),
+            ...ttl,
           })
         } else if (name) {
-          this.queryPatch.push({ op: 'put', hash: op.hash, name, args })
+          this.queryPatch.push({ op: 'put', hash: op.hash, name, args, ...ttl })
         } else if (inline !== undefined) {
-          this.queryPatch.push({ op: 'put', hash: op.hash, ast: inline })
+          this.queryPatch.push({ op: 'put', hash: op.hash, ast: inline, ...ttl })
         }
       }
     }

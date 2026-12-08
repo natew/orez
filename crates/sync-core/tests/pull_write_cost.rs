@@ -10,7 +10,7 @@
 mod common;
 
 use common::Host;
-use serde_json::json;
+use serde_json::{Value, json};
 use sync_core::query::handle_query_pull;
 use sync_core::{SqlValue, SyncDb, Transactor, push_validate};
 
@@ -224,6 +224,69 @@ fn a_below_floor_cookie_preserves_unchanged_group_membership() {
             && op["value"]["item_label"] == "changed-5"
     }));
     println!("below-floor unchanged pull wrote {written} rows and sent 1,000 rows");
+}
+
+// A client replaced by its next session, or a query evicted from a client's
+// recent-query cache, is deleted and re-put moments later. Dropping the
+// membership on the del made every re-put rewrite each member row and its
+// reference, so a factory run whose clients cycled their recent-N windows every
+// few seconds paid per member row each time: about 550 rows per app change in
+// production, growing with the window. The undesired query is retained, so a
+// remount writes the same few bookkeeping rows at any window size.
+#[test]
+fn remounting_a_query_writes_the_same_rows_at_any_window_size() {
+    let remount_writes = |limit: i64| {
+        let mut h = Host::new(true);
+        h.init();
+        for i in 0..400 {
+            h.exec(&format!(
+                "INSERT INTO item_record VALUES ('i{i}','l{i}',{i}.0,0,NULL)"
+            ));
+        }
+        let window = json!({ "table": "item", "orderBy": [["rank", "desc"], ["id", "asc"]], "limit": limit });
+        let mut version = 0;
+        let mut pull = |h: &mut Host, cookie: Value, op: Value| {
+            version += 1;
+            let body = json!({
+                "clientID": "c1", "clientGroupID": "g1", "cookie": cookie,
+                "queries": { "version": version, "patch": [op] },
+            });
+            let tables = h.tables.clone();
+            let retain = h.retain;
+            h.db.transaction(|db| handle_query_pull(db, &tables, retain, &body, "u1"))
+                .unwrap()
+        };
+        let put = json!({ "op": "put", "hash": "recent", "ast": window });
+        let del = json!({ "op": "del", "hash": "recent" });
+        let mut cookie = pull(&mut h, json!(null), put.clone())["cookie"].clone();
+        let mut per_cycle = Vec::new();
+        for tick in 0..5 {
+            h.exec(&format!(
+                "INSERT INTO item_record VALUES ('n{tick}','n',{}.0,0,NULL)",
+                1_000 + tick
+            ));
+            let (written, response) = writes(&mut h, |h| {
+                let unmounted = pull(h, cookie.clone(), del.clone());
+                pull(h, unmounted["cookie"].clone(), put.clone())
+            });
+            assert_eq!(
+                response["rowsPatch"].as_array().unwrap().len() as i64,
+                limit,
+                "the re-put still resends the window to the client"
+            );
+            cookie = response["cookie"].clone();
+            per_cycle.push(written);
+        }
+        per_cycle
+    };
+    let small = remount_writes(50);
+    let large = remount_writes(200);
+    println!("rows written per remount: limit 50 {small:?}, limit 200 {large:?}");
+    assert_eq!(small, large, "remount writes must not grow with the window");
+    assert!(
+        large.iter().all(|rows| *rows <= 10),
+        "a remount wrote {large:?} rows"
+    );
 }
 
 // Bytes, not rows, are what a native host pays: every row change rewrites the

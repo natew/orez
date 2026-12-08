@@ -36,6 +36,7 @@ fn schema() -> Tables {
 struct QHost {
     db: TestDb,
     tables: Tables,
+    retain: i64,
 }
 
 impl QHost {
@@ -60,7 +61,11 @@ impl QHost {
         let tables = schema();
         init_schema(&mut db, &tables).unwrap(); // M1 change-log triggers
         init_query_schema(&mut db).unwrap();
-        QHost { db, tables }
+        QHost {
+            db,
+            tables,
+            retain: 4096,
+        }
     }
 
     fn exec(&mut self, sql: &str) {
@@ -73,8 +78,9 @@ impl QHost {
             body["queries"] = q;
         }
         let tables = self.tables.clone();
+        let retain = self.retain;
         self.db
-            .transaction(|db| handle_query_pull(db, &tables, 4096, &body, "u1"))
+            .transaction(|db| handle_query_pull(db, &tables, retain, &body, "u1"))
             .unwrap()
     }
 
@@ -211,7 +217,7 @@ fn negotiated_pull_isolates_corrupt_queries_and_recovers_after_repair() {
 }
 
 #[test]
-fn deleting_a_client_removes_its_queries_membership_and_preserves_lmid() {
+fn deleting_a_client_drops_its_desires_and_preserves_lmid() {
     let mut h = QHost::new();
     let keeper = h.pull(
         "keeper",
@@ -271,7 +277,9 @@ fn deleting_a_client_removes_its_queries_membership_and_preserves_lmid() {
             .unwrap();
 
     assert_eq!(response["deletedClientIDs"], json!(["retired"]));
-    assert_eq!(del_ids(&response), vec!["i2"]);
+    // its query is retained, so a client of the group that re-desires it
+    // writes nothing (see a_deleted_query_keeps_its_rows_until_the_floor_passes_it)
+    assert!(del_ids(&response).is_empty());
     assert_eq!(response["lastMutationIDChanges"]["retired"], json!(1));
     for table in [
         "_zsync_desires",
@@ -298,14 +306,6 @@ fn deleting_a_client_removes_its_queries_membership_and_preserves_lmid() {
         counters[0].values,
         vec![SqlValue::Integer(1), SqlValue::Text("u1".into())]
     );
-
-    let definitions =
-        h.db.query(
-            "SELECT 1 FROM _zsync_queries WHERE clientGroupID = ? AND hash = ?",
-            &[SqlValue::Text("g1".into()), SqlValue::Text("closed".into())],
-        )
-        .unwrap();
-    assert!(definitions.is_empty());
 
     let redesired = h.pull(
         "keeper",
@@ -817,24 +817,50 @@ fn unacknowledged_put_replays_after_another_query_change() {
 }
 
 #[test]
-fn deleting_a_desired_query_removes_its_rows() {
+fn a_deleted_query_keeps_its_rows_until_the_floor_passes_it() {
     let mut h = QHost::new();
+    h.retain = 3;
     let put =
         json!({ "version": 1, "patch": [{ "op": "put", "hash": "q_open", "ast": open_query() }] });
     let r1 = h.pull("c1", json!(null), Some(put));
     assert_eq!(put_ids(&r1), vec!["i1", "i3"]);
     let c1 = r1["cookie"].clone();
 
-    // delete the desired query -> its rows leave AND the got-state is told:
-    // the ack patch carries a targeted del, or the client keeps the hash as
-    // got forever and a re-added query completes before hydration
+    // the got-state is told at once: the ack patch carries a targeted del, or
+    // the client keeps the hash as got forever and a re-added query completes
+    // before hydration. the rows stay, like Zero's inactive-query ttl.
     let del = json!({ "version": 2, "patch": [{ "op": "del", "hash": "q_open" }] });
     let r2 = h.pull("c1", c1, Some(del));
-    assert_eq!(del_ids(&r2), vec!["i1", "i3"]);
+    assert!(del_ids(&r2).is_empty());
     assert_eq!(
         r2["gotQueries"],
         json!({ "version": 2, "patch": [{ "op": "del", "hash": "q_open" }] })
     );
+
+    // a retained query is still recomputed: a member leaving its result leaves
+    h.exec("UPDATE issue SET closed = 1 WHERE id = 'i3'");
+    let r3 = h.pull("c1", r2["cookie"].clone(), None);
+    assert_eq!(del_ids(&r3), vec!["i3"]);
+
+    // once the retained ledger floor passes the deletion (but not the cookie,
+    // which would answer a full reset instead), its rows leave
+    for i in 0..3 {
+        h.exec(&format!("UPDATE issue SET title = 'x{i}' WHERE id = 'i2'"));
+    }
+    let r4 = h.pull("c1", r3["cookie"].clone(), None);
+    assert_eq!(del_ids(&r4), vec!["i1"]);
+}
+
+#[test]
+fn a_query_put_with_ttl_zero_leaves_as_soon_as_it_is_deleted() {
+    let mut h = QHost::new();
+    let put = json!({ "version": 1, "patch": [
+        { "op": "put", "hash": "q_open", "ast": open_query(), "ttl": 0 },
+    ] });
+    let r1 = h.pull("c1", json!(null), Some(put));
+    let del = json!({ "version": 2, "patch": [{ "op": "del", "hash": "q_open" }] });
+    let r2 = h.pull("c1", r1["cookie"].clone(), Some(del));
+    assert_eq!(del_ids(&r2), vec!["i1", "i3"]);
 }
 
 #[test]
@@ -858,7 +884,7 @@ fn removed_query_gets_a_got_del_and_readds_cleanly() {
         { "op": "put", "hash": "q_closed", "ast": closed_query },
     ] });
     let r2 = h.pull("c1", r1["cookie"].clone(), Some(swap));
-    assert_eq!(del_ids(&r2), vec!["i1", "i3"]);
+    assert!(del_ids(&r2).is_empty());
     assert_eq!(put_ids(&r2), vec!["i2"]);
     assert_eq!(
         r2["gotQueries"]["patch"],

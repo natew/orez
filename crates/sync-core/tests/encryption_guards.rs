@@ -82,7 +82,7 @@ fn literal(value: impl Into<Value>) -> Value {
 
 fn registration_error(ast: Value) -> sync_core::EngineError {
     let mut db = TestDb::memory();
-    register_query(&mut db, &tables(), "group", "query", &ast, 0).unwrap_err()
+    register_query(&mut db, &tables(), "group", "query", &ast, 0, true).unwrap_err()
 }
 
 #[test]
@@ -325,7 +325,16 @@ fn persisted_queries_are_revalidated_when_encryption_metadata_changes() {
         .unwrap();
     init_query_schema(&mut db).unwrap();
     let ast = simple(column("secret"), literal("clear-before-schema-change"));
-    register_query(&mut db, &clear_tables(), "group", "same-version", &ast, 7).unwrap();
+    register_query(
+        &mut db,
+        &clear_tables(),
+        "group",
+        "same-version",
+        &ast,
+        7,
+        true,
+    )
+    .unwrap();
     set_desire(&mut db, "group", "client", "same-version", 7).unwrap();
     recompute_group(&mut db, &clear_tables(), "group", &BTreeSet::new()).unwrap();
 
@@ -476,6 +485,7 @@ fn projection_and_clear_relationship_correlation_remain_allowed() {
             }]
         }),
         0,
+        true,
     )
     .unwrap();
 }

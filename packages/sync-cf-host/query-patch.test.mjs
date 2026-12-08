@@ -38,6 +38,12 @@ describe('resolveQueryPatch unknown names', () => {
     ])
   })
 
+  test('forwards the client ttl to the engine', () => {
+    expect(resolve([{ ...put('good.ok', 'a'), ttl: 0 }])).toEqual([
+      { op: 'put', hash: 'a', ast: { table: 'ok' }, transformVersion: 7, ttl: 0 },
+    ])
+  })
+
   test('a patch of only unknown queries resolves to an empty patch', () => {
     expect(resolve([put('gone.removed', 'a')], true)).toEqual([])
   })

@@ -110,7 +110,9 @@ fn raw_pk(spec: &TableSpec, row: &crate::db::Row) -> Value {
 // keeps its composite primary key in a second b-tree, so every membership insert
 // or delete wrote two rows and Cloudflare billed both. a v5 store is rebuilt in
 // place by copy and rename, keeping every row, so no client resyncs.
-pub(crate) const QUERY_SCHEMA_VERSION: i64 = 6;
+//
+// v7: _zsync_queries gained retainInactive, added in place.
+pub(crate) const QUERY_SCHEMA_VERSION: i64 = 7;
 
 // the per-row membership tables, keyed only by their primary key. the statement
 // head is a parameter so the v5 rebuild can create the new shape beside the old
@@ -203,7 +205,23 @@ fn migrate_query_schema(db: &mut dyn SyncDb) -> Result<(), EngineError> {
         return Ok(());
     }
     if stored_version == 5 {
-        return rebuild_membership_without_rowid(db);
+        rebuild_membership_without_rowid(db)?;
+    }
+    if stored_version >= 5 {
+        let missing = !db
+            .query(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_zsync_queries'
+                   AND sql NOT LIKE '%retainInactive%'",
+                &[],
+            )?
+            .is_empty();
+        if missing {
+            db.exec(
+                "ALTER TABLE _zsync_queries ADD COLUMN retainInactive INTEGER NOT NULL DEFAULT 1",
+                &[],
+            )?;
+        }
+        return Ok(());
     }
 
     // out of date: reset the query-aware tables (init recreates them at the current
@@ -219,6 +237,7 @@ fn migrate_query_schema(db: &mut dyn SyncDb) -> Result<(), EngineError> {
         "_zsync_query_rows",
         "_zsync_row_refs",
         "_zsync_query_state",
+        "_zsync_query_inactive",
         "_zsync_query_transform_group",
         "_zsync_query_transform_client",
         "_zsync_query_meta",
@@ -277,6 +296,7 @@ pub fn init_query_schema(db: &mut dyn SyncDb) -> Result<(), EngineError> {
             rootTable TEXT NOT NULL,
             deps TEXT NOT NULL,
             transformVersion INTEGER NOT NULL DEFAULT 0,
+            retainInactive INTEGER NOT NULL DEFAULT 1,
             PRIMARY KEY (clientGroupID, hash)
         )",
         &[],
@@ -373,6 +393,17 @@ pub fn init_query_schema(db: &mut dyn SyncDb) -> Result<(), EngineError> {
         )",
         &[],
     )?;
+    // a registered query no client desires any more, kept with its membership
+    // since the watermark that found it undesired (see retire_inactive_queries).
+    db.exec(
+        "CREATE TABLE IF NOT EXISTS _zsync_query_inactive (
+            clientGroupID TEXT NOT NULL,
+            hash TEXT NOT NULL,
+            since INTEGER NOT NULL,
+            PRIMARY KEY (clientGroupID, hash)
+        ) WITHOUT ROWID",
+        &[],
+    )?;
     // record the schema version so a future shape change can migrate forward.
     db.exec(
         "INSERT INTO _zsync_query_meta (lock, version) VALUES (1, ?)
@@ -402,6 +433,7 @@ pub fn register_query(
     hash: &str,
     ast_json: &Value,
     transform_version: i64,
+    retain_inactive: bool,
 ) -> Result<(), EngineError> {
     let ast = parse_ast(ast_json)?;
     compile(&ast, tables)?; // validate + reject unsupported shapes here
@@ -414,29 +446,38 @@ pub fn register_query(
     let ast_text = serde_json::to_string(ast_json).unwrap();
 
     let prev = db.query(
-        "SELECT ast, CAST(transformVersion AS TEXT) AS tv FROM _zsync_queries
+        "SELECT ast, CAST(transformVersion AS TEXT) AS tv, retainInactive FROM _zsync_queries
          WHERE clientGroupID = ? AND hash = ?",
         &[text(group), text(hash)],
     )?;
-    let (prev_ast, prev_tv) = match prev.first() {
+    let (prev_ast, prev_tv, prev_retain) = match prev.first() {
         Some(r) => (
             str_col(r.get("ast")).ok(),
             match r.get("tv") {
                 Some(SqlValue::Text(s)) => s.parse::<i64>().unwrap_or(0),
                 _ => 0,
             },
+            r.get("retainInactive") == Some(&SqlValue::Integer(1)),
         ),
-        None => (None, 0),
+        None => (None, 0, retain_inactive),
     };
     let changed = prev_ast.as_deref() != Some(ast_text.as_str()) || prev_tv != transform_version;
+    let retain = SqlValue::Integer(retain_inactive.into());
 
-    if changed {
+    if !changed && prev_retain != retain_inactive {
         db.exec(
-            "INSERT INTO _zsync_queries (clientGroupID, hash, ast, rootTable, deps, transformVersion)
-             VALUES (?, ?, ?, ?, ?, ?)
+            "UPDATE _zsync_queries SET retainInactive = ? WHERE clientGroupID = ? AND hash = ?",
+            &[retain, text(group), text(hash)],
+        )?;
+    } else if changed {
+        db.exec(
+            "INSERT INTO _zsync_queries
+               (clientGroupID, hash, ast, rootTable, deps, transformVersion, retainInactive)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (clientGroupID, hash) DO UPDATE SET ast = excluded.ast,
                  rootTable = excluded.rootTable, deps = excluded.deps,
-                 transformVersion = excluded.transformVersion",
+                 transformVersion = excluded.transformVersion,
+                 retainInactive = excluded.retainInactive",
             &[
                 text(group),
                 text(hash),
@@ -444,6 +485,7 @@ pub fn register_query(
                 text(&ast.table),
                 text(deps),
                 SqlValue::Text(transform_version.to_string()),
+                retain,
             ],
         )?;
         db.exec(
@@ -699,6 +741,10 @@ pub(crate) fn reset_group(db: &mut dyn SyncDb, group: &str) -> Result<(), Engine
         "DELETE FROM _zsync_query_state WHERE clientGroupID = ?",
         &[text(group)],
     )?;
+    db.exec(
+        "DELETE FROM _zsync_query_inactive WHERE clientGroupID = ?",
+        &[text(group)],
+    )?;
     Ok(())
 }
 
@@ -738,6 +784,7 @@ pub fn forget_user(db: &mut dyn SyncDb, user_id: &str) -> Result<usize, EngineEr
                 "_zsync_query_rows",
                 "_zsync_row_refs",
                 "_zsync_query_state",
+                "_zsync_query_inactive",
                 "_zsync_queries",
                 "_zsync_desires",
                 "_zsync_query_ack",
@@ -837,23 +884,32 @@ struct ActiveQuery {
     ast: Ast,
     root_table: String,
     deps: Vec<String>,
+    desired: bool,
+    // false when the client asked for ttl 0
+    retain_inactive: bool,
+    // the watermark a recompute first found this query undesired at
+    inactive_since: Option<i64>,
 }
 
-// the distinct queries any client in the group currently desires, driven from
-// the queries table (one row per query) with an EXISTS probe per query into
-// desires. the old desires-driven JOIN walked every client's every desire
-// (clients x queries scanned per pull); the probe touches one index row per
-// query instead. _zsync_queries rows are unique by primary key, so no
-// DISTINCT is needed.
+// every query registered for the group: the ones a client desires and the
+// undesired ones still retained, driven from the queries table (one row per
+// query) with an EXISTS probe per query into desires. the old desires-driven
+// JOIN walked every client's every desire (clients x queries scanned per pull);
+// the probe touches one index row per query instead. _zsync_queries rows are
+// unique by primary key, so no DISTINCT is needed.
 fn active_queries(db: &mut dyn SyncDb, group: &str) -> Result<Vec<ActiveQuery>, EngineError> {
     let rows = db.query(
-        "SELECT q.hash AS hash, q.ast AS ast, q.rootTable AS rootTable, q.deps AS deps
-         FROM _zsync_queries q
-         WHERE q.clientGroupID = ?
-           AND EXISTS (
+        "SELECT q.hash AS hash, q.ast AS ast, q.rootTable AS rootTable, q.deps AS deps,
+           EXISTS (
              SELECT 1 FROM _zsync_desires d
              WHERE d.clientGroupID = q.clientGroupID AND d.hash = q.hash
-           )",
+           ) AS desired,
+           q.retainInactive AS retainInactive,
+           i.since AS since
+         FROM _zsync_queries q
+         LEFT JOIN _zsync_query_inactive i
+           ON i.clientGroupID = q.clientGroupID AND i.hash = q.hash
+         WHERE q.clientGroupID = ?",
         &[text(group)],
     )?;
     let mut out = Vec::new();
@@ -871,6 +927,12 @@ fn active_queries(db: &mut dyn SyncDb, group: &str) -> Result<Vec<ActiveQuery>, 
             ast,
             root_table,
             deps,
+            desired: row.get("desired") == Some(&SqlValue::Integer(1)),
+            retain_inactive: row.get("retainInactive") == Some(&SqlValue::Integer(1)),
+            inactive_since: match row.get("since") {
+                Some(SqlValue::Integer(v)) => Some(*v),
+                _ => None,
+            },
         });
     }
     Ok(out)
@@ -1362,6 +1424,7 @@ pub fn recompute_group(
             rehydrate: &BTreeSet::new(),
             rehydrate_all: false,
             version: 0,
+            floor: i64::MAX,
             isolate_errors: false,
         },
     )?
@@ -1454,7 +1517,68 @@ pub(crate) struct RecomputeOptions<'a> {
     pub rehydrate: &'a BTreeSet<String>,
     pub rehydrate_all: bool,
     pub version: i64,
+    // the retained ledger floor: an undesired query found undesired below it
+    // is dropped (see retire_inactive_queries)
+    pub floor: i64,
     pub isolate_errors: bool,
+}
+
+// how many undesired queries a group keeps before dropping the oldest
+const RETAINED_INACTIVE_QUERIES: usize = 64;
+
+// a query no client desires keeps its membership, and is recomputed like any
+// other, until the retained ledger floor passes the watermark that first found
+// it undesired, or until the group retains more than
+// RETAINED_INACTIVE_QUERIES of them. this is Zero's inactive-query ttl in
+// ledger terms, and a query put with ttl 0 is dropped at once, as in Zero. a
+// client replaced by its next session, or a query evicted from a client's
+// recent-query cache, is re-desired moments later, and dropping it on the del
+// made that re-put rewrite every member row and reference. returns the queries
+// to drop now and removes them from `queries`.
+fn retire_inactive_queries(
+    db: &mut dyn SyncDb,
+    group: &str,
+    queries: &mut Vec<ActiveQuery>,
+    version: i64,
+    floor: i64,
+) -> Result<BTreeSet<String>, EngineError> {
+    let mut undesired: Vec<(i64, bool, String)> = Vec::new();
+    for q in queries.iter() {
+        match (q.desired, q.inactive_since) {
+            (true, Some(_)) => db.exec(
+                "DELETE FROM _zsync_query_inactive WHERE clientGroupID = ? AND hash = ?",
+                &[text(group), text(&q.hash)],
+            )?,
+            (true, None) => {}
+            // ttl 0: dropped as soon as no client desires it
+            (false, since) if !q.retain_inactive => {
+                undesired.push((i64::MIN, since.is_some(), q.hash.clone()))
+            }
+            (false, since) => {
+                undesired.push((since.unwrap_or(version), since.is_some(), q.hash.clone()))
+            }
+        }
+    }
+    undesired.sort_by(|a, b| b.cmp(a));
+    let mut expired = BTreeSet::new();
+    for (i, (since, stamped, hash)) in undesired.into_iter().enumerate() {
+        if since < floor || i >= RETAINED_INACTIVE_QUERIES {
+            if stamped {
+                db.exec(
+                    "DELETE FROM _zsync_query_inactive WHERE clientGroupID = ? AND hash = ?",
+                    &[text(group), text(&hash)],
+                )?;
+            }
+            expired.insert(hash);
+        } else if !stamped {
+            db.exec(
+                "INSERT INTO _zsync_query_inactive (clientGroupID, hash, since) VALUES (?, ?, ?)",
+                &[text(group), text(&hash), SqlValue::Integer(since)],
+            )?;
+        }
+    }
+    queries.retain(|q| !expired.contains(&q.hash));
+    Ok(expired)
 }
 
 pub(crate) fn recompute_group_with_rehydrate(
@@ -1468,18 +1592,12 @@ pub(crate) fn recompute_group_with_rehydrate(
         rehydrate,
         rehydrate_all,
         version,
+        floor,
         isolate_errors,
     } = options;
-    let queries = active_queries(db, group)?;
+    let mut queries = active_queries(db, group)?;
+    let expired = retire_inactive_queries(db, group, &mut queries, version, floor)?;
     validate_queries(tables, &queries)?;
-
-    // clear computed markers for queries this group no longer desires, so a
-    // later re-desire recomputes from scratch instead of being narrowed away.
-    db.exec(
-        "DELETE FROM _zsync_query_state WHERE clientGroupID = ?
-         AND hash NOT IN (SELECT hash FROM _zsync_desires WHERE clientGroupID = ?)",
-        &[text(group), text(group)],
-    )?;
 
     // recomputation narrowing (plan algorithm step 2): a query is recomputed only
     // when the touched tables intersect its dependency set, or it has never been
@@ -1601,51 +1719,24 @@ pub(crate) fn recompute_group_with_rehydrate(
         }
     }
 
-    // deactivated queries: a query no client desires any more still has durable
-    // membership rows. drop them and release their references (invariant 15:
-    // dropping a desired query removes its rows unless another query holds them).
-    // find just the deactivated hashes first, so a recompute with no deactivation
-    // never scans the whole membership.
-    //
-    // the candidate set comes from _zsync_queries (one row per registered query)
-    // rather than _zsync_query_rows (one row per row in every query's result).
-    // it is a guaranteed superset: membership rows are only ever written for a
-    // hash in active_queries (_zsync_desires JOIN _zsync_queries), and the one
-    // DELETE of a group's _zsync_queries is immediately followed by reset_group,
-    // which drops that group's membership too -- so a hash can never keep rows
-    // after leaving _zsync_queries. a candidate with no rows costs one empty
-    // index lookup in the loop below.
-    //
-    // reading it from _zsync_query_rows made this probe visit every membership
-    // row in the group on EVERY recompute (measured: 10,000 rows read to yield
-    // 10 hashes at 10 queries x 1,000 rows), which is the opposite of what the
-    // comment above promises. _zsync_query_state is NOT usable here: the
-    // DELETE at the top of this function has already cleared exactly these
-    // hashes' markers, and rows orphaned by an AST change have no marker at all.
-    let deactivated: Vec<String> = db
-        .query(
-            "SELECT hash FROM _zsync_queries WHERE clientGroupID = ?
-             AND hash NOT IN (SELECT hash FROM _zsync_desires WHERE clientGroupID = ?)",
-            &[text(group), text(group)],
-        )?
-        .iter()
-        .filter_map(|r| str_col(r.get("hash")).ok())
-        .collect();
-    for hash in &deactivated {
+    // expired queries: drop their durable membership and release their
+    // references (invariant 15: a query no client desires loses its rows,
+    // unless another query holds them, once its retention ends), then the
+    // definition, its computed marker and its wake keys. a future put calls
+    // register_query before restoring the desire, so it recreates the
+    // definition through the same path as a new query.
+    for hash in &expired {
         let rows = read_query_row_keys(db, group, hash)?;
         for (table, pk) in rows {
             departures.push((hash.clone(), table.clone(), pk.clone()));
             *ref_delta.entry((table, pk)).or_insert(0) -= 1;
         }
-        // The definition is derived from a client's put operation. Once the
-        // last desire is gone, retaining it only makes every later recompute
-        // revisit a query that cannot produce membership. A future put calls
-        // register_query before restoring the desire, so it recreates the
-        // definition through the same path as a new query.
-        db.exec(
-            "DELETE FROM _zsync_queries WHERE clientGroupID = ? AND hash = ?",
-            &[text(group), text(hash)],
-        )?;
+        for table in ["_zsync_queries", "_zsync_query_state"] {
+            db.exec(
+                &format!("DELETE FROM {table} WHERE clientGroupID = ? AND hash = ?"),
+                &[text(group), text(hash)],
+            )?;
+        }
         super::wake::forget_query(db, group, Some(hash))?;
     }
 

@@ -95,6 +95,7 @@ export function resolveQueryPatch(
       hash: op.hash,
       ast,
       transformVersion,
+      ...(op.ttl === undefined ? {} : { ttl: op.ttl }),
     })
   }
   return result

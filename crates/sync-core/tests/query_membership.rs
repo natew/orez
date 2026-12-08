@@ -74,7 +74,7 @@ impl Host {
     }
 
     fn register(&mut self, hash: &str, ast: Value) {
-        register_query(&mut self.db, &self.tables, G, hash, &ast, 0).unwrap();
+        register_query(&mut self.db, &self.tables, G, hash, &ast, 0, true).unwrap();
     }
 
     fn desire(&mut self, client: &str, hash: &str, version: i64) {
@@ -311,9 +311,19 @@ fn query_definitions_are_scoped_per_group_not_by_client_hash() {
         hash,
         &json!({ "table": "issue", "where": where_eq("priority", json!(1)) }),
         0,
+        true,
     )
     .unwrap();
-    register_query(&mut db, &tables, GB, hash, &json!({ "table": "issue" }), 0).unwrap();
+    register_query(
+        &mut db,
+        &tables,
+        GB,
+        hash,
+        &json!({ "table": "issue" }),
+        0,
+        true,
+    )
+    .unwrap();
     set_desire(&mut db, GA, "ca", hash, 1).unwrap();
     set_desire(&mut db, GB, "cb", hash, 1).unwrap();
 
@@ -334,7 +344,16 @@ fn query_definitions_are_scoped_per_group_not_by_client_hash() {
     assert_eq!(put_ids(&b), vec!["i1", "i2", "i3"]);
 
     // re-registering B on a later pull still must not disturb A's membership.
-    register_query(&mut db, &tables, GB, hash, &json!({ "table": "issue" }), 0).unwrap();
+    register_query(
+        &mut db,
+        &tables,
+        GB,
+        hash,
+        &json!({ "table": "issue" }),
+        0,
+        true,
+    )
+    .unwrap();
     let a2 = db
         .transaction(|d| recompute_group(d, &tables, GA, &BTreeSet::new()))
         .unwrap();
@@ -413,6 +432,7 @@ fn init_query_schema_migrates_pre_critical2_schema() {
         "h",
         &json!({ "table": "issue", "where": where_eq("closed", json!(false)) }),
         0,
+        true,
     )
     .unwrap();
     set_desire(&mut db, G, "c", "h", 1).unwrap();
@@ -495,6 +515,7 @@ fn v5_membership_is_rebuilt_without_rowid_keeping_every_row() {
         "open",
         &json!({ "table": "issue", "where": where_eq("closed", json!(false)) }),
         0,
+        true,
     )
     .unwrap();
     set_desire(&mut db, G, "c", "open", 1).unwrap();
@@ -629,7 +650,7 @@ fn v5_membership_is_rebuilt_without_rowid_keeping_every_row() {
         .unwrap();
     assert_eq!(
         v.first().and_then(|r| r.get("v")),
-        Some(&SqlValue::Text("6".to_string()))
+        Some(&SqlValue::Text("7".to_string()))
     );
 
     // the delivered membership still drives the diff: nothing resends, and a
@@ -654,6 +675,32 @@ fn v5_membership_is_rebuilt_without_rowid_keeping_every_row() {
 // CRITICAL-2 companion: a transform-version bump on a group's query forces a
 // recompute so a tightened permission transform cannot retain older, more-
 // permissive rows even if the AST text were unchanged.
+// v6 to v7 adds retainInactive in place: registered queries keep their rows
+// and default to retained.
+#[test]
+fn v6_queries_gain_retain_inactive_in_place() {
+    let mut h = Host::new();
+    h.register("q", json!({ "table": "issue" }));
+    h.desire("c1", "q", 1);
+    h.recompute(&[]);
+    h.exec("ALTER TABLE _zsync_queries DROP COLUMN retainInactive");
+    h.exec("UPDATE _zsync_query_meta SET version = 6 WHERE lock = 1");
+
+    init_query_schema(&mut h.db).unwrap();
+
+    let rows =
+        h.db.query(
+            "SELECT retainInactive FROM _zsync_queries WHERE hash = 'q'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(rows[0].get("retainInactive"), Some(&SqlValue::Integer(1)));
+    assert!(
+        h.recompute(&[]).is_empty(),
+        "membership survives the upgrade"
+    );
+}
+
 #[test]
 fn transform_version_bump_forces_recompute() {
     let mut db = TestDb::memory();
@@ -677,7 +724,7 @@ fn transform_version_bump_forces_recompute() {
     }
     let tables = schema();
     let all = json!({ "table": "issue" });
-    register_query(&mut db, &tables, G, "q", &all, 0).unwrap();
+    register_query(&mut db, &tables, G, "q", &all, 0, true).unwrap();
     set_desire(&mut db, G, "c", "q", 1).unwrap();
     let first = db
         .transaction(|d| recompute_group(d, &tables, G, &BTreeSet::new()))
@@ -687,7 +734,7 @@ fn transform_version_bump_forces_recompute() {
     // same AST text, bumped transform version -> the query's marker is cleared,
     // so the next recompute re-runs it (rather than being narrowed away with no
     // touched tables). membership is unchanged here, so no spurious puts/dels.
-    register_query(&mut db, &tables, G, "q", &all, 1).unwrap();
+    register_query(&mut db, &tables, G, "q", &all, 1, true).unwrap();
     let after = db
         .transaction(|d| recompute_group(d, &tables, G, &BTreeSet::new()))
         .unwrap();
@@ -804,6 +851,7 @@ fn realtime_membership_ignores_the_key_order_of_the_caller() {
         "all",
         &json!({ "table": "revision" }),
         0,
+        true,
     )
     .unwrap();
     set_desire(&mut db, G, "c", "all", 1).unwrap();

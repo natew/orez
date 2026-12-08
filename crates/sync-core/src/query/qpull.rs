@@ -83,7 +83,7 @@ fn apply_desired_patch(
                 // a SERVER-OWNED permission/schema transformation version the host
                 // attaches to the resolved put op (after resolveQuery, alongside
                 // the ast). NEVER client-trusted: the host strips client fields and
-                // re-emits {op, hash, ast[, transformVersion]}, so a client cannot
+                // re-emits {op, hash, ast[, transformVersion, ttl]}, so a client cannot
                 // set it. a bump forces this group to recompute even when the AST
                 // text is unchanged, so a tightened transform can never retain
                 // older, more-permissive rows. absent -> 0, which is still safe
@@ -94,7 +94,26 @@ fn apply_desired_patch(
                         EngineError::bad_request("transformVersion must be a non-negative integer")
                     })?,
                 };
-                register_query(db, tables, group, hash, ast, transform_version)?;
+                // Zero's query ttl: 0 drops the query's rows as soon as no
+                // client desires it; any other value, or none (Zero's default
+                // is five minutes), retains them (see retire_inactive_queries).
+                let retain_inactive = match op.get("ttl") {
+                    None | Some(Value::Null) => true,
+                    Some(ttl) => {
+                        ttl.as_f64()
+                            .ok_or_else(|| EngineError::bad_request("query ttl must be a number"))?
+                            != 0.0
+                    }
+                };
+                register_query(
+                    db,
+                    tables,
+                    group,
+                    hash,
+                    ast,
+                    transform_version,
+                    retain_inactive,
+                )?;
                 set_desire(db, group, client, hash, version)?;
                 let newly_desired = active_hashes.insert(hash.to_string());
                 if replayed_patch || newly_desired {
@@ -337,6 +356,7 @@ pub fn handle_query_pull(
             rehydrate: &rehydrate,
             rehydrate_all: full_response,
             version: current,
+            floor,
             isolate_errors,
         },
     )?;
