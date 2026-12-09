@@ -477,6 +477,31 @@ function withServerTiming(response: Response, stages: [string, number][]): Respo
   return wrapped
 }
 
+// cloudflare marks a durable object exception `retryable` when the object
+// reset under the request (a code update or a host move), and a fresh stub
+// reaches its replacement. `overloaded` means a resend only deepens the queue.
+// a push resends safely: the engine skips mutations at or below the client's
+// last mutation id.
+async function fetchNamespaceObject(
+  binding: DurableObjectNamespace,
+  id: DurableObjectId,
+  request: Request,
+  replay: (() => Request) | null
+): Promise<Response> {
+  try {
+    return await binding.get(id).fetch(request)
+  } catch (error) {
+    const retryable =
+      typeof error === 'object' &&
+      error !== null &&
+      'retryable' in error &&
+      error.retryable === true &&
+      !('overloaded' in error && error.overloaded === true)
+    if (!replay || !retryable) throw error
+    return binding.get(id).fetch(replay())
+  }
+}
+
 type WorkerStage = 'authenticate' | 'sync_do_forward'
 
 async function timeWorkerStage<Value>(
@@ -769,8 +794,9 @@ export function createSyncWorker<Env extends SyncHostEnv, S extends Schema = Sch
           return errorResponse(error)
         }
 
-        const forwarded = forwardedBody
-          ? jsonBodyRequest(request, headers, forwardedBody)
+        const body = forwardedBody
+        const forwarded = body
+          ? jsonBodyRequest(request, headers, body)
           : new Request(request, { headers })
         if (route === '/realtime/produce') {
           if (!(await config.authorizeProduce?.(forwarded, env))) {
@@ -789,7 +815,13 @@ export function createSyncWorker<Env extends SyncHostEnv, S extends Schema = Sch
             namespaceHash: hashedNamespace,
             sampled,
           },
-          () => env.SYNC_DO.get(id).fetch(forwarded)
+          () =>
+            fetchNamespaceObject(
+              env.SYNC_DO,
+              id,
+              forwarded,
+              body ? () => jsonBodyRequest(request, headers, body) : null
+            )
         )
         stages.push(['worker_do_forward', performance.now() - forwardStarted])
         return withServerTiming(doResponse, stages)
@@ -805,11 +837,17 @@ export function createSyncWorker<Env extends SyncHostEnv, S extends Schema = Sch
         [UPSTREAM_PATH_HEADER]: path,
         [NOTIFY_IF_SUBSCRIBED_HEADER]: '1',
       })
-      const request = new Request('https://orez-sync.internal/namespace/notify', {
-        method: 'POST',
-        headers,
-      })
-      return env.SYNC_DO.get(env.SYNC_DO.idFromName(namespace)).fetch(request)
+      const request = () =>
+        new Request('https://orez-sync.internal/namespace/notify', {
+          method: 'POST',
+          headers,
+        })
+      return fetchNamespaceObject(
+        env.SYNC_DO,
+        env.SYNC_DO.idFromName(namespace),
+        request(),
+        request
+      )
     },
   }
 }
