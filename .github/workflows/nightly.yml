@@ -144,12 +144,13 @@ jobs:
         run: |
           cd packages/sync-cf-host
           bun run build:wasm
+          bun run build:runtime
           bunx wrangler dev --config wrangler.toml --local --var ADMIN_KEY:nightly-rust-cf-admin --port 8998 --log-level error --show-interactive-dev-session false > /tmp/nightly-rust-cf-worker.log 2>&1 &
           worker_pid=$!
           trap 'kill "$worker_pid"; wait "$worker_pid" || true' EXIT
           for attempt in $(seq 1 150); do
-            if curl --fail --silent http://127.0.0.1:8998 > /dev/null; then break; fi
-            if [ "$attempt" = 150 ]; then cat /tmp/nightly-rust-cf-worker.log; exit 1; fi
+            if curl --fail --silent --max-time 1 "$ZHARNESS_RUST_CF_WORKER" > /dev/null; then break; fi
+            if [ "$attempt" = 150 ] || ! kill -0 "$worker_pid"; then cat /tmp/nightly-rust-cf-worker.log; exit 1; fi
             sleep 0.1
           done
           cd ../../harness

@@ -6,6 +6,10 @@ import {
 } from 'orez-sync-executor/core'
 import { defineStreamingFields } from 'orez-sync-executor/realtime'
 
+import {
+  EXACTLY_ONCE_REJECTION,
+  validateIncrementProbeArgs,
+} from '../../../harness/src/consistency/exactly-once-workload.js'
 import { queries } from '../../../harness/src/query-resolver.mjs'
 import { harnessSchema, harnessStreaming } from './harness-schema.js'
 import { type SyncHostConfig, type SyncHostEnv, type SyncSql } from './index.js'
@@ -153,11 +157,13 @@ function initializeHarness(sql: SyncSql): void {
 }
 
 const harnessMutators = registerMutators({
+  async 'exactlyOnce.incrementThenReject'({ tx, args }) {
+    const { id } = validateIncrementProbeArgs(args)
+    await tx.mutate.task.update({ id, rank: 2 })
+    throw new MutationApplicationError(EXACTLY_ONCE_REJECTION)
+  },
   async 'project.create'({ tx, args }) {
-    const sql = tx.dbTransaction.wrappedTransaction
     const value = args as { id: string; ownerId: string; name: string }
-    const exists = await sql.query('SELECT 1 FROM project WHERE id = ?', [value.id])
-    if (exists.length > 0) throw new MutationApplicationError('exists')
     await tx.mutate.project.insert(value)
   },
   async 'project.rename'({ tx, args }) {
