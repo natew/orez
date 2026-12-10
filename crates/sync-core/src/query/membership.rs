@@ -2006,15 +2006,14 @@ pub(crate) fn recompute_group_with_rehydrate(
 
     for q in &queries {
         let permission = q.ast.is_permission_result();
-        let rehydrate_query = rehydrate_all
-            || rehydrate.contains(&q.hash)
-            || (isolate_errors && !computed.contains(&q.hash));
         let was_computed = computed.contains(&q.hash);
-        if was_computed
-            && !rehydrate_query
-            && !relevant.contains(&q.hash)
-            && !(permission && desired.contains(&q.hash))
-        {
+        let rehydrate_query =
+            rehydrate_all || rehydrate.contains(&q.hash) || (isolate_errors && !was_computed);
+        let needs_recompute = !was_computed
+            || rehydrate_query
+            || relevant.contains(&q.hash)
+            || (permission && desired.contains(&q.hash));
+        if !needs_recompute {
             continue;
         }
         let Some(spec) = tables.get(&q.root_table) else {
