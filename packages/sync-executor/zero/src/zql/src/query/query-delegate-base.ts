@@ -26,7 +26,7 @@ import type {
   RunOptions,
 } from './query.ts';
 import {DEFAULT_PRELOAD_TTL_MS, DEFAULT_TTL_MS, type TTL} from './ttl.ts';
-import type {TypedView} from './typed-view.ts';
+import type {Listener, ResultType, TypedView} from './typed-view.ts';
 
 /**
  * Base class that provides default implementations for common QueryDelegate methods.
@@ -345,6 +345,16 @@ export function materializeImpl<
 
   const qi = asQueryInternals(query);
   const {ast, format, customQueryID} = qi;
+  const args = customQueryID?.args[0];
+  if (
+    customQueryID?.name.startsWith('permission.') &&
+    args &&
+    typeof args === 'object' &&
+    '_result' in args &&
+    args._result === 'boolean'
+  ) {
+    return materializePermission(delegate, ast, customQueryID, ttl) as T;
+  }
   const queryHash = qi.hash();
 
   const queryID = customQueryID
@@ -415,6 +425,49 @@ export function materializeImpl<
   );
 
   return view as T;
+}
+
+function materializePermission(
+  delegate: QueryDelegate,
+  ast: AST,
+  query: CustomQueryID,
+  ttl: TTL,
+): TypedView<boolean | undefined> {
+  let data: boolean | undefined;
+  let resultType: ResultType = 'unknown';
+  let error: ErroredQuery | undefined;
+  const listeners = new Set<Listener<boolean | undefined>>();
+  const destroy = delegate.addCustomQuery(
+    ast,
+    query,
+    ttl,
+    (got, failure, allowed) => {
+      const nextResultType = failure ? 'error' : got ? 'complete' : 'unknown';
+      const nextData = got ? allowed === true : undefined;
+      if (resultType === nextResultType && data === nextData && error === failure) {
+        return;
+      }
+      resultType = nextResultType;
+      data = nextData;
+      error = failure;
+      delegate.batchViewUpdates(() => {
+        for (const listener of listeners) listener(data, resultType, error);
+      });
+    },
+  );
+
+  return {
+    get data() {
+      return data;
+    },
+    addListener(listener) {
+      listeners.add(listener);
+      listener(data, resultType, error);
+      return () => listeners.delete(listener);
+    },
+    destroy,
+    updateTTL: newTTL => delegate.updateCustomQuery(query, newTTL),
+  };
 }
 
 function arrayViewFactory<

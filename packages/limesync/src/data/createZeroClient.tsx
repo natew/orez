@@ -853,7 +853,8 @@ export function createZeroClientInternal<
 
       const [data, status] = useQueryImpl(
         checkFn as any,
-        { objOrId: objOrId as any, _uid },
+        // use a fresh query identity for replicas with persisted row query acks
+        { objOrId: objOrId as any, _uid, _result: 'boolean' },
         { enabled: Boolean(!disableMode && enabled && objOrId && checkFn) }
       )
 
@@ -864,7 +865,7 @@ export function createZeroClientInternal<
       if (!objOrId) return false
 
       // null while loading, then server's authoritative answer
-      const result = status.type === 'unknown' ? null : Boolean(data)
+      const result = status.type === 'unknown' ? null : data === true
 
       if (!disableMode) {
         lastRef.current = result

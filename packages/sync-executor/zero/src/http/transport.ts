@@ -1,6 +1,11 @@
 import { identityPayloadCodec } from './payload-codec.js'
 
-import type { PayloadCodec, PullResponse, PushRequest } from './payload-codec.js'
+import type {
+  GotQueryPatchOp as ServerGotQueryPatchOp,
+  PayloadCodec,
+  PullResponse,
+  PushRequest,
+} from './payload-codec.js'
 import type {
   HttpConnectOptions,
   SyncConnection,
@@ -25,7 +30,7 @@ type DesiredQueryPatchOp =
   | { op: 'clear' }
   | { op: 'put' | 'del'; hash: string; [key: string]: unknown }
 
-type GotQueryPatchOp = { op: 'clear' } | { op: 'put' | 'del'; hash: string }
+type GotQueryPatchOp = ServerGotQueryPatchOp & { allowed?: boolean }
 
 // a shipped desired-query put carries an AST (client-resolved by a
 // queryTransform, or an ad-hoc query's inline ast) OR name+args for the server
@@ -571,7 +576,7 @@ class HttpConnection implements SyncConnection {
   private pendingGotQueriesPatch: GotQueryPatchOp[] = []
   // a snapshot clear removes both rows and got-query marks from Replicache.
   // remember every delivered mark so a clear-bearing poke can restore them.
-  private ackedGotHashes = new Set<string>()
+  private ackedGotQueries = new Map<string, boolean | undefined>()
   // the accumulated un-acked desired-query delta to ship, a client-side state
   // version that bumps on each change, and the version/length of the delta the
   // in-flight pull sent so the server's ack can clear that prefix.
@@ -1198,7 +1203,13 @@ class HttpConnection implements SyncConnection {
   // land.
   private applyServerGotQueries(response: PullResponse) {
     const got = response.gotQueries
-    this.pendingGotQueriesPatch = got ? [...got.patch] : []
+    this.pendingGotQueriesPatch = got
+      ? got.patch.map((op) => {
+          if (op.op !== 'put') return op
+          const allowed = response.permissionResults?.[op.hash]
+          return typeof allowed === 'boolean' ? { ...op, allowed } : op
+        })
+      : []
     if (got && this.sentVersion !== undefined && got.version >= this.sentVersion) {
       this.queryPatch.splice(0, this.sentPatchLen)
       this.ackVersion = got.version
@@ -1482,17 +1493,14 @@ class HttpConnection implements SyncConnection {
     )
   }
 
-  // a got patch carries a new effect when it clears, puts an undelivered
-  // hash, or deletes a delivered one. a clear resets the delivered set, so
-  // puts after it in the same patch still count even when their hashes were
-  // delivered before the clear.
+  // a permission change carries an effect even when it sends no rows.
   private hasNewGotQueriesEffect(deduped: GotQueryPatchOp[]): boolean {
     return deduped.some((op) =>
       op.op === 'clear'
         ? true
         : op.op === 'put'
-          ? !this.ackedGotHashes.has(op.hash)
-          : this.ackedGotHashes.has(op.hash)
+          ? !this.ackedGotQueries.has(op.hash) || this.ackedGotQueries.get(op.hash) !== op.allowed
+          : this.ackedGotQueries.has(op.hash)
     )
   }
 
@@ -1534,9 +1542,9 @@ class HttpConnection implements SyncConnection {
     const rowsCleared = response.rowsPatch.some(
       (op) => (op as { op?: string })?.op === 'clear'
     )
-    if (rowsCleared && this.ackedGotHashes.size > 0) {
+    if (rowsCleared && this.ackedGotQueries.size > 0) {
       gotQueries = dedupeGotQueriesPatch([
-        ...[...this.ackedGotHashes].map((hash) => ({ op: 'put' as const, hash })),
+        ...[...this.ackedGotQueries.keys()].map((hash) => ({ op: 'put' as const, hash })),
         ...gotQueries,
       ])
     }
@@ -1601,9 +1609,9 @@ class HttpConnection implements SyncConnection {
 
   private recordAckedGotQueries(patch: GotQueryPatchOp[]) {
     for (const op of patch) {
-      if (op.op === 'clear') this.ackedGotHashes.clear()
-      else if (op.op === 'put') this.ackedGotHashes.add(op.hash)
-      else this.ackedGotHashes.delete(op.hash)
+      if (op.op === 'clear') this.ackedGotQueries.clear()
+      else if (op.op === 'put') this.ackedGotQueries.set(op.hash, op.allowed)
+      else this.ackedGotQueries.delete(op.hash)
     }
   }
 

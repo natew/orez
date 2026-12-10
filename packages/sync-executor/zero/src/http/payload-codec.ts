@@ -21,7 +21,8 @@ export type PushRequest = JSONObject & {
 
 export type GotQueryPatchOp =
   | { readonly op: 'clear' }
-  | { readonly op: 'put' | 'del'; readonly hash: string }
+  | { readonly op: 'put'; readonly hash: string }
+  | { readonly op: 'del'; readonly hash: string }
 
 export type ServerGotQueries = {
   readonly version: number
@@ -42,6 +43,7 @@ export type PullResponse =
       readonly unchanged?: false
       readonly gotQueries?: ServerGotQueries
       readonly queryErrors?: readonly ServerQueryError[]
+      readonly permissionResults?: Readonly<Record<string, boolean>>
       readonly deletedClientIDs?: readonly string[]
     }
   | {
@@ -50,6 +52,7 @@ export type PullResponse =
       readonly unchanged: true
       readonly gotQueries?: ServerGotQueries
       readonly queryErrors?: readonly ServerQueryError[]
+      readonly permissionResults?: Readonly<Record<string, boolean>>
       readonly deletedClientIDs?: readonly string[]
     }
 

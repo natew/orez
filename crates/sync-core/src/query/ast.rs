@@ -28,6 +28,12 @@ pub struct Ast {
     pub start: Option<Bound>,
 }
 
+impl Ast {
+    pub(crate) fn is_permission_result(&self) -> bool {
+        self.limit == Some(0) && self.alias.as_deref() == Some("__orez_permission_result")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrderPart {
     pub column: String,

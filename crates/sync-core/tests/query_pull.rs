@@ -138,6 +138,56 @@ fn has_clear(resp: &Value) -> bool {
 }
 
 #[test]
+fn permission_results_change_without_syncing_rows() {
+    let mut host = QHost::new();
+    let permission = |id| {
+        let mut ast = open_query();
+        ast["alias"] = json!("__orez_permission_result");
+        ast["limit"] = json!(0);
+        ast["where"] = json!({
+            "type": "and",
+            "conditions": [
+                ast["where"],
+                {
+                    "type": "simple", "op": "=",
+                    "left": { "type": "column", "name": "id" },
+                    "right": { "type": "literal", "value": id },
+                },
+            ],
+        });
+        ast
+    };
+    let queries = json!({
+        "version": 1,
+        "patch": [
+            { "op": "put", "hash": "open", "ast": permission("i1") },
+            { "op": "put", "hash": "closed", "ast": permission("i2") },
+            { "op": "put", "hash": "missing", "ast": permission("absent") },
+        ],
+    });
+    let first = host.pull("c1", Value::Null, Some(queries));
+    assert_eq!(first["rowsPatch"], json!([{ "op": "clear" }]));
+    assert_eq!(
+        first["permissionResults"],
+        json!({ "open": true, "closed": false, "missing": false })
+    );
+
+    let memberships = host
+        .db
+        .query("SELECT COUNT(*) AS count FROM _zsync_query_rows", &[])
+        .unwrap();
+    assert_eq!(memberships[0].get("count"), Some(&SqlValue::Integer(0)));
+
+    host.exec("UPDATE issue SET closed = 1 WHERE id = 'i1'");
+    let next = host.pull("c1", first["cookie"].clone(), None);
+    assert_eq!(next["rowsPatch"], json!([]));
+    assert_eq!(
+        next["permissionResults"],
+        json!({ "open": false, "closed": false, "missing": false })
+    );
+}
+
+#[test]
 fn negotiated_pull_isolates_corrupt_queries_and_recovers_after_repair() {
     let mut db = TestDb::memory();
     db.exec(

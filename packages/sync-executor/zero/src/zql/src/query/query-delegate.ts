@@ -16,7 +16,11 @@ import type {TTL} from './ttl.ts';
 import type {TypedView} from './typed-view.ts';
 
 export type CommitListener = () => void;
-export type GotCallback = (got: boolean, error?: ErroredQuery) => void;
+export type GotCallback = (
+  got: boolean,
+  error?: ErroredQuery,
+  allowed?: boolean,
+) => void;
 
 export interface NewQueryDelegate {
   newQuery<

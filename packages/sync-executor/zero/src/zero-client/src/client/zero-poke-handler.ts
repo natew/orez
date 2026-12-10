@@ -267,7 +267,11 @@ export function mergePokes(
       if (pokePart.gotQueriesPatch) {
         for (const op of pokePart.gotQueriesPatch) {
           mergedPatch.push(
-            queryPatchOpToReplicachePatchOp(op, toGotQueriesKey),
+            queryPatchOpToReplicachePatchOp(
+              op,
+              toGotQueriesKey,
+              op.op === 'put' ? op.allowed : undefined,
+            ),
           );
         }
       }
@@ -311,6 +315,7 @@ export function mergePokes(
 function queryPatchOpToReplicachePatchOp(
   op: QueriesPatchOp,
   toKey: (hash: string) => string,
+  allowed?: boolean,
 ): PatchOperation {
   switch (op.op) {
     case 'clear':
@@ -324,7 +329,7 @@ function queryPatchOpToReplicachePatchOp(
       return {
         op: 'put',
         key: toKey(op.hash),
-        value: null,
+        value: allowed ?? null,
       };
     default:
       unreachable(op);

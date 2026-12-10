@@ -36,51 +36,59 @@ export function createPermissions<Schema extends ZeroSchema>({
 }) {
   type PermissionsWhere<Table extends TableName = TableName> = Where<Table>
 
-  function buildPermissionQuery<PermissionWhere extends PermissionsWhere>(
+  function buildPermissionQuery(
     authData: AuthData | null,
     eb: ExpressionBuilder<any, any>,
-    permissionWhere: PermissionWhere,
-    // TODO until i can get a working PickPrimaryKeys<'message'>
-    objOrId: Record<string, any> | string,
-    tableNameOverride?: TableName
+    permissionWhere: PermissionsWhere,
+    objOrId: unknown,
+    tableName: TableName
   ) {
+    const key = recordKeyCondition(eb, tableName, objOrId)
     if (
       authData?.role === 'admin' &&
       (adminRoleMode === 'all' || adminRoleMode === 'queries')
     ) {
-      return eb.cmpLit(true, '=', true)
+      return key
     }
 
-    return buildPermissionCondition(
-      authData,
-      eb,
-      permissionWhere,
-      objOrId,
-      tableNameOverride
-    )
+    const permission = evaluatePermission(eb, authData, permissionWhere, tableName)
+    if (permission === true) return key
+    if (permission === false) return eb.cmpLit(true, '=', false)
+    return eb.and(key, permission)
   }
 
-  function buildPermissionCondition(
-    authData: AuthData | null,
+  function recordKeyCondition(
     eb: ExpressionBuilder<any, any>,
-    permissionWhere: PermissionsWhere,
-    objOrId: Record<string, any> | string,
-    tableNameOverride?: TableName
+    tableName: TableName,
+    objOrId: unknown
   ) {
-    const tableName = tableNameOverride || getWhereTableName(permissionWhere)
-
-    if (!tableName) {
-      throw new Error(`Must use PermissionWhere for buildPermissionQuery`)
+    const primaryKeys = schema.tables[tableName].primaryKey
+    const predicates: Condition[] = []
+    for (const key of primaryKeys) {
+      const value =
+        typeof objOrId === 'string' && primaryKeys.length === 1
+          ? objOrId
+          : objOrId && typeof objOrId === 'object' && Object.hasOwn(objOrId, key)
+            ? (objOrId as Record<string, unknown>)[key]
+            : undefined
+      if (
+        typeof value !== 'string' &&
+        typeof value !== 'boolean' &&
+        !(typeof value === 'number' && Number.isFinite(value))
+      ) {
+        return eb.cmpLit(true, '=', false)
+      }
+      predicates.push(eb.cmp(key as any, value))
     }
+    return eb.and(...predicates)
+  }
 
-    const tableSchema = schema.tables[tableName]
-
-    if (!tableSchema) {
-      throw new Error(`No schema?`)
-    }
-
-    const primaryKeys = tableSchema.primaryKey
-
+  function evaluatePermission(
+    eb: ExpressionBuilder<any, any>,
+    authData: AuthData | null,
+    permissionWhere: PermissionsWhere,
+    tableName: TableName
+  ) {
     let permissionReturn: Condition | boolean
     try {
       permissionReturn = permissionWhere(eb, authData)
@@ -93,29 +101,14 @@ export function createPermissions<Schema extends ZeroSchema>({
       ) {
         console.warn(`[permission] ${tableName} threw:`, err)
       }
-      return eb.cmpLit(true, '=', false)
+      return false
     }
 
     if (permissionReturn == null) {
       throw new Error(`No permission defined for ${tableName}`)
     }
 
-    if (permissionReturn === true) {
-      return eb.cmpLit(true, '=', true)
-    }
-
-    if (permissionReturn === false) {
-      return eb.cmpLit(true, '=', false)
-    }
-
-    const primaryKeyWheres: Condition[] = []
-
-    for (const key of primaryKeys) {
-      const value = typeof objOrId === 'string' ? objOrId : objOrId[key]
-      primaryKeyWheres.push(eb.cmp(key as any, value))
-    }
-
-    return eb.and(permissionReturn, ...primaryKeyWheres)
+    return permissionReturn
   }
 
   // bound to the transaction that will call it, never read from ambient state.
@@ -154,7 +147,10 @@ export function createPermissions<Schema extends ZeroSchema>({
     try {
       query = queryBase
         .where((eb) => {
-          return buildPermissionCondition(authData, eb, where, obj, tableName)
+          const permission = evaluatePermission(eb, authData, where, tableName)
+          return typeof permission === 'boolean'
+            ? eb.cmpLit(true, '=', permission)
+            : eb.and(permission, recordKeyCondition(eb, tableName, obj))
         })
         .one()
 

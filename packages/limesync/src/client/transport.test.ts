@@ -4,6 +4,7 @@ import {
 } from 'orez-sync-executor/zero/http-transport'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 
+import { asQueryInternals } from '../zero/bindings.js'
 import { Zero, defineMutator, defineMutators } from '../zero/zero.js'
 import { createEncryptedColumnCodec } from './encrypted-column-codec.js'
 import { zeroHttpFixtureMutators, zeroHttpFixtureSchema } from './fixture-schema.js'
@@ -89,6 +90,41 @@ afterEach(async () => {
 })
 
 describe('Orez HTTP transport', () => {
+  test('materializes and rechecks permission results without receiving rows', async () => {
+    let allowed = true
+    let permissionHash: string
+    let version: number
+    const transport = install(
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const { body } = recordRequest(input, init)
+        const put = body.queries?.patch.find((op: any) => op.name === 'permission.user')
+        if (put) {
+          permissionHash = put.hash
+          version = body.queries.version
+        }
+        if (!permissionHash) return jsonResponse({ cookie: null, unchanged: true })
+        return jsonResponse({
+          cookie: allowed ? 1 : 2,
+          rowsPatch: [],
+          lastMutationIDChanges: {},
+          gotQueries: { version, patch: [{ op: 'put', hash: permissionHash }] },
+          permissionResults: { [permissionHash]: allowed },
+        })
+      })
+    )
+    const zero = createZero()
+    const permission = asQueryInternals(zero.query.user.one()).nameAndArgs(
+      'permission.user',
+      [{ objOrId: 'u1', _result: 'boolean' }]
+    )
+    const view = zero.materialize(permission)
+    expect(await waitForComplete(view)).toBe(true)
+    allowed = false
+    await transport.pull()
+    await eventually(() => expect(view.data).toBe(false))
+    view.destroy()
+  })
+
   test('reports a query that becomes corrupt after it was complete', async () => {
     let corrupt = false
     let hash = ''

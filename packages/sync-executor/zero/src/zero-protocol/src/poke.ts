@@ -1,6 +1,6 @@
 import * as v from '../../shared/src/valita.ts';
 import {mutationsPatchSchema} from './mutations-patch.ts';
-import {queriesPatchSchema} from './queries-patch.ts';
+import {gotQueriesPatchSchema, queriesPatchSchema} from './queries-patch.ts';
 import {rowsPatchSchema} from './row-patch.ts';
 import {nullableVersionSchema, versionSchema} from './version.ts';
 
@@ -56,7 +56,7 @@ export const pokePartBodySchema = v.object({
   desiredQueriesPatches: v.record(queriesPatchSchema).optional(),
   // Patches to the set of queries for which entities are sync'd in
   // rowsPatch.
-  gotQueriesPatch: queriesPatchSchema.optional(),
+  gotQueriesPatch: gotQueriesPatchSchema.optional(),
   // Patches to the rows set.
   rowsPatch: rowsPatchSchema.optional(),
   // Mutation results patch

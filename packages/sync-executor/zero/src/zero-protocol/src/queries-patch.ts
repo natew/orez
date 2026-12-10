@@ -27,9 +27,15 @@ const clearOpSchema = v.object({
 });
 
 const patchOpSchema = v.union(putOpSchema, delOpSchema, clearOpSchema);
+const gotPatchOpSchema = v.union(
+  putOpSchema.extend({allowed: v.boolean().optional()}),
+  delOpSchema,
+  clearOpSchema,
+);
 const upPatchOpSchema = v.union(upPutOpSchema, delOpSchema, clearOpSchema);
 
 export const queriesPatchSchema = v.array(patchOpSchema);
+export const gotQueriesPatchSchema = v.array(gotPatchOpSchema);
 export const upQueriesPatchSchema = v.array(upPatchOpSchema);
 
 export type QueriesPutOp = v.Infer<typeof putOpSchema>;

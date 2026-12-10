@@ -346,13 +346,17 @@ pub fn handle_query_pull(
     } else {
         scan_changed(db, tables, cookie.unwrap())?
     };
+    let desired_set = desired_hashes(db, group, client_id)?
+        .into_iter()
+        .collect::<BTreeSet<_>>();
     let rehydrate = applied_queries.as_ref().cloned().unwrap_or_default();
-    let (mut rows_patch, emitted, errors) = recompute_group_with_rehydrate(
+    let (mut rows_patch, emitted, errors, permissions) = recompute_group_with_rehydrate(
         db,
         tables,
         group,
         &changed,
         RecomputeOptions {
+            desired: &desired_set,
             rehydrate: &rehydrate,
             rehydrate_all: full_response,
             version: current,
@@ -385,16 +389,14 @@ pub fn handle_query_pull(
     // gotQueries: acknowledge the client's currently-desired queries at its
     // query-state version. built AFTER the recompute, in the same transaction,
     // so the ack never precedes the row effects (invariant 13).
-    let desired_hashes = desired_hashes(db, group, client_id)?;
-    let desired_set = desired_hashes.iter().cloned().collect::<BTreeSet<_>>();
     let mut got_patch = Vec::new();
     for hash in invalidated_hashes.union(&prior_hashes) {
         if !desired_set.contains(hash) {
             got_patch.push(json!({ "op": "del", "hash": hash }));
         }
     }
-    for hash in desired_hashes {
-        if !errors.contains_key(&hash) {
+    for hash in &desired_set {
+        if !errors.contains_key(hash) {
             got_patch.push(json!({ "op": "put", "hash": hash }));
         }
     }
@@ -418,6 +420,9 @@ pub fn handle_query_pull(
     });
     if !deleted_client_ids.is_empty() {
         response["deletedClientIDs"] = json!(deleted_client_ids);
+    }
+    if !permissions.is_empty() {
+        response["permissionResults"] = json!(permissions);
     }
     if isolate_errors {
         let query_errors: Vec<Value> = errors

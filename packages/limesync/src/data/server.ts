@@ -526,17 +526,23 @@ function resolveServerQuery({
 }) {
   if (name.startsWith('permission.')) {
     const table = name.slice('permission.'.length)
-    const { objOrId } = args as { objOrId: string | Record<string, unknown> }
+    const objOrId = (args as { objOrId?: unknown } | null)?.objOrId
     const permission = getMutationsPermissions(table)
     if (!permission)
       throw new Error(`[permission] no permission defined for table: ${table}`)
     setEvaluatingPermission(true)
     try {
-      return (getZQL() as any)[table]
+      const query = (getZQL() as any)[table]
         .where((eb: any) =>
           permissions.buildPermissionQuery(authData, eb, permission, objOrId, table)
         )
         .one()
+      // an unmodified zero server interprets this as a zero-row query.
+      Object.assign(asQueryInternals(query).ast, {
+        alias: '__orez_permission_result',
+        limit: 0,
+      })
+      return query
     } finally {
       setEvaluatingPermission(false)
     }

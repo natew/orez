@@ -62,7 +62,7 @@ export class QueryManager {
   readonly #send: (change: ChangeDesiredQueriesMessage) => void;
   readonly #onFatalError: (error: ZeroError) => void;
   readonly #queries: Map<QueryHash, Entry> = new Map();
-  readonly #gotQueries: Set<string> = new Set();
+  readonly #gotQueries = new Map<string, boolean | undefined>();
   // Whether `#gotQueries` can be trusted. The persisted set loaded from
   // IndexedDB may be stale (a query 'got' in a previous session can be evicted
   // server-side); see `markGotQueriesAuthoritative`.
@@ -113,7 +113,11 @@ export class QueryManager {
           const queryHash = diffOp.key.substring(GOT_QUERIES_KEY_PREFIX.length);
           switch (diffOp.op) {
             case 'add':
-              this.#gotQueries.add(queryHash);
+            case 'change':
+              this.#gotQueries.set(
+                queryHash,
+                typeof diffOp.newValue === 'boolean' ? diffOp.newValue : undefined,
+              );
               if (this.#gotQueriesAuthoritative) {
                 this.#fireGotCallbacks(queryHash, true);
               }
@@ -131,7 +135,7 @@ export class QueryManager {
   #fireGotCallbacks(queryHash: string, got: boolean) {
     const gotCallbacks = this.#queries.get(queryHash)?.gotCallbacks ?? [];
     for (const gotCallback of gotCallbacks) {
-      gotCallback(got);
+      gotCallback(got, undefined, got ? this.#gotQueries.get(queryHash) : undefined);
     }
   }
 
@@ -346,9 +350,8 @@ export class QueryManager {
     }
 
     if (gotCallback) {
-      gotCallback(
-        this.#gotQueriesAuthoritative && this.#gotQueries.has(queryId),
-      );
+      const got = this.#gotQueriesAuthoritative && this.#gotQueries.has(queryId);
+      gotCallback(got, undefined, got ? this.#gotQueries.get(queryId) : undefined);
     }
 
     let removed = false;

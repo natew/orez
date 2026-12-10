@@ -1780,6 +1780,7 @@ pub fn recompute_group(
             version: 0,
             floor: i64::MAX,
             isolate_errors: false,
+            desired: &BTreeSet::new(),
         },
     )?
     .0)
@@ -1791,6 +1792,7 @@ pub(crate) type MembershipDiff = (
     Vec<Value>,
     BTreeSet<(String, String)>,
     BTreeMap<String, String>,
+    BTreeMap<String, bool>,
 );
 
 // a query's member rows, refusing any row holding a stored value the client
@@ -1868,6 +1870,7 @@ fn live_zero_row(tables: &Tables, table: &str, row: &Row) -> Result<Value, Engin
 }
 
 pub(crate) struct RecomputeOptions<'a> {
+    pub desired: &'a BTreeSet<String>,
     pub rehydrate: &'a BTreeSet<String>,
     pub rehydrate_all: bool,
     pub version: i64,
@@ -1945,6 +1948,7 @@ pub(crate) fn recompute_group_with_rehydrate(
     options: RecomputeOptions<'_>,
 ) -> Result<MembershipDiff, EngineError> {
     let RecomputeOptions {
+        desired,
         rehydrate,
         rehydrate_all,
         version,
@@ -1974,7 +1978,8 @@ pub(crate) fn recompute_group_with_rehydrate(
     let narrow_candidates: Vec<_> = queries
         .iter()
         .filter(|q| {
-            computed.contains(&q.hash)
+            !q.ast.is_permission_result()
+                && computed.contains(&q.hash)
                 && !(rehydrate_all || rehydrate.contains(&q.hash))
                 && q.deps
                     .iter()
@@ -1997,12 +2002,19 @@ pub(crate) fn recompute_group_with_rehydrate(
     let mut departures: Vec<(String, String, String)> = Vec::new();
     let mut errors: BTreeMap<String, String> = BTreeMap::new();
     let mut failed_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut permissions = BTreeMap::new();
 
     for q in &queries {
+        let permission = q.ast.is_permission_result();
         let rehydrate_query = rehydrate_all
             || rehydrate.contains(&q.hash)
             || (isolate_errors && !computed.contains(&q.hash));
-        if computed.contains(&q.hash) && !rehydrate_query && !relevant.contains(&q.hash) {
+        let was_computed = computed.contains(&q.hash);
+        if was_computed
+            && !rehydrate_query
+            && !relevant.contains(&q.hash)
+            && !(permission && desired.contains(&q.hash))
+        {
             continue;
         }
         let Some(spec) = tables.get(&q.root_table) else {
@@ -2022,8 +2034,28 @@ pub(crate) fn recompute_group_with_rehydrate(
         // treat every member uniformly regardless of which table it came from.
         let mut live: BTreeSet<(String, String)> = BTreeSet::new();
         let mut query_values: BTreeMap<(String, String), Row> = BTreeMap::new();
-        let durable = read_query_row_keys(db, group, &q.hash)?;
+        let durable = if permission && was_computed {
+            BTreeSet::new()
+        } else {
+            read_query_row_keys(db, group, &q.hash)?
+        };
         let result = (|| -> Result<(), EngineError> {
+            if permission {
+                if desired.contains(&q.hash) {
+                    let mut existence = ast.clone();
+                    existence.limit = Some(1);
+                    let compiled = compile(&existence, tables)?;
+                    let row = db.query(
+                        &format!("SELECT EXISTS({}) AS allowed", compiled.sql),
+                        &compiled.params,
+                    )?;
+                    let allowed = row.first().and_then(|row| row.get("allowed"))
+                        == Some(&SqlValue::Integer(1));
+                    permissions.insert(q.hash.clone(), allowed);
+                }
+                return Ok(());
+            }
+
             let pooled = if computed.contains(&q.hash) && !rehydrate_query {
                 pooled_root_rows(db, tables, spec, ast, &durable, &touched, isolate_errors)?
             } else {
@@ -2272,7 +2304,7 @@ pub(crate) fn recompute_group_with_rehydrate(
     }
 
     emitted.extend(failed_keys);
-    Ok((patch, emitted, errors))
+    Ok((patch, emitted, errors, permissions))
 }
 
 // membership transitions the group recorded after `cookie`, for a client whose

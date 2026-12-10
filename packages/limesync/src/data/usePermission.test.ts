@@ -1,13 +1,13 @@
 import { describe, expect, test } from 'vitest'
 
-import { boolean, createBuilder, string, table } from '../zero/zero.js'
+import { createSchema, string, table } from '../zero/zero.js'
 import {
   getAllMutationsPermissions,
   getMutationsPermissions,
   setMutationsPermissions,
 } from './modelRegistry.js'
 import { registerQuery, getQueryName } from './queryRegistry.js'
-import { setEnvironment, setSchema } from './state.js'
+import { createSyncQueries } from './server.js'
 
 describe('usePermission _uid query identity', () => {
   // the core bug: zero-cache deduplicates custom queries by name+args.
@@ -19,35 +19,42 @@ describe('usePermission _uid query identity', () => {
   // each user gets a unique query identity. the _uid is ignored by both the
   // client-side and server-side permission evaluation (they only read objOrId).
 
-  test('permission check fn ignores extra _uid in args', () => {
-    // setup minimal state for permission check
-    const testTable = table('testEntity')
-      .columns({
-        id: string(),
-        ownerId: string(),
-        active: boolean(),
-      })
+  test('server checks the requested key even when the rule allows unconditionally', () => {
+    const record = table('record')
+      .columns({ id: string(), secret: string() })
       .primaryKey('id')
-
-    const schema = { tables: { testEntity: testTable }, version: 1 } as any
-    setSchema(schema, createBuilder(schema) as any)
-    setEnvironment('client')
-
-    // simulate what createPermissionCheckFn does:
-    // it reads args.objOrId and ignores anything else
-    const fn = (args: { objOrId: string | Record<string, any>; _uid?: string }) => {
-      // this mirrors the real fn - only objOrId is used
-      return { objOrId: args.objOrId }
+    const schema = createSchema({ tables: [record], relationships: [] })
+    setMutationsPermissions('record', () => true)
+    const queries = createSyncQueries({ schema }) as any
+    const resolve = (args: unknown, ctx?: unknown) =>
+      queries.permission.record.fn({ args, ctx }).ast
+    const requestedKey = {
+      type: 'simple',
+      op: '=',
+      left: { type: 'column', name: 'id' },
+      right: { type: 'literal', value: 'requested' },
     }
 
-    const result1 = fn({ objOrId: 'test-id', _uid: 'user-A' })
-    const result2 = fn({ objOrId: 'test-id', _uid: 'user-B' })
-    const result3 = fn({ objOrId: 'test-id' })
-
-    // all return the same objOrId regardless of _uid
-    expect(result1.objOrId).toBe('test-id')
-    expect(result2.objOrId).toBe('test-id')
-    expect(result3.objOrId).toBe('test-id')
+    expect(resolve({ objOrId: 'requested', _uid: 'ignored' })).toMatchObject({
+      alias: '__orez_permission_result',
+      limit: 0,
+      where: requestedKey,
+    })
+    expect(
+      resolve(
+        { objOrId: { id: 'requested' } },
+        {
+          userID: 'admin',
+          authData: { id: 'admin', role: 'admin' },
+        }
+      ).where
+    ).toEqual(requestedKey)
+    expect(resolve({ objOrId: {} }).where).toEqual({
+      type: 'simple',
+      op: '=',
+      left: { type: 'literal', value: true },
+      right: { type: 'literal', value: false },
+    })
   })
 
   test('different _uid values produce different serialized args', () => {
