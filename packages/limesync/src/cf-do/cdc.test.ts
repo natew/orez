@@ -202,7 +202,7 @@ describe('TransactionalCdc', () => {
     ])
   })
 
-  it('rebuilds staging triggers from an older version before any write reaches them', () => {
+  it('rebuilds staging triggers from an older version when the owner asks, not on load', () => {
     const { sql } = createSqliteStorage()
     sql.exec('CREATE TABLE item (id INTEGER PRIMARY KEY, body TEXT)')
     sql.exec('CREATE TABLE other (id INTEGER PRIMARY KEY, body TEXT)')
@@ -229,6 +229,13 @@ describe('TransactionalCdc', () => {
     sql.exec('UPDATE _orez_cdc_tables SET schema_version = 3')
 
     const cdc = new TransactionalCdc(sql)
+    // loading capture state writes nothing; the owner rebuilds before a write
+    expect(cdc.triggersStale).toBe(true)
+    expect(
+      sql.exec("SELECT name FROM sqlite_master WHERE name = '_orez_cdc_buffer'").toArray()
+    ).toEqual([{ name: '_orez_cdc_buffer' }])
+    cdc.upgradeTriggers()
+    expect(cdc.triggersStale).toBe(false)
     cdc.setTransaction('')
     // no ensure for `other`: a write that reaches it only as a side effect
     sql.exec("INSERT INTO other VALUES (1, 'side effect')")

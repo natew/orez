@@ -1006,6 +1006,11 @@ export class ZeroDO extends DurableObject {
         throw new Error(
           'application SQLite recovery failed; administrative inspection required'
         )
+      // a wake that only reads never pays for rebuilding an older version's
+      // triggers; the first write rebuilds them in its own storage transaction.
+      // capture state is built after this wrapper, so it can still be unset.
+      if (mutation && !this.restoringForeignKeys && this.cdc?.triggersStale)
+        this.atomicallySync(() => this.cdc.upgradeTriggers())
       if (
         mutation &&
         !this.writeBudgetDisabled &&
@@ -1092,8 +1097,6 @@ export class ZeroDO extends DurableObject {
         }
       }
       if (!this.recoveryFailure) {
-        // a recovered schema rollback can bring back an older version's triggers
-        this.atomicallySync(() => this.cdc.upgradeTriggers())
         this.dropZeroHttpJournalResidue()
         this.dropBackupSnapshotTables()
         this.atomicallySync(() => this.numberGuards?.reconcile())

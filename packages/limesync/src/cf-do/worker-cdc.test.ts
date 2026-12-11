@@ -618,6 +618,86 @@ describe('ZeroDO transactional CDC integration', () => {
     expect(sql.exec('PRAGMA foreign_keys').one()).toEqual({ foreign_keys: 1 })
   })
 
+  it('wakes without writing and rebuilds older triggers before the first captured write', async () => {
+    const { sql, nativeDb, zero } = await createWorkerCore()
+    sql.exec('CREATE TABLE item (id TEXT PRIMARY KEY, body TEXT)')
+    const registration = await zero.applicationSqlSession('stale-trigger-registration')
+    await registration.begin()
+    await registration.registerTables([{ table: 'item', publicTable: 'public.item' }])
+    await registration.commit()
+    // a version 3 namespace: its triggers staged every change in a buffer table
+    sql.exec(
+      'CREATE TABLE _orez_cdc_buffer (seq INTEGER PRIMARY KEY, table_name TEXT NOT NULL, ' +
+        'op TEXT NOT NULL, row_json TEXT, old_json TEXT, new_rowid TEXT, old_rowid TEXT)'
+    )
+    const [trigger] = sql
+      .exec("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '%_insert'")
+      .toArray()
+    sql.exec(`DROP TRIGGER "${String(trigger!.name)}"`)
+    sql.exec(
+      `CREATE TRIGGER "${String(trigger!.name)}" AFTER INSERT ON item BEGIN ` +
+        "INSERT INTO _orez_cdc_buffer (table_name, op) VALUES ('public.item', 'INSERT'); END"
+    )
+    sql.exec('UPDATE _orez_cdc_tables SET schema_version = 3')
+
+    const { ZeroDO } = await import('./worker.js')
+    let boot: Promise<void> | undefined
+    const transaction = <T>(work: () => T): T => {
+      nativeDb.exec('BEGIN')
+      try {
+        const value = work()
+        nativeDb.exec('COMMIT')
+        return value
+      } catch (error) {
+        nativeDb.exec('ROLLBACK')
+        throw error
+      }
+    }
+    const schemaRows = () =>
+      sql.exec('SELECT type, name, sql FROM sqlite_master ORDER BY name').toArray()
+    const before = schemaRows()
+    const changesBefore = Number(sql.exec('SELECT total_changes() AS c').one()!.c)
+    const woken = new ZeroDO(
+      {
+        id: { name: 'ns:stale-trigger', toString: () => 'stale-trigger-object-id' },
+        storage: {
+          sql,
+          get: async () => undefined,
+          transaction: async <T>(work: () => T) => transaction(work),
+          transactionSync: transaction,
+        },
+        blockConcurrencyWhile(work: () => Promise<void>) {
+          boot = work()
+        },
+      } as any,
+      {} as any
+    ) as any
+    await expect(boot).resolves.toBeUndefined()
+    expect(schemaRows()).toEqual(before)
+    expect(Number(sql.exec('SELECT total_changes() AS c').one()!.c)).toBe(changesBefore)
+
+    const session = await woken.applicationSqlSession('stale-trigger-write')
+    await session.begin()
+    await session.exec("INSERT INTO item VALUES ('i1', 'first write')")
+    await session.commit()
+
+    expect(
+      sql.exec("SELECT name FROM sqlite_master WHERE name = '_orez_cdc_buffer'").toArray()
+    ).toEqual([])
+    expect(sql.exec('SELECT DISTINCT schema_version FROM _orez_cdc_tables').toArray()).toEqual([
+      { schema_version: 4 },
+    ])
+    expect(
+      sql.exec('SELECT table_name, op, row_data FROM _zero_changes').toArray()
+    ).toEqual([
+      {
+        table_name: 'public.item',
+        op: 'INSERT',
+        row_data: JSON.stringify({ id: 'i1', body: 'first write' }),
+      },
+    ])
+  })
+
   it('recovers an interrupted application session before restoring a sticky write trip', async () => {
     const { sql, nativeDb, zero } = await createWorkerCore()
     sql.exec('CREATE TABLE private_note (id TEXT PRIMARY KEY, body TEXT)')

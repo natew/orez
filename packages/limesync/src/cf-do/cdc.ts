@@ -708,6 +708,7 @@ export class TransactionalCdc {
   #drained = 0
   #undrained = 0
   #pendingReady = false
+  #triggersStale = false
 
   constructor(private readonly sql: DurableSqlStorage) {
     // the capture tables include the pending journal, so without them no
@@ -717,7 +718,7 @@ export class TransactionalCdc {
     this.#registrations = this.loadRegistrations()
     this.#active = this.#registrations.size > 0
     this.loadDrainMark(captured)
-    this.upgradeTriggers()
+    this.#triggersStale = this.hasStaleTriggers()
   }
 
   private loadDrainMark(pendingExists = this.tableExists(PENDING_CHANGES_TABLE)): void {
@@ -736,11 +737,37 @@ export class TransactionalCdc {
   }
 
   /**
-   * Rebuild triggers an older version generated before any statement runs, so
-   * no write can reach the retired staging table, then drop it. Runs again
-   * after boot recovery, whose schema rollback can restore older triggers.
+   * Whether a registration still carries an older version's triggers. The
+   * owner upgrades before the first write statement rather than on wake, so an
+   * object that is only read never pays the rebuild.
+   */
+  get triggersStale(): boolean {
+    return this.#triggersStale
+  }
+
+  private hasStaleTriggers(): boolean {
+    for (const registration of this.#registrations.values()) {
+      if (registration.version !== CDC_SCHEMA_VERSION) return true
+    }
+    return false
+  }
+
+  /**
+   * Rebuild triggers an older version generated, so no write can reach the
+   * retired staging table, then drop it. Clears the stale mark first because
+   * the rebuild's own statements pass through the owner's write path.
    */
   upgradeTriggers(): void {
+    this.#triggersStale = false
+    try {
+      this.rebuildStaleTriggers()
+    } catch (error) {
+      this.#triggersStale = true
+      throw error
+    }
+  }
+
+  private rebuildStaleTriggers(): void {
     let upgraded = false
     for (const [physicalTableName, registration] of [...this.#registrations]) {
       if (registration.version === CDC_SCHEMA_VERSION) continue
@@ -788,6 +815,7 @@ export class TransactionalCdc {
     const registrations = this.loadRegistrations()
     this.#registrations = registrations
     this.#active = this.#registrations.size > 0
+    this.#triggersStale = this.hasStaleTriggers()
   }
 
   private loadRegistrations(): Map<string, Registration> {
