@@ -618,7 +618,7 @@ describe('ZeroDO transactional CDC integration', () => {
     expect(sql.exec('PRAGMA foreign_keys').one()).toEqual({ foreign_keys: 1 })
   })
 
-  it('wakes without writing and rebuilds older triggers before the first captured write', async () => {
+  it('wakes without writing and rebuilds older capture state before the first captured write', async () => {
     const { sql, nativeDb, zero } = await createWorkerCore()
     sql.exec('CREATE TABLE item (id TEXT PRIMARY KEY, body TEXT)')
     const registration = await zero.applicationSqlSession('stale-trigger-registration')
@@ -641,6 +641,20 @@ describe('ZeroDO transactional CDC integration', () => {
         "INSERT INTO _orez_cdc_buffer (table_name, op) VALUES ('public.item', 'INSERT'); END"
     )
     sql.exec('UPDATE _orez_cdc_tables SET schema_version = 3')
+    const pendingSql = () =>
+      String(
+        sql
+          .exec("SELECT sql FROM sqlite_master WHERE name = '_zero_pending_changes'")
+          .toArray()[0]!.sql
+      )
+    const currentPending = pendingSql()
+    sql.exec('DROP TABLE _zero_pending_changes')
+    sql.exec(
+      currentPending.replace(
+        'id INTEGER PRIMARY KEY',
+        'id INTEGER PRIMARY KEY AUTOINCREMENT'
+      )
+    )
 
     const { ZeroDO } = await import('./worker.js')
     let boot: Promise<void> | undefined
@@ -682,6 +696,11 @@ describe('ZeroDO transactional CDC integration', () => {
     await session.begin()
     await session.exec("INSERT INTO item VALUES ('i1', 'first write')")
     await session.commit()
+    // the emptied journal hands its ids out again; the next write still drains
+    const next = await woken.applicationSqlSession('reused-pending-id')
+    await next.begin()
+    await next.exec("INSERT INTO item VALUES ('i2', 'second write')")
+    await next.commit()
 
     expect(
       sql.exec("SELECT name FROM sqlite_master WHERE name = '_orez_cdc_buffer'").toArray()
@@ -689,6 +708,12 @@ describe('ZeroDO transactional CDC integration', () => {
     expect(
       sql.exec('SELECT DISTINCT schema_version FROM _orez_cdc_tables').toArray()
     ).toEqual([{ schema_version: 4 }])
+    expect(pendingSql()).toBe(currentPending)
+    expect(
+      sql
+        .exec("SELECT name FROM sqlite_sequence WHERE name = '_zero_pending_changes'")
+        .toArray()
+    ).toEqual([])
     expect(
       sql.exec('SELECT table_name, op, row_data FROM _zero_changes').toArray()
     ).toEqual([
@@ -696,6 +721,11 @@ describe('ZeroDO transactional CDC integration', () => {
         table_name: 'public.item',
         op: 'INSERT',
         row_data: JSON.stringify({ id: 'i1', body: 'first write' }),
+      },
+      {
+        table_name: 'public.item',
+        op: 'INSERT',
+        row_data: JSON.stringify({ id: 'i2', body: 'second write' }),
       },
     ])
   })

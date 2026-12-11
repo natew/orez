@@ -1009,8 +1009,8 @@ export class ZeroDO extends DurableObject {
       // a wake that only reads never pays for rebuilding an older version's
       // triggers; the first write rebuilds them in its own storage transaction.
       // capture state is built after this wrapper, so it can still be unset.
-      if (mutation && !this.restoringForeignKeys && this.cdc?.triggersStale)
-        this.atomicallySync(() => this.cdc.upgradeTriggers())
+      if (mutation && !this.restoringForeignKeys && this.cdc?.captureStale)
+        this.atomicallySync(() => this.cdc.upgradeCapture())
       if (
         mutation &&
         !this.writeBudgetDisabled &&
@@ -4011,6 +4011,7 @@ export class ZeroDO extends DurableObject {
         `DELETE FROM _zero_pending_changes WHERE id IN (${removed.map(() => '?').join(', ')})`,
         ...removed
       )
+      this.cdc.pendingRowsDeleted()
     }
     if (kept.length > 0) {
       this.sql.exec(
@@ -4123,7 +4124,9 @@ export class ZeroDO extends DurableObject {
 
   private deletePendingTrackedChanges(transactionID: string): number {
     this.ensurePendingTrackedChangesTable()
-    return deletePendingChanges(this.sql, transactionID)
+    const deleted = deletePendingChanges(this.sql, transactionID)
+    this.cdc.pendingRowsDeleted()
+    return deleted
   }
 
   pruneChanges(options?: ChangeLogRetentionOptions): PruneChangesResult {

@@ -73,6 +73,7 @@ async function createTestZero(transaction: <T>(work: TransactionWork<T>) => Prom
     ensurePendingTable: () => ensurePendingChangesTable(storage.sql),
     finishSchemaChange() {},
     invalidateSchema() {},
+    pendingRowsDeleted() {},
     reload() {},
     setTransaction() {},
   }

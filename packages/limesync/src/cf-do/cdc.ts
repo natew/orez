@@ -625,9 +625,11 @@ export function schemaChangeTargets(sql: string): string[] {
 }
 
 export function ensurePendingChangesTable(sql: DurableSqlStorage): void {
+  // ids only order the rows of transactions still open, and every commit
+  // empties its own: AUTOINCREMENT would bill a sqlite_sequence row per change
   sql.exec(
     `CREATE TABLE IF NOT EXISTS ${PENDING_CHANGES_TABLE} (` +
-      'id INTEGER PRIMARY KEY AUTOINCREMENT, ' +
+      'id INTEGER PRIMARY KEY, ' +
       'transaction_id TEXT NOT NULL, ' +
       'physical_table_name TEXT, ' +
       'table_name TEXT NOT NULL, ' +
@@ -708,7 +710,7 @@ export class TransactionalCdc {
   #drained = 0
   #undrained = 0
   #pendingReady = false
-  #triggersStale = false
+  #captureStale = false
 
   constructor(private readonly sql: DurableSqlStorage) {
     // the capture tables include the pending journal, so without them no
@@ -718,7 +720,7 @@ export class TransactionalCdc {
     this.#registrations = this.loadRegistrations()
     this.#active = this.#registrations.size > 0
     this.loadDrainMark(captured)
-    this.#triggersStale = this.hasStaleTriggers()
+    this.#captureStale = this.hasStaleCapture()
   }
 
   private loadDrainMark(pendingExists = this.tableExists(PENDING_CHANGES_TABLE)): void {
@@ -737,34 +739,74 @@ export class TransactionalCdc {
   }
 
   /**
-   * Whether a registration still carries an older version's triggers. The
-   * owner upgrades before the first write statement rather than on wake, so an
+   * Whether a registration still carries an older version's triggers or the
+   * pending journal still has an older version's AUTOINCREMENT. The owner
+   * upgrades before the first write statement rather than on wake, so an
    * object that is only read never pays the rebuild.
    */
-  get triggersStale(): boolean {
-    return this.#triggersStale
+  get captureStale(): boolean {
+    return this.#captureStale
   }
 
-  private hasStaleTriggers(): boolean {
+  private hasStaleCapture(): boolean {
     for (const registration of this.#registrations.values()) {
       if (registration.version !== CDC_SCHEMA_VERSION) return true
     }
-    return false
+    return this.pendingAutoincrement()
+  }
+
+  private pendingAutoincrement(): boolean {
+    const [table] = this.sql
+      .exec(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+        PENDING_CHANGES_TABLE
+      )
+      .toArray()
+    return /\bAUTOINCREMENT\b/i.test(String(table?.sql ?? ''))
   }
 
   /**
-   * Rebuild triggers an older version generated, so no write can reach the
-   * retired staging table, then drop it. Clears the stale mark first because
-   * the rebuild's own statements pass through the owner's write path.
+   * Rebuild what an older version left: triggers that may reach the retired
+   * staging table, which then drops, and an empty AUTOINCREMENT pending
+   * journal. Clears the stale mark first because the rebuild's own statements
+   * pass through the owner's write path.
    */
-  upgradeTriggers(): void {
-    this.#triggersStale = false
+  upgradeCapture(): void {
+    this.#captureStale = false
     try {
       this.rebuildStaleTriggers()
+      // a journal still holding rows keeps its ids until a later upgrade
+      if (
+        this.pendingAutoincrement() &&
+        this.sql.exec(`SELECT 1 FROM ${PENDING_CHANGES_TABLE} LIMIT 1`).toArray()
+          .length === 0
+      ) {
+        this.sql.exec(`DROP TABLE ${PENDING_CHANGES_TABLE}`)
+        this.#pendingReady = false
+        this.ensurePendingTable()
+        this.#drained = 0
+      }
     } catch (error) {
-      this.#triggersStale = true
+      this.#captureStale = true
       throw error
     }
+  }
+
+  /**
+   * Pending ids are reused once the rows above them go. Lower the drain mark
+   * to the highest remaining row it covered, so the next captured row, whose
+   * id exceeds every remaining one, is still drained.
+   */
+  pendingRowsDeleted(): void {
+    if (this.#drained === 0) return
+    this.#drained = Number(
+      this.sql
+        .exec(
+          `SELECT COALESCE(MAX(id), 0) AS last FROM ${PENDING_CHANGES_TABLE} WHERE id <= ?`,
+          this.#drained
+        )
+        .toArray()[0]?.last ?? 0
+    )
   }
 
   private rebuildStaleTriggers(): void {
@@ -815,7 +857,7 @@ export class TransactionalCdc {
     const registrations = this.loadRegistrations()
     this.#registrations = registrations
     this.#active = this.#registrations.size > 0
-    this.#triggersStale = this.hasStaleTriggers()
+    this.#captureStale = this.hasStaleCapture()
   }
 
   private loadRegistrations(): Map<string, Registration> {

@@ -230,12 +230,12 @@ describe('TransactionalCdc', () => {
 
     const cdc = new TransactionalCdc(sql)
     // loading capture state writes nothing; the owner rebuilds before a write
-    expect(cdc.triggersStale).toBe(true)
+    expect(cdc.captureStale).toBe(true)
     expect(
       sql.exec("SELECT name FROM sqlite_master WHERE name = '_orez_cdc_buffer'").toArray()
     ).toEqual([{ name: '_orez_cdc_buffer' }])
-    cdc.upgradeTriggers()
-    expect(cdc.triggersStale).toBe(false)
+    cdc.upgradeCapture()
+    expect(cdc.captureStale).toBe(false)
     cdc.setTransaction('')
     // no ensure for `other`: a write that reaches it only as a side effect
     sql.exec("INSERT INTO other VALUES (1, 'side effect')")

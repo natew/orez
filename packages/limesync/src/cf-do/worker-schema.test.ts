@@ -248,7 +248,10 @@ describe('ZeroDO schema table maintenance', () => {
     const zero = Object.create(ZeroDO.prototype) as any
     zero.sql = sql
     zero.watermarks = new DurableWatermarkState(sql)
-    zero.cdc = { ensurePendingTable: () => ensurePendingChangesTable(sql) }
+    zero.cdc = {
+      ensurePendingTable: () => ensurePendingChangesTable(sql),
+      pendingRowsDeleted() {},
+    }
 
     zero.appendTrackedChange({
       tableName: 'zero_0.clients',
@@ -287,7 +290,10 @@ describe('ZeroDO schema table maintenance', () => {
     const zero = Object.create(ZeroDO.prototype) as any
     zero.sql = sql
     zero.watermarks = new DurableWatermarkState(sql)
-    zero.cdc = { ensurePendingTable: () => ensurePendingChangesTable(sql) }
+    zero.cdc = {
+      ensurePendingTable: () => ensurePendingChangesTable(sql),
+      pendingRowsDeleted() {},
+    }
 
     zero.appendTrackedChange({
       tableName: 'zero_0.clients',
@@ -313,7 +319,10 @@ describe('ZeroDO schema table maintenance', () => {
     const zero = Object.create(ZeroDO.prototype) as any
     zero.sql = sql
     zero.watermarks = new DurableWatermarkState(sql)
-    zero.cdc = { ensurePendingTable: () => ensurePendingChangesTable(sql) }
+    zero.cdc = {
+      ensurePendingTable: () => ensurePendingChangesTable(sql),
+      pendingRowsDeleted() {},
+    }
 
     for (const id of ['first', 'second', 'third']) {
       zero.appendTrackedChange({
