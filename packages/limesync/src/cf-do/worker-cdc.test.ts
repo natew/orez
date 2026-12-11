@@ -631,7 +631,9 @@ describe('ZeroDO transactional CDC integration', () => {
         'op TEXT NOT NULL, row_json TEXT, old_json TEXT, new_rowid TEXT, old_rowid TEXT)'
     )
     const [trigger] = sql
-      .exec("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '%_insert'")
+      .exec(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '%_insert'"
+      )
       .toArray()
     sql.exec(`DROP TRIGGER "${String(trigger!.name)}"`)
     sql.exec(
@@ -684,9 +686,9 @@ describe('ZeroDO transactional CDC integration', () => {
     expect(
       sql.exec("SELECT name FROM sqlite_master WHERE name = '_orez_cdc_buffer'").toArray()
     ).toEqual([])
-    expect(sql.exec('SELECT DISTINCT schema_version FROM _orez_cdc_tables').toArray()).toEqual([
-      { schema_version: 4 },
-    ])
+    expect(
+      sql.exec('SELECT DISTINCT schema_version FROM _orez_cdc_tables').toArray()
+    ).toEqual([{ schema_version: 4 }])
     expect(
       sql.exec('SELECT table_name, op, row_data FROM _zero_changes').toArray()
     ).toEqual([
