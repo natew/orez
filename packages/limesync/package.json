@@ -1,6 +1,7 @@
 {
   "name": "limesync",
   "version": "0.16.21",
+  "nativeZeroAbi": 1,
   "description": "SQLite and Rust sync engine for Zero applications",
   "type": "module",
   "sideEffects": [
