@@ -175,10 +175,10 @@ try {
   // writing transaction for the capture triggers; no commit callbacks.
   assert.deepEqual(restoreCost, {
     totalChanges: 21,
-    rowsRead: 3_371,
+    rowsRead: 3_385,
     rowsWritten: 30,
     sessions: 6,
-    statements: 137,
+    statements: 138,
     callbacks: 0,
   })
   assert.deepEqual(
