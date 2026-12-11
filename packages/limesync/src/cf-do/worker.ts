@@ -704,6 +704,7 @@ export class ZeroDO extends DurableObject {
     sqlStatements: 0,
   }
   private readonly sqlBillingSinceBoot = { rowsRead: 0, rowsWritten: 0 }
+  private zeroHttpResiduePending = false
   private readonly sqlTelemetrySampleRate: number
   private readonly workerVersion: string
   private activeAttribution: WriteAttributionCollector | null = null
@@ -1009,6 +1010,8 @@ export class ZeroDO extends DurableObject {
       // a wake that only reads never pays for rebuilding an older version's
       // triggers; the first write rebuilds them in its own storage transaction.
       // capture state is built after this wrapper, so it can still be unset.
+      if (mutation && !this.restoringForeignKeys && this.zeroHttpResiduePending)
+        this.dropPendingZeroHttpResidue()
       if (mutation && !this.restoringForeignKeys && this.cdc?.captureStale)
         this.atomicallySync(() => this.cdc.upgradeCapture())
       if (
@@ -1097,12 +1100,14 @@ export class ZeroDO extends DurableObject {
         }
       }
       if (!this.recoveryFailure) {
-        this.dropZeroHttpJournalResidue()
         this.dropBackupSnapshotTables()
         this.atomicallySync(() => this.numberGuards?.reconcile())
         // an empty configured schema has no modeled cells to guard. reconcile
         // once on wake to remove guards left by an earlier schema.
         if (schema && Object.keys(schema.tables).length === 0) this.numberGuards = null
+        // the retired journal's triggers fire only on writes and the packed
+        // ledger reads either journal shape, so the first write drops them.
+        this.zeroHttpResiduePending = true
       }
       if (!this.writeBudgetDisabled) {
         const persisted = await ctx.storage.get<number | PersistedWriteBudgetTrip>(
@@ -1140,7 +1145,7 @@ export class ZeroDO extends DurableObject {
    *    legitimately write it;
    * 3. drop both tables and the journal's rollback-capture registration.
    *
-   * Steady state costs one sqlite_master read per boot.
+   * Steady state costs one sqlite_master read on the first write after a boot.
    */
   private dropZeroHttpJournalResidue(): void {
     const residue = this.sql
@@ -1190,6 +1195,16 @@ export class ZeroDO extends DurableObject {
         ZSYNC_CHANGES_TABLE
       )
       this.cdc.reload()
+    }
+  }
+
+  private dropPendingZeroHttpResidue(): void {
+    this.zeroHttpResiduePending = false
+    try {
+      this.atomicallySync(() => this.dropZeroHttpJournalResidue())
+    } catch (error) {
+      this.zeroHttpResiduePending = true
+      throw error
     }
   }
 

@@ -618,7 +618,7 @@ describe('ZeroDO transactional CDC integration', () => {
     expect(sql.exec('PRAGMA foreign_keys').one()).toEqual({ foreign_keys: 1 })
   })
 
-  it('wakes without writing and rebuilds older capture state before the first captured write', async () => {
+  it('wakes without writing and rebuilds older capture state and drops zero-http residue before the first write', async () => {
     const { sql, nativeDb, zero } = await createWorkerCore()
     sql.exec('CREATE TABLE item (id TEXT PRIMARY KEY, body TEXT)')
     const registration = await zero.applicationSqlSession('stale-trigger-registration')
@@ -654,6 +654,15 @@ describe('ZeroDO transactional CDC integration', () => {
         'id INTEGER PRIMARY KEY',
         'id INTEGER PRIMARY KEY AUTOINCREMENT'
       )
+    )
+    // and the retired zero-http engine's journal, still fed by a write trigger
+    sql.exec(
+      'CREATE TABLE _zsync_changes (watermark INTEGER PRIMARY KEY AUTOINCREMENT, "tableName" TEXT)'
+    )
+    sql.exec('INSERT INTO _zsync_changes (watermark, "tableName") VALUES (7, \'item\')')
+    sql.exec(
+      'CREATE TRIGGER _zsync_tr_item_i AFTER INSERT ON item BEGIN ' +
+        'INSERT INTO _zsync_changes ("tableName") VALUES (\'item\'); END'
     )
 
     const { ZeroDO } = await import('./worker.js')
@@ -705,6 +714,10 @@ describe('ZeroDO transactional CDC integration', () => {
     expect(
       sql.exec("SELECT name FROM sqlite_master WHERE name = '_orez_cdc_buffer'").toArray()
     ).toEqual([])
+    expect(
+      sql.exec("SELECT name FROM sqlite_master WHERE name GLOB '_zsync_*'").toArray()
+    ).toEqual([{ name: '_zsync_watermark' }])
+    expect(sql.exec('SELECT high FROM _zsync_watermark').toArray()).toEqual([{ high: 7 }])
     expect(
       sql.exec('SELECT DISTINCT schema_version FROM _orez_cdc_tables').toArray()
     ).toEqual([{ schema_version: 4 }])
