@@ -618,7 +618,7 @@ describe('ZeroDO transactional CDC integration', () => {
     expect(sql.exec('PRAGMA foreign_keys').one()).toEqual({ foreign_keys: 1 })
   })
 
-  it('wakes without writing and rebuilds older capture state and drops zero-http residue before the first write', async () => {
+  it('wakes without writing and rebuilds older capture state, number guards and zero-http residue before the first write', async () => {
     const { sql, nativeDb, zero } = await createWorkerCore()
     sql.exec('CREATE TABLE item (id TEXT PRIMARY KEY, body TEXT)')
     const registration = await zero.applicationSqlSession('stale-trigger-registration')
@@ -664,6 +664,17 @@ describe('ZeroDO transactional CDC integration', () => {
       'CREATE TRIGGER _zsync_tr_item_i AFTER INSERT ON item BEGIN ' +
         'INSERT INTO _zsync_changes ("tableName") VALUES (\'item\'); END'
     )
+    // and a number guard an earlier schema left, which the configured schema replaces
+    sql.exec(
+      'CREATE TRIGGER _orez_number_guard_retired_v4_insert AFTER INSERT ON item BEGIN SELECT 1; END'
+    )
+    const guards = () =>
+      sql
+        .exec(
+          "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name GLOB '_orez_number_guard_*' ORDER BY name"
+        )
+        .toArray()
+        .map((row) => String(row.name))
 
     const { ZeroDO } = await import('./worker.js')
     let boot: Promise<void> | undefined
@@ -695,7 +706,16 @@ describe('ZeroDO transactional CDC integration', () => {
           boot = work()
         },
       } as any,
-      {} as any
+      {} as any,
+      {
+        tables: {
+          item: {
+            name: 'item',
+            columns: { id: { type: 'string' }, body: { type: 'string' } },
+            primaryKey: ['id'],
+          },
+        },
+      } as any
     ) as any
     await expect(boot).resolves.toBeUndefined()
     expect(schemaRows()).toEqual(before)
@@ -711,6 +731,8 @@ describe('ZeroDO transactional CDC integration', () => {
     await next.exec("INSERT INTO item VALUES ('i2', 'second write')")
     await next.commit()
 
+    expect(guards()).toHaveLength(2)
+    expect(guards()).not.toContain('_orez_number_guard_retired_v4_insert')
     expect(
       sql.exec("SELECT name FROM sqlite_master WHERE name = '_orez_cdc_buffer'").toArray()
     ).toEqual([])

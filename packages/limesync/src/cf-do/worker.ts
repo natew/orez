@@ -704,7 +704,8 @@ export class ZeroDO extends DurableObject {
     sqlStatements: 0,
   }
   private readonly sqlBillingSinceBoot = { rowsRead: 0, rowsWritten: 0 }
-  private zeroHttpResiduePending = false
+  private firstWriteMaintenancePending = false
+  private readonly emptyConfiguredSchema: boolean
   private readonly sqlTelemetrySampleRate: number
   private readonly workerVersion: string
   private activeAttribution: WriteAttributionCollector | null = null
@@ -953,6 +954,7 @@ export class ZeroDO extends DurableObject {
     this.sql = ctx.storage.sql
     this.configuredNumberGuards = !!schema
     this.numberGuards = schema ? new NumberStorageGuards(this.sql, schema) : null
+    this.emptyConfiguredSchema = !!schema && Object.keys(schema.tables).length === 0
     this.changeLogRetention = envChangeLogRetention(
       (env ?? {}) as Record<string, unknown>
     )
@@ -1010,8 +1012,8 @@ export class ZeroDO extends DurableObject {
       // a wake that only reads never pays for rebuilding an older version's
       // triggers; the first write rebuilds them in its own storage transaction.
       // capture state is built after this wrapper, so it can still be unset.
-      if (mutation && !this.restoringForeignKeys && this.zeroHttpResiduePending)
-        this.dropPendingZeroHttpResidue()
+      if (mutation && !this.restoringForeignKeys && this.firstWriteMaintenancePending)
+        this.runFirstWriteMaintenance()
       if (mutation && !this.restoringForeignKeys && this.cdc?.captureStale)
         this.atomicallySync(() => this.cdc.upgradeCapture())
       if (
@@ -1101,13 +1103,11 @@ export class ZeroDO extends DurableObject {
       }
       if (!this.recoveryFailure) {
         this.dropBackupSnapshotTables()
-        this.atomicallySync(() => this.numberGuards?.reconcile())
-        // an empty configured schema has no modeled cells to guard. reconcile
-        // once on wake to remove guards left by an earlier schema.
-        if (schema && Object.keys(schema.tables).length === 0) this.numberGuards = null
-        // the retired journal's triggers fire only on writes and the packed
-        // ledger reads either journal shape, so the first write drops them.
-        this.zeroHttpResiduePending = true
+        // guards and the retired journal are triggers, which fire only on
+        // writes, and the packed ledger reads either journal shape, so the
+        // first write reconciles them and an object woken only to read writes
+        // nothing.
+        this.firstWriteMaintenancePending = true
       }
       if (!this.writeBudgetDisabled) {
         const persisted = await ctx.storage.get<number | PersistedWriteBudgetTrip>(
@@ -1198,14 +1198,20 @@ export class ZeroDO extends DurableObject {
     }
   }
 
-  private dropPendingZeroHttpResidue(): void {
-    this.zeroHttpResiduePending = false
+  private runFirstWriteMaintenance(): void {
+    this.firstWriteMaintenancePending = false
     try {
-      this.atomicallySync(() => this.dropZeroHttpJournalResidue())
+      this.atomicallySync(() => {
+        this.dropZeroHttpJournalResidue()
+        this.numberGuards?.reconcile()
+      })
     } catch (error) {
-      this.zeroHttpResiduePending = true
+      this.firstWriteMaintenancePending = true
       throw error
     }
+    // an empty configured schema has no modeled cells to guard; the reconcile
+    // above removed any guards an earlier schema left.
+    if (this.emptyConfiguredSchema) this.numberGuards = null
   }
 
   private dropBackupSnapshotTables(id?: string): void {
@@ -3466,7 +3472,7 @@ export class ZeroDO extends DurableObject {
       return this.atomicallySync(() => {
         if (suspendGuards) this.numberGuards?.suspend()
         const result = work()
-        this.numberGuards?.reconcile()
+        if (suspendGuards) this.numberGuards?.reconcile()
         return result
       })
     } finally {
