@@ -170,17 +170,15 @@ try {
       restoreStatusBefore.requestsSinceBoot.sqlStatements,
     callbacks: restoreNotificationStatus.attempts,
   }
-  // reuse schema discovery to skip absent bookkeeping tables and non-FK tables.
-  // includes removal of two inferred capture registrations and naming each
-  // writing transaction for the capture triggers; no commit callbacks.
-  assert.deepEqual(restoreCost, {
-    totalChanges: 21,
-    rowsRead: 3_385,
-    rowsWritten: 30,
-    sessions: 6,
-    statements: 138,
-    callbacks: 0,
-  })
+  // the restore's outcome and round trips are exact. its sql cost sits under
+  // ceilings about a sixth above the measured 3,385 rows read, 138 statements
+  // and 30 rows written, so a new scan or a write per row fails while one cheap
+  // bookkeeping read does not.
+  const { rowsRead, rowsWritten, statements, ...restoreOutcome } = restoreCost
+  assert.deepEqual(restoreOutcome, { totalChanges: 21, sessions: 6, callbacks: 0 })
+  assert.ok(rowsRead <= 3_900, `restore read ${rowsRead} rows, over 3,900`)
+  assert.ok(statements <= 160, `restore ran ${statements} statements, over 160`)
+  assert.ok(rowsWritten <= 36, `restore wrote ${rowsWritten} rows, over 36`)
   assert.deepEqual(
     await fetch(`${base}/restore-observation/${restoreNamespace}`).then((response) =>
       response.json()
