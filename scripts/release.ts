@@ -927,21 +927,27 @@ if (pendingPackages.length > 0) {
         for (let index = 0; index < pendingPackages.length; index += 6) {
           await Promise.all(
             pendingPackages.slice(index, index + 6).map(async (pkg) => {
-              const child = Bun.spawn(
-                [
-                  'npm',
-                  'publish',
-                  '--ignore-scripts',
-                  '--access',
-                  'public',
-                  `--registry=${npmReleaseRegistry}`,
-                  '--tag',
-                  'canary',
-                ],
-                { cwd: pkg.cwd, stdout: 'inherit', stderr: 'inherit' }
-              )
-              if ((await child.exited) !== 0)
-                throw new Error(`Publish failed for ${pkg.name}`)
+              // sigstore's transparency log fails single provenance entries
+              // with intermittent 500s; one package must not sink the release.
+              for (let attempt = 1; ; attempt++) {
+                const child = Bun.spawn(
+                  [
+                    'npm',
+                    'publish',
+                    '--ignore-scripts',
+                    '--access',
+                    'public',
+                    `--registry=${npmReleaseRegistry}`,
+                    '--tag',
+                    'canary',
+                  ],
+                  { cwd: pkg.cwd, stdout: 'inherit', stderr: 'inherit' }
+                )
+                if ((await child.exited) === 0) return
+                if (attempt === 4) throw new Error(`Publish failed for ${pkg.name}`)
+                await Bun.sleep(attempt * 15_000)
+                if (isPublished(pkg)) return
+              }
             })
           )
         }
