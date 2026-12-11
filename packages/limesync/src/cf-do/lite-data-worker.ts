@@ -722,7 +722,7 @@ export function createOrezDataWorker<
     private readonly orezWorkerVersion: string
     private readonly orezEnv: Env
     private readonly orezExecutionContext: OrezExecutionContext
-    private readonly orezInstance: string
+    private readonly orezName: unknown
     private orezSchemaRunVersion: string | null = null
     private orezSchemaRun: Promise<unknown> | null = null
     private orezReadyVersion: string | null = null
@@ -757,16 +757,19 @@ export function createOrezDataWorker<
       this.orezWorkerVersion = env.CF_VERSION?.id ?? ''
       this.orezEnv = env
       this.orezExecutionContext = ctx
-      const instance = ctx.id.name
-      if (
-        (options.applicationPush || options.applicationSqlDidCommit) &&
-        typeof instance !== 'string'
-      ) {
+      this.orezName = ctx.id.name
+    }
+
+    // an object woken by id has no name. it still opens, so storage admin
+    // routes can read or drop it, but nothing that names its namespace runs.
+    private get orezInstance(): string {
+      if (typeof this.orezName === 'string') return this.orezName
+      if (options.applicationPush || options.applicationSqlDidCommit) {
         throw new Error(
           'application push execution and commit notifications require a named Durable Object'
         )
       }
-      this.orezInstance = instance ?? ''
+      return ''
     }
 
     protected applicationSqlDidCommit(published: boolean, changedData: boolean): void {
@@ -777,12 +780,13 @@ export function createOrezDataWorker<
       // sweep skips on, so a no-op bump costs a needless export as well.
       if (changedData) this.orezBumpBackupMarker()
       if (published && options.applicationSqlDidCommit) {
+        const instance = this.orezInstance
         const notification = Promise.resolve()
           .then(() =>
             options.applicationSqlDidCommit!({
               env: this.orezEnv,
               executionContext: this.orezExecutionContext,
-              instance: this.orezInstance,
+              instance,
             })
           )
           .catch((error) => {

@@ -396,7 +396,7 @@ describe('createOrezDataWorker', () => {
       ZERO_SQL_DO: { idFromName, get },
     }
     zero.orezExecutionContext = { waitUntil: vi.fn() }
-    zero.orezInstance = 'ns:proj-a'
+    zero.orezName = 'ns:proj-a'
     zero.orezStorage = { sql: { exec: durableSql } }
     zero.applicationSqlLocalClient = vi.fn(() => localClient)
 
@@ -501,7 +501,7 @@ describe('createOrezDataWorker', () => {
     const zero = Object.create(runtime.ZeroDO.prototype) as any
     zero.orezEnv = env
     zero.orezExecutionContext = executionContext
-    zero.orezInstance = 'ns:proj-a'
+    zero.orezName = 'ns:proj-a'
     zero.orezBumpBackupMarker = vi.fn()
 
     zero.applicationSqlDidCommit(false, true)
@@ -546,7 +546,7 @@ describe('createOrezDataWorker', () => {
         pending.push(promise)
       },
     }
-    zero.orezInstance = 'ns:proj-failure'
+    zero.orezName = 'ns:proj-failure'
     zero.orezBumpBackupMarker = vi.fn()
     const reported = vi.spyOn(console, 'error').mockImplementation(() => {})
 
@@ -1082,7 +1082,7 @@ describe('createOrezDataWorker', () => {
         },
       },
     }
-    zero.orezInstance = 'ns:proj-unsynced'
+    zero.orezName = 'ns:proj-unsynced'
     zero.applicationSqlLocalClient = () => ({})
     zero.orezRestoreInProgress = () => false
     zero.orezStateTablesExist = () => true
