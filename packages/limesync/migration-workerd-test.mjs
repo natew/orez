@@ -373,14 +373,15 @@ try {
   // compared with the old unprotected ledger: first-use CDC metadata writes,
   // plus per ledger insert the capture trigger's pending journal row in and out
   // and naming the transaction once. reading that journal back at commit and
-  // the context lookup add a few reads.
+  // the context lookup add a few reads, as does clamping the drain mark once
+  // each commit empties its pending rows.
   // the history-size comparison below forbids a ledger scan or snapshot.
   assert.deepEqual(cost, {
-    rowsRead: 511,
-    rowsWritten: 67,
+    rowsRead: 534,
+    rowsWritten: 65,
     sessions: 3,
     readSessions: 1,
-    statements: 109,
+    statements: 112,
     callbacks: 0,
   })
   // the retained ledger history must add no scan or snapshot cost.
