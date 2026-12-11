@@ -1217,7 +1217,7 @@ export class ZeroDO extends DurableObject {
   private dropBackupSnapshotTables(id?: string): void {
     this.backupMaintenance = true
     try {
-      this.ctx.storage.transactionSync(() => {
+      this.atomicallySync(() => {
         const tables = this.sql
           .exec(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB '_orez_bk_*'"
@@ -1279,7 +1279,7 @@ export class ZeroDO extends DurableObject {
       const id = crypto.randomUUID()
       this.backupMaintenance = true
       try {
-        const result = this.ctx.storage.transactionSync(() => {
+        const result = this.atomicallySync(() => {
           const excluded = new Set(options.excludedTables)
           const schema = this.sql
             .exec(
@@ -2341,12 +2341,16 @@ export class ZeroDO extends DurableObject {
     if (this.inStorageTransaction) {
       return this.withMaintenanceSql(session, work)
     }
+    const maintenancePending = this.firstWriteMaintenancePending
+    const numberGuards = this.numberGuards
     this.inStorageTransaction = true
     try {
       return await this.ctx.storage.transaction(() =>
         this.withMaintenanceSql(session, work)
       )
     } catch (error) {
+      this.firstWriteMaintenancePending = maintenancePending
+      this.numberGuards = numberGuards
       this.invalidateSchemaCaches()
       throw error
     } finally {
@@ -3433,10 +3437,14 @@ export class ZeroDO extends DurableObject {
     if (this.inStorageTransaction) {
       return work()
     }
+    const maintenancePending = this.firstWriteMaintenancePending
+    const numberGuards = this.numberGuards
     this.inStorageTransaction = true
     try {
       return this.ctx.storage.transactionSync(work)
     } catch (error) {
+      this.firstWriteMaintenancePending = maintenancePending
+      this.numberGuards = numberGuards
       this.invalidateSchemaCaches()
       throw error
     } finally {

@@ -721,6 +721,18 @@ describe('ZeroDO transactional CDC integration', () => {
     expect(schemaRows()).toEqual(before)
     expect(Number(sql.exec('SELECT total_changes() AS c').one()!.c)).toBe(changesBefore)
 
+    const rollbackFirstWrite = () => {
+      woken.sql.exec("INSERT INTO item VALUES ('aborted', 'first write')").toArray()
+      expect(guards()).toHaveLength(2)
+      throw new Error('cancel first write')
+    }
+    expect(() => woken.atomicallySync(rollbackFirstWrite)).toThrow('cancel first write')
+    expect(schemaRows()).toEqual(before)
+    await expect(woken.atomically(rollbackFirstWrite)).rejects.toThrow(
+      'cancel first write'
+    )
+    expect(schemaRows()).toEqual(before)
+
     const session = await woken.applicationSqlSession('stale-trigger-write')
     await session.begin()
     await session.exec("INSERT INTO item VALUES ('i1', 'first write')")
