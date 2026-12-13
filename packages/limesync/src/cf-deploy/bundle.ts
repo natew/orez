@@ -31,6 +31,9 @@ export interface BundleCloudflareWorkerOptions {
   writeMigrationModule: (workerDir: string) => Promise<string>
   chunkPruneSignatures?: WorkerChunkPruneSignatures
   define?: Readonly<Record<string, string>>
+  // resolved ahead of the workerd defaults, e.g. a monorepo's own source
+  // condition, so workspace packages bundle from the same source the app does.
+  conditions?: readonly string[]
 }
 
 // react's build-context marker packages, resolved for the SERVER context these
@@ -225,7 +228,7 @@ async function bundleCloudflareSplitAppWorker(
     format: 'esm',
     platform: 'neutral',
     target: 'es2022',
-    conditions: ['workerd', 'worker', 'import'],
+    conditions: [...(options.conditions ?? []), 'workerd', 'worker', 'import'],
     mainFields: ['browser', 'module', 'main'],
     external: ['cloudflare:*', './assets/*', ...NODE_EXTERNALS],
     define: {
@@ -327,7 +330,7 @@ export async function bundleCloudflareLiteDataWorker(
     format: 'esm',
     platform: 'neutral',
     target: 'es2022',
-    conditions: ['workerd', 'worker', 'import'],
+    conditions: [...(options.conditions ?? []), 'workerd', 'worker', 'import'],
     mainFields: ['browser', 'module', 'main'],
     external: ['cloudflare:*', ...NODE_EXTERNALS],
     define: {
