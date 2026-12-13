@@ -309,7 +309,6 @@ export function applyChangeInternal<M extends Mutate>(
           return setRelation(mutate, parentEntry, relationship, newEntry);
         }
       } else {
-        // Plural: binary search for position, insert or increment refCount
         const view = getChildEntryList(parentEntry, relationship);
         const {newEntry, newView} = add(
           change.node.row,
@@ -660,22 +659,14 @@ function initializeRelationshipsForNewEntryIfAny(
       const childArray: MutableMetaEntryList = track([]);
 
       for (const childNode of getChildNodes(node, relationship)) {
-        const newEntry = makeNewMetaEntry(
+        const {newEntry} = add(
           childNode.row,
+          childArray,
           childSchema,
           withIDs,
-          1,
+          true,
         );
-        const rawPos = binarySearch(
-          childArray,
-          childNode.row,
-          childSchema.compareRows,
-        );
-
-        if (rawPos >= 0) {
-          childArray[rawPos][refCountSymbol]++;
-        } else {
-          childArray.splice(~rawPos, 0, newEntry);
+        if (newEntry) {
           initializeRelationshipsForNewEntryIfAny(
             newEntry,
             childNode,
@@ -701,6 +692,16 @@ function add<M extends Mutate>(
   newEntry: MutableMetaEntry | undefined;
   newView: MutableMetaEntryList;
 } {
+  // fetch yields sorted rows, but hidden relationships can merge multiple streams.
+  if (
+    mutate &&
+    (!view.length || schema.compareRows(view[view.length - 1] as Row, row) < 0)
+  ) {
+    const newEntry = makeNewMetaEntry(row, schema, withIDs, 1);
+    const newView = view as MutableMetaEntryList;
+    newView.push(newEntry);
+    return {newEntry, newView};
+  }
   const rawPos = binarySearch(view, row, schema.compareRows);
 
   if (rawPos >= 0) {
