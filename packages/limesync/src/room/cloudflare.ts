@@ -44,6 +44,7 @@ export class OrezRoomDO {
     const pair = new WebSocketPair()
     const client = pair[0]
     const server = pair[1]
+    server.binaryType = 'arraybuffer'
     server.accept()
     const connection = this.#host.open(
       {
