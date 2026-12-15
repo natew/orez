@@ -276,7 +276,10 @@ export interface OrezResolvedDataRequest {
 
 export type OrezDataWorkerDurableObject = OrezZeroDO & {
   orezApplicationPush(input: unknown): Promise<OrezApplicationPushResponse>
-  orezApplicationSchemaStatus(version: string, callerDeployedAt?: string): OrezSchemaStatus
+  orezApplicationSchemaStatus(
+    version: string,
+    callerDeployedAt?: string
+  ): OrezSchemaStatus
   orezRunApplicationSchema(
     version: string,
     instance: string,
