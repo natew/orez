@@ -35,33 +35,37 @@ export class DurableWatermarkState {
 
   ensureTables(): void {
     if (this.tablesReady) return
-    // read first: a tripped write budget refuses even idempotent DDL, and the abort
-    // that cleared tablesReady usually left the tables in place.
+    try {
+      this.sql.exec(
+        "CREATE TABLE IF NOT EXISTS _zero_changes (watermark INTEGER PRIMARY KEY AUTOINCREMENT, table_name TEXT NOT NULL, op TEXT NOT NULL CHECK (op IN ('INSERT', 'UPDATE', 'DELETE')), row_data TEXT, old_data TEXT, created_at INTEGER NOT NULL DEFAULT (unixepoch()))"
+      )
+      this.sql.exec(
+        `CREATE TABLE IF NOT EXISTS ${quoteIdent(WATERMARK_STATE_TABLE)} (id INTEGER PRIMARY KEY CHECK (id = 1), last_value INTEGER NOT NULL DEFAULT 0)`
+      )
+      this.sql.exec(
+        `INSERT OR IGNORE INTO ${quoteIdent(WATERMARK_STATE_TABLE)} (id, last_value) VALUES (1, 0)`
+      )
+    } catch (error) {
+      // a tripped write budget refuses even idempotent DDL; reads still work when
+      // the tables already exist.
+      if (!this.tablesExist()) throw error
+    }
+    this.tablesReady = true
+  }
+
+  private tablesExist(): boolean {
     const existing = this.sql
       .exec(
         "SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name IN ('_zero_changes', ?)",
         WATERMARK_STATE_TABLE
       )
       .one()
-    if (
+    return (
       Number(existing?.count) === 2 &&
       this.sql
         .exec(`SELECT 1 FROM ${quoteIdent(WATERMARK_STATE_TABLE)} WHERE id = 1`)
-        .one()
-    ) {
-      this.tablesReady = true
-      return
-    }
-    this.sql.exec(
-      "CREATE TABLE IF NOT EXISTS _zero_changes (watermark INTEGER PRIMARY KEY AUTOINCREMENT, table_name TEXT NOT NULL, op TEXT NOT NULL CHECK (op IN ('INSERT', 'UPDATE', 'DELETE')), row_data TEXT, old_data TEXT, created_at INTEGER NOT NULL DEFAULT (unixepoch()))"
+        .one() !== undefined
     )
-    this.sql.exec(
-      `CREATE TABLE IF NOT EXISTS ${quoteIdent(WATERMARK_STATE_TABLE)} (id INTEGER PRIMARY KEY CHECK (id = 1), last_value INTEGER NOT NULL DEFAULT 0)`
-    )
-    this.sql.exec(
-      `INSERT OR IGNORE INTO ${quoteIdent(WATERMARK_STATE_TABLE)} (id, last_value) VALUES (1, 0)`
-    )
-    this.tablesReady = true
   }
 
   next(): number {
