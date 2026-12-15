@@ -1,6 +1,6 @@
 {
   "name": "@o/hooks",
-  "version": "0.16.21",
+  "version": "0.17.0",
   "sideEffects": false,
   "source": "src/index.ts",
   "type": "module",

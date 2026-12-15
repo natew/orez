@@ -41,7 +41,7 @@
     },
     "packages/better-auth-utils": {
       "name": "@o/better-auth-utils",
-      "version": "0.16.21",
+      "version": "0.17.0",
       "dependencies": {
         "@o/helpers": "workspace:*",
         "jose": "^6.0.10",
@@ -62,7 +62,7 @@
     },
     "packages/cli": {
       "name": "@o/cli",
-      "version": "0.16.21",
+      "version": "0.17.0",
       "bin": {
         "o": "./dist/cli.js",
         "tko": "./src/tko/cli.ts",
@@ -91,7 +91,7 @@
     },
     "packages/create-takeout": {
       "name": "@o/create-takeout",
-      "version": "0.16.21",
+      "version": "0.17.0",
       "bin": {
         "create-takeout": "./run.js",
       },
@@ -108,7 +108,7 @@
     },
     "packages/database": {
       "name": "@o/database",
-      "version": "0.16.21",
+      "version": "0.17.0",
       "bin": {
         "database": "./dist/takeout/cli.js",
       },
@@ -142,7 +142,7 @@
     },
     "packages/drizzle-zero-sqlite": {
       "name": "drizzle-zero-sqlite",
-      "version": "0.16.21",
+      "version": "0.17.0",
       "dependencies": {
         "limesync": "workspace:*",
       },
@@ -159,7 +159,7 @@
     },
     "packages/env": {
       "name": "@o/env",
-      "version": "0.16.21",
+      "version": "0.17.0",
       "devDependencies": {
         "@types/bun": "1.3.14",
         "oxfmt": "0.28.0",
@@ -169,7 +169,7 @@
     },
     "packages/helpers": {
       "name": "@o/helpers",
-      "version": "0.16.21",
+      "version": "0.17.0",
       "dependencies": {
         "dequal": "^2.0.3",
       },
@@ -200,7 +200,7 @@
     },
     "packages/hooks": {
       "name": "@o/hooks",
-      "version": "0.16.21",
+      "version": "0.17.0",
       "dependencies": {
         "@o/helpers": "workspace:*",
       },
@@ -219,7 +219,7 @@
     },
     "packages/limesync": {
       "name": "limesync",
-      "version": "0.16.21",
+      "version": "0.17.0",
       "bin": {
         "limesync": "dist/cli.js",
       },
@@ -256,14 +256,12 @@
         "orez-sync-native": "workspace:*",
       },
       "peerDependencies": {
-        "@o/native": "*",
         "better-auth": ">=1.6.0 <2",
         "one": "*",
         "react": "*",
         "vite": ">=5",
       },
       "optionalPeers": [
-        "@o/native",
         "better-auth",
         "one",
         "react",
@@ -272,7 +270,7 @@
     },
     "packages/native": {
       "name": "@o/native",
-      "version": "0.16.21",
+      "version": "0.17.0",
       "devDependencies": {
         "nitrogen": "0.37.1",
       },
@@ -287,7 +285,7 @@
     },
     "packages/native-hot-update": {
       "name": "@o/native-hot-update",
-      "version": "0.16.21",
+      "version": "0.17.0",
       "devDependencies": {
         "@hot-updater/react-native": "^0.25.8",
         "@tamagui/build": "2.3.1",
@@ -327,7 +325,7 @@
     },
     "packages/run": {
       "name": "@o/run",
-      "version": "0.16.21",
+      "version": "0.17.0",
       "dependencies": {
         "@lydell/node-pty": "^1.2.0-beta.3",
         "semver": "^7.7.3",
@@ -338,7 +336,7 @@
     },
     "packages/scripts": {
       "name": "@o/scripts",
-      "version": "0.16.21",
+      "version": "0.17.0",
       "dependencies": {
         "@aws-sdk/client-s3": "^3.709.0",
         "@clack/prompts": "^0.8.2",
@@ -371,7 +369,7 @@
     },
     "packages/sync-cf-host": {
       "name": "orez-sync-cf-host",
-      "version": "0.16.21",
+      "version": "0.17.0",
       "dependencies": {
         "@opentelemetry/api": "^1.9.0",
         "orez-sync-executor": "workspace:*",
@@ -393,7 +391,7 @@
     },
     "packages/sync-executor": {
       "name": "orez-sync-executor",
-      "version": "0.16.21",
+      "version": "0.17.0",
       "dependencies": {
         "@badrap/valita": "0.3.11",
         "@rocicorp/lock": "^1.0.4",
@@ -453,7 +451,7 @@
     },
     "sqlite-wasm": {
       "name": "bedrock-sqlite",
-      "version": "0.16.21",
+      "version": "0.17.0",
       "devDependencies": {
         "typescript": "^5.7.0",
         "vitest": "^3.2.7",

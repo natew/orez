@@ -1,6 +1,6 @@
 {
   "name": "@o/scripts",
-  "version": "0.16.21",
+  "version": "0.17.0",
   "type": "module",
   "main": "./src/cmd.ts",
   "sideEffects": false,

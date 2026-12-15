@@ -1,6 +1,6 @@
 {
   "name": "@o/native-hot-update",
-  "version": "0.16.21",
+  "version": "0.17.0",
   "main": "dist/cjs",
   "module": "dist/esm",
   "devDependencies": {
