@@ -78,6 +78,37 @@ function createLocalSyncNotifier(namespace: string) {
   }
 }
 
+// both the sync host and an application write can open a keyed database first.
+// include materialized aggregates, leaving change capture to each database's host.
+export function localSchemaSql(source: DatabaseSync, tables?: Set<string>): string[] {
+  const rows = source
+    .prepare(`
+    SELECT type, tbl_name, sql FROM sqlite_schema
+    WHERE (type IN ('table', 'index') OR (type = 'trigger' AND name GLOB '_orez_aggregate_*'))
+      AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
+    ORDER BY type != 'table', type, name
+  `)
+    .all()
+  const statements: string[] = []
+  const missing = new Set(tables)
+  for (const row of rows) {
+    const table = String(row.tbl_name)
+    if (tables && !tables.has(table)) continue
+    if (row.type === 'table') missing.delete(table)
+    statements.push(
+      String(row.sql).replace(
+        /^CREATE (TABLE|(?:UNIQUE )?INDEX|TRIGGER)\s+/i,
+        'CREATE $1 IF NOT EXISTS '
+      )
+    )
+  }
+  if (missing.size)
+    throw new Error(
+      `native sync schema is missing SQLite DDL for ${[...missing].join(', ')}`
+    )
+  return statements
+}
+
 function copyMissingSchema(database: DatabaseSync, sourcePath: string): void {
   const hasTables = database
     .prepare(
@@ -87,23 +118,10 @@ function copyMissingSchema(database: DatabaseSync, sourcePath: string): void {
   if (hasTables) return
   const source = new DatabaseSync(sourcePath, { readOnly: true })
   try {
-    const rows = source
-      .prepare(
-        `SELECT sql FROM sqlite_schema
-         WHERE type IN ('table', 'index') AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
-         ORDER BY type = 'index', name`
-      )
-      .all()
+    const statements = localSchemaSql(source)
     database.exec('BEGIN IMMEDIATE')
     try {
-      for (const row of rows) {
-        database.exec(
-          String(row.sql)
-            .replace(/^CREATE TABLE\s+/i, 'CREATE TABLE IF NOT EXISTS ')
-            .replace(/^CREATE UNIQUE INDEX\s+/i, 'CREATE UNIQUE INDEX IF NOT EXISTS ')
-            .replace(/^CREATE INDEX\s+/i, 'CREATE INDEX IF NOT EXISTS ')
-        )
-      }
+      for (const statement of statements) database.exec(statement)
       database.exec('COMMIT')
     } catch (error) {
       database.exec('ROLLBACK')
@@ -133,7 +151,7 @@ function sqliteBindings(params: readonly unknown[]): SQLInputValue[] {
 /**
  * one cached connection and async transaction queue per namespace. with
  * `schemaFrom`, a namespace opened with no tables first takes that namespace's
- * tables and indexes, as the local sync host does for a namespace it opens, so
+ * schema, as the local sync host does for a namespace it opens, so
  * a server write may reach a keyed namespace no client has synced yet.
  */
 export function createLocalApplicationSqlClientFactory(options: {

@@ -1,4 +1,5 @@
 import {
+  localSchemaSql,
   LOCAL_SYNC_ADMIN_TOKEN_ENV,
   LOCAL_SYNC_NOTIFY_URL_ENV,
 } from './local-application-sql.js'
@@ -81,43 +82,10 @@ export async function startLocalSyncHost(
 
   const dataDir = resolve(config.dataDir)
   const database = new DatabaseSync(resolve(dataDir, `${config.namespace}.sqlite`))
-  const initSql: string[] = []
+  let initSql: string[]
   try {
-    for (const table of Object.values(config.schema.tables)) {
-      const row = database
-        .prepare(
-          `SELECT sql FROM sqlite_schema
-           WHERE type = 'table' AND name = ? AND sql IS NOT NULL`
-        )
-        .get(table.name)
-      const sql = row && typeof row === 'object' ? Reflect.get(row, 'sql') : null
-      if (typeof sql !== 'string') {
-        throw new Error(`native sync schema is missing SQLite DDL for ${table.name}`)
-      }
-      initSql.push(sql.replace(/^CREATE TABLE\s+/i, 'CREATE TABLE IF NOT EXISTS '))
-    }
-
-    const tableNames = Object.values(config.schema.tables).map((table) => table.name)
-    for (const tableName of tableNames) {
-      const rows = database
-        .prepare(
-          `SELECT sql FROM sqlite_schema
-           WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL
-           ORDER BY name`
-        )
-        .all(tableName)
-      for (const row of rows) {
-        const sql = row && typeof row === 'object' ? Reflect.get(row, 'sql') : null
-        if (typeof sql !== 'string') {
-          throw new TypeError(`native sync schema has invalid index DDL for ${tableName}`)
-        }
-        initSql.push(
-          sql
-            .replace(/^CREATE UNIQUE INDEX\s+/i, 'CREATE UNIQUE INDEX IF NOT EXISTS ')
-            .replace(/^CREATE INDEX\s+/i, 'CREATE INDEX IF NOT EXISTS ')
-        )
-      }
-    }
+    const tables = Object.values(config.schema.tables).map((table) => table.name)
+    initSql = localSchemaSql(database, new Set(tables))
   } finally {
     database.close()
   }
