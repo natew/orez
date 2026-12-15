@@ -9,6 +9,7 @@
   "exports": {
     ".": {
       "types": "./bedrock-sqlite.d.ts",
+      "import": "./index.cjs",
       "default": "./dist/sqlite3.js"
     },
     "./async": {
@@ -21,6 +22,7 @@
     }
   },
   "files": [
+    "index.cjs",
     "dist/sqlite3.js",
     "dist/sqlite3-async.js",
     "dist/sqlite3.wasm",

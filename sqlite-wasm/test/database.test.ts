@@ -1,4 +1,6 @@
+import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, rmSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
 
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest'
@@ -9,14 +11,8 @@ const wasmBuilt = existsSync(wasmPath)
 
 const describeIfBuilt = wasmBuilt ? describe : describe.skip
 
-// lazy import to avoid crash when wasm not built
-let Database: any
-if (wasmBuilt) {
-  const { createRequire } = await import('node:module')
-  const require = createRequire(import.meta.url)
-  const mod = require(resolve(__dirname, '..', 'dist', 'sqlite3.js'))
-  Database = mod.Database
-}
+const require = createRequire(import.meta.url)
+const Database = wasmBuilt && require('bedrock-sqlite').Database
 
 const TEST_DIR = resolve(__dirname, '..', '.test-data')
 let dbCounter = 0
@@ -36,6 +32,20 @@ afterAll(() => {
 })
 
 describeIfBuilt('Database', () => {
+  it('exposes the same constructors to Node ESM and CommonJS', () => {
+    // vitest transforms imports before node can check the named exports
+    execFileSync(process.execPath, [
+      '--input-type=module',
+      '-e',
+      `import assert from 'node:assert/strict'
+       import { createRequire } from 'node:module'
+       import sqlite, { Database, SqliteError } from 'bedrock-sqlite'
+       assert.equal(sqlite, createRequire(import.meta.url)('bedrock-sqlite'))
+       assert.equal(Database, sqlite.Database)
+       assert.equal(SqliteError, sqlite.SqliteError)`,
+    ])
+  })
+
   it('opens and closes a database', () => {
     const db = new Database(testDb())
     expect(db.open).toBe(true)
