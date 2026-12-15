@@ -69,11 +69,14 @@ export interface OrezDataWorkerStub extends ApplicationSqlRpc {
   backupSnapshotDrop(id: string): Promise<void>
   fetch(request: Request): Promise<Response>
   orezApplicationPush(input: unknown): Promise<OrezApplicationPushResponse>
-  orezApplicationSchemaStatus(version: string): Promise<OrezSchemaStatus>
+  orezApplicationSchemaStatus(
+    version: string,
+    callerDeployedAt?: string
+  ): Promise<OrezSchemaStatus>
   orezRunApplicationSchema(
     version: string,
     instance: string,
-    options?: { force?: boolean }
+    options?: OrezSchemaRunOptions
   ): Promise<unknown>
   orezStartApplicationSchema(version: string, instance: string): Promise<OrezSchemaStatus>
   orezImportBatch(statements: readonly NamespaceBackupStatement[]): Promise<void>
@@ -86,8 +89,14 @@ export interface OrezDataWorkerNamespace extends ApplicationSqlDurableObjectName
   get(id: unknown): OrezDataWorkerStub
 }
 
+export interface OrezSchemaRunOptions {
+  force?: boolean
+  /** The calling worker's `CF_VERSION.timestamp`. */
+  callerDeployedAt?: string
+}
+
 export interface OrezDataWorkerEnv {
-  CF_VERSION?: { id?: string }
+  CF_VERSION?: { id?: string; timestamp?: string }
   ZERO_SQL_DO: OrezDataWorkerNamespace
   // bound to `OrezRoomDO` to serve game rooms at /__orez/room/<name>.
   OREZ_ROOM_DO?: RoomNamespace
@@ -267,11 +276,11 @@ export interface OrezResolvedDataRequest {
 
 export type OrezDataWorkerDurableObject = OrezZeroDO & {
   orezApplicationPush(input: unknown): Promise<OrezApplicationPushResponse>
-  orezApplicationSchemaStatus(version: string): OrezSchemaStatus
+  orezApplicationSchemaStatus(version: string, callerDeployedAt?: string): OrezSchemaStatus
   orezRunApplicationSchema(
     version: string,
     instance: string,
-    options?: { force?: boolean }
+    options?: OrezSchemaRunOptions
   ): Promise<unknown>
   orezStartApplicationSchema(version: string, instance: string): OrezSchemaStatus
   orezImportBatch(statements: readonly NamespaceBackupStatement[]): Promise<void>
@@ -720,6 +729,8 @@ export function createOrezDataWorker<
   class ZeroSqlDO extends OrezZeroDO {
     private readonly orezStorage: any
     private readonly orezWorkerVersion: string
+    private readonly orezDeployedAt: number
+    private readonly orezReset: (reason: string) => void
     private readonly orezEnv: Env
     private readonly orezExecutionContext: OrezExecutionContext
     private readonly orezName: unknown
@@ -755,6 +766,8 @@ export function createOrezDataWorker<
         }
       }
       this.orezWorkerVersion = env.CF_VERSION?.id ?? ''
+      this.orezDeployedAt = Date.parse(env.CF_VERSION?.timestamp ?? '')
+      this.orezReset = (reason) => ctx.abort(reason)
       this.orezEnv = env
       this.orezExecutionContext = ctx
       this.orezName = ctx.id.name
@@ -938,9 +951,12 @@ export function createOrezDataWorker<
     async orezRunApplicationSchema(
       requestedSchemaVersion: string,
       instance: string,
-      runOptions: { force?: boolean } = {}
+      runOptions: OrezSchemaRunOptions = {}
     ): Promise<unknown> {
-      this.orezAssertApplicationSchemaVersion(requestedSchemaVersion)
+      this.orezAssertApplicationSchemaVersion(
+        requestedSchemaVersion,
+        runOptions.callerDeployedAt
+      )
       // a migration is trusted one-shot work sized by the data it moves
       const client = this.applicationSqlLocalClient(instance, { maintenance: true })
       const finishingRestore = this.orezRestoreInProgress()
@@ -1044,7 +1060,10 @@ export function createOrezDataWorker<
       return this.orezApplicationSchemaStatus(requestedSchemaVersion)
     }
 
-    orezApplicationSchemaStatus(requestedSchemaVersion: string): OrezSchemaStatus {
+    orezApplicationSchemaStatus(
+      requestedSchemaVersion: string,
+      callerDeployedAt?: string
+    ): OrezSchemaStatus {
       if (!this.orezAcceptsVersion(requestedSchemaVersion)) {
         return {
           schemaVersion,
@@ -1052,7 +1071,7 @@ export function createOrezDataWorker<
           running: false,
           restoring: this.orezRestoreInProgress(),
           attemptCount: 0,
-          lastError: this.orezSchemaVersionMismatch(requestedSchemaVersion),
+          lastError: this.orezRefuseVersion(requestedSchemaVersion, callerDeployedAt),
         }
       }
       const ready = this.orezApplicationSchemaReady()
@@ -1151,10 +1170,43 @@ export function createOrezDataWorker<
       return `schema version mismatch: caller requested ${requestedSchemaVersion}, but durable object owns ${schemaVersion}; retry after the worker rollout converges`
     }
 
-    private orezAssertApplicationSchemaVersion(requestedSchemaVersion: string): void {
-      if (!this.orezAcceptsVersion(requestedSchemaVersion)) {
-        throw new Error(this.orezSchemaVersionMismatch(requestedSchemaVersion))
+    // cloudflare keeps a busy object on the code it started with for minutes
+    // after a deploy, so a newer worker asks it for a schema its code has never
+    // seen. the object resets instead of refusing that worker until the
+    // platform restarts it; the caller's next stub starts it on the new code.
+    private orezRefuseVersion(requested: string, callerDeployedAt?: string): string {
+      const mismatch = this.orezSchemaVersionMismatch(requested)
+      if (Date.parse(callerDeployedAt ?? '') > this.orezDeployedAt) {
+        this.orezReset(mismatch)
       }
+      return mismatch
+    }
+
+    private orezAssertApplicationSchemaVersion(
+      requestedSchemaVersion: string,
+      callerDeployedAt?: string
+    ): void {
+      if (!this.orezAcceptsVersion(requestedSchemaVersion)) {
+        throw new Error(this.orezRefuseVersion(requestedSchemaVersion, callerDeployedAt))
+      }
+    }
+  }
+
+  // a schema call that finds its object on older code resets that object
+  // (orezRefuseVersion), and a reset breaks the stub that saw it, so the call
+  // runs once more on a fresh stub, which starts the object on current code.
+  const callSchemaObject = async <T>(
+    env: Env,
+    instance: string,
+    call: (stub: OrezDataWorkerStub, callerDeployedAt?: string) => Promise<T>
+  ): Promise<T> => {
+    const stub = () => env.ZERO_SQL_DO.get(env.ZERO_SQL_DO.idFromName(instance))
+    const deployedAt = env.CF_VERSION?.timestamp
+    try {
+      return await call(stub(), deployedAt)
+    } catch (error) {
+      if (!isRecord(error) || error.durableObjectReset !== true) throw error
+      return call(stub(), deployedAt)
     }
   }
 
@@ -1165,11 +1217,11 @@ export function createOrezDataWorker<
   ): Promise<unknown> => {
     installRuntimeGlobals(env)
     const instance = canonical(namespace)
-    const id = env.ZERO_SQL_DO.idFromName(instance)
-    return env.ZERO_SQL_DO.get(id).orezRunApplicationSchema(
-      options.schema.version,
-      instance,
-      runOptions
+    return callSchemaObject(env, instance, (stub, callerDeployedAt) =>
+      stub.orezRunApplicationSchema(options.schema.version, instance, {
+        ...runOptions,
+        callerDeployedAt,
+      })
     )
   }
 
@@ -1267,27 +1319,35 @@ export function createOrezDataWorker<
         status: 503,
       })
     }
-    const id = env.ZERO_SQL_DO.idFromName(resolved.instance)
-    const stub = env.ZERO_SQL_DO.get(id)
     if (isApplicationFeed) {
-      const status = await stub.orezApplicationSchemaStatus(options.schema.version)
-      if (!status.ready) {
-        const pending = await stub.orezStartApplicationSchema(
-          options.schema.version,
-          resolved.instance
-        )
-        if (!pending.ready) {
-          return new Response(
-            pending.lastError
-              ? `${pending.lastError} (schema retry attempt ${pending.attemptCount} is in progress)`
-              : 'namespace schema migration in progress',
-            // a migration that just started usually lands within a second; a
-            // retry after a failed attempt is the slow path
-            { status: 503, headers: { 'retry-after': pending.lastError ? '10' : '1' } }
+      const pending = await callSchemaObject(
+        env,
+        resolved.instance,
+        async (schemaStub, callerDeployedAt) => {
+          const status = await schemaStub.orezApplicationSchemaStatus(
+            options.schema.version,
+            callerDeployedAt
           )
+          return status.ready
+            ? status
+            : schemaStub.orezStartApplicationSchema(
+                options.schema.version,
+                resolved.instance
+              )
         }
+      )
+      if (!pending.ready) {
+        return new Response(
+          pending.lastError
+            ? `${pending.lastError} (schema retry attempt ${pending.attemptCount} is in progress)`
+            : 'namespace schema migration in progress',
+          // a migration that just started usually lands within a second; a
+          // retry after a failed attempt is the slow path
+          { status: 503, headers: { 'retry-after': pending.lastError ? '10' : '1' } }
+        )
       }
     }
+    const stub = env.ZERO_SQL_DO.get(env.ZERO_SQL_DO.idFromName(resolved.instance))
     const headers = new Headers(request.headers)
     headers.set('x-orez-do-instance', resolved.instance)
     const snapshotTable =
@@ -1428,8 +1488,11 @@ export function createOrezDataWorker<
 
           if (resolved.pathname === '/_orez/schema-status') {
             const id = env.ZERO_SQL_DO.idFromName(resolved.instance)
-            const status = await env.ZERO_SQL_DO.get(id).orezApplicationSchemaStatus(
-              options.schema.version
+            const status = await callSchemaObject(
+              env,
+              resolved.instance,
+              (stub, callerDeployedAt) =>
+                stub.orezApplicationSchemaStatus(options.schema.version, callerDeployedAt)
             )
             return Response.json({
               ns: resolved.instance,

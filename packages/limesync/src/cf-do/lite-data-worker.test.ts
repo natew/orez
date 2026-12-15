@@ -558,6 +558,42 @@ describe('createOrezDataWorker', () => {
     reported.mockRestore()
   })
 
+  it('retries a feed on a fresh stub after its object resets onto current code', async () => {
+    const reset = Object.assign(new Error('schema version mismatch'), {
+      durableObjectReset: true,
+    })
+    const staleStatus = vi.fn(async () => {
+      throw reset
+    })
+    const currentStatus = vi.fn(async () => ({
+      schemaVersion: 'schema-v7',
+      ready: true,
+      running: false,
+      attemptCount: 1,
+      lastError: null,
+    }))
+    const fetch = vi.fn(async () => Response.json({ watermark: 1, changes: [] }))
+    const stale = { orezApplicationSchemaStatus: staleStatus, fetch }
+    const current = { orezApplicationSchemaStatus: currentStatus, fetch }
+    const get = vi.fn().mockReturnValueOnce(stale).mockReturnValue(current)
+    const env = {
+      CF_VERSION: { id: 'v-new', timestamp: '2026-12-15T02:07:00.000Z' },
+      ZERO_SQL_DO: { idFromName: (name: string) => ({ toString: () => name }), get },
+    }
+    const runtime = createOrezDataWorker({ name: 'testapp', schema: descriptor })
+
+    const response = await runtime.fetch(
+      new Request('https://data.test/proj-a/changes?watermark=0'),
+      env,
+      { waitUntil: vi.fn() }
+    )
+
+    expect(response.status).toBe(200)
+    expect(staleStatus).toHaveBeenCalledWith('schema-v7', '2026-12-15T02:07:00.000Z')
+    expect(currentStatus).toHaveBeenCalledWith('schema-v7', '2026-12-15T02:07:00.000Z')
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
   it('returns the concrete Cloudflare class and forwards standard feed routes', async () => {
     const status = vi.fn(async () => ({
       schemaVersion: 'schema-v7',
@@ -619,7 +655,7 @@ describe('createOrezDataWorker', () => {
       ],
     })
     expect(env.ZERO_SQL_DO.idFromName).toHaveBeenCalledWith('ns:proj-a')
-    expect(status).toHaveBeenCalledWith('schema-v7')
+    expect(status).toHaveBeenCalledWith('schema-v7', undefined)
     expect(fetch.mock.calls[0]?.[0].headers.get('x-orez-do-instance')).toBe('ns:proj-a')
 
     fetch.mockResolvedValueOnce(Response.json({ bootID: 'boot-1' }))
@@ -1043,6 +1079,30 @@ describe('createOrezDataWorker', () => {
       ready: true,
     })
     expect(zero.orezApplicationSchemaStatus('v0').lastError).toMatch(/mismatch/)
+
+    // an object on older code than its caller resets so the caller's next stub
+    // starts it on that code; an older or unversioned caller is only refused
+    zero.orezDeployedAt = Date.parse('2026-12-15T02:00:00.000Z')
+    zero.orezReset = vi.fn((reason: string) => {
+      throw Object.assign(new Error(reason), { durableObjectReset: true })
+    })
+    expect(
+      zero.orezApplicationSchemaStatus('v3', '2026-12-15T01:00:00.000Z').lastError
+    ).toMatch(/mismatch/)
+    expect(zero.orezApplicationSchemaStatus('v3').lastError).toMatch(/mismatch/)
+    expect(zero.orezApplicationSchemaStatus('v1', '2026-12-15T03:00:00.000Z').ready).toBe(
+      true
+    )
+    expect(zero.orezReset).not.toHaveBeenCalled()
+    expect(() =>
+      zero.orezApplicationSchemaStatus('v3', '2026-12-15T03:00:00.000Z')
+    ).toThrow(/mismatch/)
+    await expect(
+      zero.orezRunApplicationSchema('v3', 'singleton', {
+        callerDeployedAt: '2026-12-15T03:00:00.000Z',
+      })
+    ).rejects.toMatchObject({ durableObjectReset: true })
+    expect(zero.orezReset).toHaveBeenCalledTimes(2)
   })
 
   it('converges the schema before serving application sql that arrives over rpc', async () => {
