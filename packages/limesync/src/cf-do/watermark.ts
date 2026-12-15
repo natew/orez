@@ -35,6 +35,23 @@ export class DurableWatermarkState {
 
   ensureTables(): void {
     if (this.tablesReady) return
+    // read first: a tripped write budget refuses even idempotent DDL, and the abort
+    // that cleared tablesReady usually left the tables in place.
+    const existing = this.sql
+      .exec(
+        "SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name IN ('_zero_changes', ?)",
+        WATERMARK_STATE_TABLE
+      )
+      .one()
+    if (
+      Number(existing?.count) === 2 &&
+      this.sql
+        .exec(`SELECT 1 FROM ${quoteIdent(WATERMARK_STATE_TABLE)} WHERE id = 1`)
+        .one()
+    ) {
+      this.tablesReady = true
+      return
+    }
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS _zero_changes (watermark INTEGER PRIMARY KEY AUTOINCREMENT, table_name TEXT NOT NULL, op TEXT NOT NULL CHECK (op IN ('INSERT', 'UPDATE', 'DELETE')), row_data TEXT, old_data TEXT, created_at INTEGER NOT NULL DEFAULT (unixepoch()))"
     )

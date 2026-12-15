@@ -21,6 +21,8 @@ class FakeSql {
 
   exec(sql: string, ...params: unknown[]) {
     if (sql.startsWith('CREATE TABLE IF NOT EXISTS')) return new FakeResult()
+    if (sql.startsWith('SELECT COUNT(*) AS count FROM sqlite_master'))
+      return new FakeResult([{ count: 0 }])
 
     if (sql.startsWith('SELECT last_value FROM "_zero_change_state"')) {
       return new FakeResult([{ last_value: this.state }])

@@ -62,6 +62,8 @@ class FakeChangeSql {
   }> = []
 
   exec(sql: string, ...params: unknown[]) {
+    if (sql.startsWith('SELECT COUNT(*) AS count FROM sqlite_master'))
+      return new FakeResult([{ count: 0 }])
     if (sql.startsWith('CREATE TABLE IF NOT EXISTS _zero_changes')) {
       return new FakeResult()
     }

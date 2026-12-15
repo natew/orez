@@ -2,6 +2,7 @@
 import BedrockSqlite from 'bedrock-sqlite'
 import { describe, expect, it, vi } from 'vitest'
 
+import { isSqlMutation } from '../do-sql-tracking.js'
 import { TransactionalCdc } from './cdc.js'
 import { NumberStorageGuards } from './number-guards.js'
 import {
@@ -913,6 +914,28 @@ describe('ZeroDO transactional CDC integration', () => {
     expect(() => sql.exec('CREATE TABLE app2 (id TEXT) -- __miniflare_do_name')).toThrow(
       /write budget exceeded/
     )
+  })
+
+  it('reads the watermark without writing after an abort clears the table cache', async () => {
+    const { sql } = createSqliteStorage()
+    const watermarks = new DurableWatermarkState(sql)
+    watermarks.ensureTables()
+    // a tripped write budget refuses every mutation, even idempotent DDL
+    let tripped = true
+    const gated = {
+      exec(statement: string, ...params: unknown[]) {
+        if (tripped && isSqlMutation(statement)) throw new Error('write budget exceeded')
+        return sql.exec(statement, ...params)
+      },
+    }
+    const reader = new DurableWatermarkState(gated)
+    expect(reader.current()).toBe(0)
+    reader.invalidateCache()
+    expect(reader.current()).toBe(0)
+    tripped = false
+    sql.exec('DROP TABLE _zero_changes')
+    reader.invalidateCache()
+    expect(reader.current()).toBe(0)
   })
 
   it('bills a schema migration without holding it to the write budget', async () => {
