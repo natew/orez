@@ -1,6 +1,6 @@
 import type { Format, JSONValue } from './types.js'
 
-type Entry = {
+export type Entry = {
   id: number
   key: string
   value: unknown
@@ -40,38 +40,39 @@ export class RowTable {
     return this.entries.size
   }
 
-  // builds a watch result from a full value. the caller owns the returned hold.
+  // builds a result that is not a list. the caller owns the returned hold.
   result(value: JSONValue, format?: Format): { value: unknown; held: Held } {
-    if (Array.isArray(value)) {
-      const rows = rowFormat(format)
-      return this.list(value.map((row) => this.row(row, rows)))
-    }
     if (format?.singular && value === null) return { value: undefined, held: [] }
     const entry = this.row(value, format)
     return { value: entry.value, held: [entry] }
   }
 
-  // builds a list result from a patch whose entries are indexes into the
-  // previous result or new rows. the caller owns the returned hold.
-  patch(
-    patch: readonly (number | JSONValue)[],
-    previous: Held | undefined,
-    format?: Format
-  ): { value: readonly unknown[]; held: Held } {
-    if (!previous) throw new Error('Native Zero patch arrived before its first result')
-    for (const entry of patch) {
-      if (typeof entry === 'number' && entry >= previous.length)
-        throw new Error('Native Zero patch references a missing row')
-    }
+  // appends a run of a list result: new rows, or with previous, indexes into
+  // that result. the caller owns what is appended, even when this throws.
+  append(
+    held: Entry[],
+    items: readonly (number | JSONValue)[],
+    format?: Format,
+    previous?: Held
+  ) {
     const rows = rowFormat(format)
-    return this.list(
-      patch.map((entry) => {
-        if (typeof entry !== 'number') return this.row(entry, rows)
-        const row = previous[entry]!
-        row.refs++
-        return row
-      })
-    )
+    for (const item of items) {
+      if (!previous || typeof item !== 'number') {
+        held.push(this.row(item, rows))
+        continue
+      }
+      const row = previous[item]
+      if (!row) throw new Error('Native Zero patch references a missing row')
+      row.refs++
+      held.push(row)
+    }
+  }
+
+  list(held: Entry[]): { value: readonly unknown[]; held: Held } {
+    return {
+      value: held.length ? Object.freeze(held.map((entry) => entry.value)) : EMPTY_ROWS,
+      held,
+    }
   }
 
   release(held: Held) {
@@ -80,13 +81,6 @@ export class RowTable {
 
   clear() {
     this.entries.clear()
-  }
-
-  private list(held: Entry[]): { value: readonly unknown[]; held: Held } {
-    return {
-      value: held.length ? Object.freeze(held.map((entry) => entry.value)) : EMPTY_ROWS,
-      held,
-    }
   }
 
   private drop(entry: Entry) {
@@ -163,11 +157,18 @@ export class RowTable {
   }
 }
 
+// json values arrive freshly parsed, so nothing below them is frozen yet
 function deepFreeze<T extends object>(value: T): T {
-  Object.freeze(value)
-  for (const key in value) {
-    const field: unknown = value[key]
-    if (field && typeof field === 'object' && !Object.isFrozen(field)) deepFreeze(field)
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      const item: unknown = value[i]
+      if (item !== null && typeof item === 'object') deepFreeze(item)
+    }
+  } else {
+    for (const key in value) {
+      const field: unknown = value[key]
+      if (field !== null && typeof field === 'object') deepFreeze(field)
+    }
   }
-  return value
+  return Object.freeze(value)
 }

@@ -39,6 +39,12 @@ Json decode(jsi::Runtime& runtime, auto&& value, const jsi::Function& keys,
         result.push_back(decode(runtime, array.getValueAtIndex(runtime, i), keys, depth + 1));
       return result;
     }
+    // a pull body read as bytes reaches the engine with one copy instead of
+    // two utf-16 conversions on the javascript thread
+    if (object.isArrayBuffer(runtime)) {
+      auto buffer = object.getArrayBuffer(runtime);
+      return std::string(reinterpret_cast<const char*>(buffer.data(runtime)), buffer.size(runtime));
+    }
     if (!object.isFunction(runtime)) {
       auto names = keys.call(runtime, object).getObject(runtime).getArray(runtime);
       PackedObject result;

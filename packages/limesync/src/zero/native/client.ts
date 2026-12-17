@@ -1,7 +1,7 @@
 import { dequal } from 'dequal'
 
 import { diffPullQueries, pullQueryPatch, type PullState } from './pullQueries.js'
-import { EMPTY_ROWS, RowTable, type Held } from './rows.js'
+import { EMPTY_ROWS, RowTable, type Entry, type Held } from './rows.js'
 import { NativeSync, type SyncOptions } from './sync.js'
 import { NativeView, queryTTL } from './view.js'
 
@@ -55,18 +55,29 @@ type Subscription = {
 
 // the engine answers only watches whose result, result type or error changed. a
 // list result already delivered comes as a patch: each entry is the index of an
-// unchanged row in the previous result or the new row itself.
-type Published = {
-  results: (
-    | { id: number; failure: string }
-    | { id: number; value: JSONValue; resultType: QueryResultType; error?: string }
-    | {
-        id: number
-        patch: (number | JSONValue)[]
-        resultType: QueryResultType
-        error?: string
-      }
-  )[]
+// unchanged row in the previous result or the new row itself. a large
+// publication comes in pages: while next is set, publishNext returns the rest,
+// and a list split across pages repeats its entry with the following rows.
+type PublishedResult =
+  | { id: number; failure: string }
+  | { id: number; value: JSONValue; resultType: QueryResultType; error?: string }
+  | {
+      id: number
+      patch: (number | JSONValue)[]
+      resultType: QueryResultType
+      error?: string
+    }
+
+type Published = { results: PublishedResult[]; next?: true }
+
+// one watch's answer as its pages arrive
+type Delivery = {
+  subscription: Subscription
+  resultType: QueryResultType
+  error?: QueryError
+  held: Entry[]
+  single?: { value: unknown; held: Held }
+  failure?: unknown
 }
 
 // capture inputs before a queued operation can observe a caller's edits.
@@ -508,7 +519,7 @@ export class NativeZero<M extends Mutators = Mutators> {
     })
   }
 
-  private async applyPull(response: PullResponse | string, state: ClientState) {
+  private async applyPull(response: PullResponse | ArrayBuffer, state: ClientState) {
     const { transaction, pending, changed, lastMutationID } = await this.request<{
       transaction: string
       pending: Mutation[]
@@ -818,39 +829,102 @@ export class NativeZero<M extends Mutators = Mutators> {
 
   private async publish(transaction?: string) {
     if (this.subscriptions.size)
-      this.deliver(await this.request<Published>({ op: 'publish', transaction }))
+      await this.deliver(await this.request<Published>({ op: 'publish', transaction }))
   }
 
-  private deliver({ results }: Published) {
-    for (const result of results) {
-      const subscription = this.subscriptions.get(result.id)
-      if (!subscription?.active || this.closed) continue
-      try {
-        if ('failure' in result) throw new Error(result.failure)
-        const error: QueryError | undefined =
-          result.error === undefined ? undefined : { error: 'app', message: result.error }
-        const next =
-          'patch' in result
-            ? this.rows.patch(
-                result.patch,
-                Array.isArray(subscription.value) ? subscription.held : undefined,
-                subscription.format
-              )
-            : this.rows.result(result.value, subscription.format)
-        this.rows.release(subscription.held)
-        subscription.held = next.held
-        // a result whose rows are all unchanged keeps its list
-        if (!sameRows(subscription.value, next.value)) subscription.value = next.value
-        subscription.listener(subscription.value, result.resultType, error)
-      } catch (error) {
-        if (subscription.onError)
-          subscription.onError({
-            error: 'app',
-            message: error instanceof Error ? error.message : String(error),
-          })
-        else this.report(error)
+  // each page is parsed and interned in its own task; every watch gets its
+  // whole result once the last page has arrived
+  private async deliver(page: Published) {
+    const deliveries = new Map<number, Delivery>()
+    try {
+      for (;;) {
+        for (const result of page.results) this.receive(deliveries, result)
+        if (!page.next) break
+        page = await this.request<Published>({ op: 'publishNext' })
       }
+    } catch (error) {
+      for (const delivery of deliveries.values()) this.discard(delivery)
+      throw error
     }
+    for (const delivery of deliveries.values()) this.settle(delivery)
+  }
+
+  private receive(deliveries: Map<number, Delivery>, result: PublishedResult) {
+    let delivery = deliveries.get(result.id)
+    if (!delivery) {
+      const subscription = this.subscriptions.get(result.id)
+      if (!subscription?.active || this.closed) return
+      delivery =
+        'failure' in result
+          ? {
+              subscription,
+              resultType: 'error',
+              held: [],
+              failure: new Error(result.failure),
+            }
+          : {
+              subscription,
+              resultType: result.resultType,
+              error:
+                result.error === undefined
+                  ? undefined
+                  : { error: 'app', message: result.error },
+              held: [],
+            }
+      deliveries.set(result.id, delivery)
+    }
+    if (delivery.failure !== undefined || 'failure' in result) return
+    const { subscription } = delivery
+    try {
+      if ('patch' in result) {
+        if (!Array.isArray(subscription.value))
+          throw new Error('Native Zero patch arrived before its first result')
+        this.rows.append(
+          delivery.held,
+          result.patch,
+          subscription.format,
+          subscription.held
+        )
+      } else if (Array.isArray(result.value))
+        this.rows.append(delivery.held, result.value, subscription.format)
+      else delivery.single = this.rows.result(result.value, subscription.format)
+    } catch (error) {
+      delivery.failure = error
+    }
+  }
+
+  private discard(delivery: Delivery) {
+    this.rows.release(delivery.held)
+    if (delivery.single) this.rows.release(delivery.single.held)
+  }
+
+  private settle(delivery: Delivery) {
+    const { subscription } = delivery
+    if (!subscription.active || this.closed || delivery.failure !== undefined) {
+      this.discard(delivery)
+      if (delivery.failure !== undefined && subscription.active && !this.closed)
+        this.fail(subscription, delivery.failure)
+      return
+    }
+    try {
+      const next = delivery.single ?? this.rows.list(delivery.held)
+      this.rows.release(subscription.held)
+      subscription.held = next.held
+      // a result whose rows are all unchanged keeps its list
+      if (!sameRows(subscription.value, next.value)) subscription.value = next.value
+      subscription.listener(subscription.value, delivery.resultType, delivery.error)
+    } catch (error) {
+      this.fail(subscription, error)
+    }
+  }
+
+  private fail(subscription: Subscription, error: unknown) {
+    if (subscription.onError)
+      subscription.onError({
+        error: 'app',
+        message: error instanceof Error ? error.message : String(error),
+      })
+    else this.report(error)
   }
 
   close(): Promise<void> {

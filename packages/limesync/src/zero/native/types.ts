@@ -130,12 +130,13 @@ export type DesiredQuery =
   | { hash: string; ast: unknown }
   | { hash: string; name: string; args: readonly JSONValue[] }
 export interface Transport {
-  // a string is the raw JSON response body, parsed and validated by the engine
+  // raw response body bytes reach the engine with one copy and are parsed and
+  // validated off the javascript thread
   pull(
     state: ClientState,
     queries: readonly DesiredQuery[],
     signal: AbortSignal
-  ): Promise<PullResponse | string>
+  ): Promise<PullResponse | ArrayBuffer>
   push(
     state: ClientState,
     mutations: readonly Mutation[],

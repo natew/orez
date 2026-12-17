@@ -108,7 +108,7 @@ export function createOrezTransport(options: OrezTransportOptions): OrezTranspor
       }
       // the engine parses and validates the raw body off the JavaScript thread;
       // only a payload codec needs the body as values here.
-      if (!options.payloadCodec) return (await send('pull', body, signal)).text()
+      if (!options.payloadCodec) return (await send('pull', body, signal)).arrayBuffer()
       const response = await options.payloadCodec.decodePull(
         await post('pull', body, signal)
       )

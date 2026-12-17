@@ -6,6 +6,7 @@
 #include <atomic>
 #include <bit>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <new>
@@ -291,6 +292,73 @@ struct Answer {
   }
 };
 
+// the bytes a published value adds to the response, without serializing it
+size_t publishedSize(const Json& value) {
+  if (const auto* serialized = std::get_if<Json::Serialized>(&value.value))
+    return serialized->text.size();
+  if (const auto* text = std::get_if<std::string>(&value.value)) return text->size() + 2;
+  if (const auto* items = std::get_if<Json::Array>(&value.value)) {
+    size_t size = 2;
+    for (const auto& item : *items) size += publishedSize(item) + 1;
+    return size;
+  }
+  if (const auto* fields = std::get_if<Json::Object>(&value.value)) {
+    size_t size = 2;
+    for (const auto& [key, field] : *fields) size += key.size() + 4 + publishedSize(field);
+    return size;
+  }
+  return 8;
+}
+
+// the javascript thread parses and interns each response in one task, so a
+// publication goes out in pages of about this many bytes. a list result that
+// spans pages repeats its entry with the next rows; the client appends them.
+constexpr size_t kPageBytes = 64 * 1024;
+
+std::deque<Json> paginate(Json::Array output) {
+  std::deque<Json> pages;
+  Json::Array page;
+  size_t bytes = 0;
+  const auto flush = [&] {
+    pages.push_back(Json::Object{{"results", std::move(page)}, {"next", true}});
+    page = {};
+    bytes = 0;
+  };
+  for (auto& entry : output) {
+    if (bytes >= kPageBytes) flush();
+    auto& fields = std::get<Json::Object>(entry.value);
+    auto list = fields.find("patch");
+    if (list == fields.end()) list = fields.find("value");
+    auto* items = list == fields.end() ? nullptr : std::get_if<Json::Array>(&list->second.value);
+    if (!items) {
+      bytes += publishedSize(entry);
+      page.push_back(std::move(entry));
+      continue;
+    }
+    Json::Array rows = std::move(*items);
+    size_t next = 0;
+    for (;;) {
+      Json::Array part;
+      while (next < rows.size()) {
+        const size_t size = publishedSize(rows[next]) + 1;
+        if (bytes + size > kPageBytes && (!page.empty() || !part.empty())) break;
+        bytes += size;
+        part.push_back(std::move(rows[next++]));
+      }
+      Json piece = Json::Object{};
+      auto& pieceFields = std::get<Json::Object>(piece.value);
+      for (const auto& [key, field] : fields)
+        if (key != list->first) pieceFields.emplace(key, field);
+      pieceFields.emplace(list->first, std::move(part));
+      page.push_back(std::move(piece));
+      if (next == rows.size()) break;
+      flush();
+    }
+  }
+  pages.push_back(Json::Object{{"results", std::move(page)}});
+  return pages;
+}
+
 }  // namespace
 
 struct Client::Impl {
@@ -304,6 +372,8 @@ struct Client::Impl {
   bool allTablesChanged = false;
   // a publish answered from the open transaction; rolling it back must republish everything.
   bool publishedInTransaction = false;
+  // the pages of the last publication that publishNext has not handed out yet
+  std::deque<Json> pages;
   std::map<std::string, Table> tables;
   std::map<std::string, std::string> serverTables;
   std::string clientID;
@@ -1149,8 +1219,6 @@ struct Client::Impl {
       output.emplace_back(std::move(entry));
     }
 
-    Json::Object result;
-    result.emplace("results", std::move(output));
     for (auto& [watch, answer, id, resultType, error, digest] : changed) {
       if (answer) {
         watch.published = answer->succeeded;
@@ -1166,7 +1234,10 @@ struct Client::Impl {
       allTablesChanged = false;
       publishedInTransaction = !transaction.empty();
     }
-    return result;
+    pages = paginate(std::move(output));
+    Json page = std::move(pages.front());
+    pages.pop_front();
+    return page;
   }
   Json pending() {
     Statement statement(*statements, "SELECT id,name,args,timestamp FROM one_zero_mutations ORDER BY id");
@@ -1236,6 +1307,13 @@ struct Client::Impl {
   Json execute(Json& request) {
     if (!db || deleted) throw std::runtime_error("native Zero client is closed");
     std::string op = request.at("op").string();
+    if (op == "publishNext") {
+      if (pages.empty()) throw std::runtime_error("no native Zero publication page is pending");
+      Json page = std::move(pages.front());
+      pages.pop_front();
+      return page;
+    }
+    pages.clear();
     if (op == "beginMutation") {
       if (!meta("recoveryRequired").null())
         throw std::runtime_error("CLIENT_STATE_NOT_FOUND: pending writes require reconciliation");

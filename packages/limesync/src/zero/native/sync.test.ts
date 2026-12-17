@@ -67,7 +67,10 @@ test('native pulls send only query changes after the replica commits them', asyn
               : { ...state, queries }
           }
           case 'beginPull':
-            expect(input.response).toBe(JSON.stringify({ cookie: state.cookie }))
+            expect(input.response).toBeInstanceOf(ArrayBuffer)
+            expect(new TextDecoder().decode(input.response as ArrayBuffer)).toBe(
+              JSON.stringify({ cookie: state.cookie })
+            )
             return {
               transaction: 'pull',
               pending: [],

@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest'
 
 import { NativeZero } from './client.js'
-import { RowTable } from './rows.js'
+import { RowTable, type Entry, type Held } from './rows.js'
 
 import type { JSONValue } from './types.js'
 
@@ -110,24 +110,25 @@ test('every watch reading an unchanged row gets the same frozen object', async (
 test('the row table holds only rows some watch still reads', () => {
   const table = new RowTable()
   const format = withComments
-  const first = table.result([{ ...issue(0, 'v0'), comments: [comment(0)] }], format)
+  const list = (items: readonly (number | JSONValue)[], previous?: Held) => {
+    const held: Entry[] = []
+    table.append(held, items, format, previous)
+    return table.list(held)
+  }
+  const first = list([{ ...issue(0, 'v0'), comments: [comment(0)] }])
   let held = first.held
   for (let version = 1; version <= 10_000; version++) {
-    const next = table.patch(
+    const next = list(
       [{ ...issue(0, `v${version}`), comments: [comment(version)] }],
-      held,
-      format
+      held
     )
     table.release(held)
     held = next.held
   }
   // the row, its json column, its comment list and the comment
   expect(table.size).toBe(4)
-  const other = table.result(
-    [{ ...issue(0, 'v10000'), comments: [comment(10_000)] }] satisfies JSONValue,
-    format
-  )
-  const patched = table.patch([0], held, format)
+  const other = list([{ ...issue(0, 'v10000'), comments: [comment(10_000)] }])
+  const patched = list([0], held)
   expect(other.value).not.toBe(patched.value)
   expect(rows(other.value)[0]).toBe(rows(patched.value)[0])
   expect(table.size).toBe(4)
@@ -135,4 +136,60 @@ test('the row table holds only rows some watch still reads', () => {
   table.release(patched.held)
   table.release(held)
   expect(table.size).toBe(0)
+})
+
+test('a list split across pages reaches its watch once, whole', async () => {
+  const pages: unknown[] = []
+  const zero = new NativeZero({
+    schema: { tables: {} },
+    mutators: { touch: async () => {} },
+    engine: {
+      async execute(input) {
+        switch (input.op) {
+          case 'watch':
+            pages.push({
+              results: [{ id: 1, resultType: 'complete', value: [issue(3, 'c')] }],
+            })
+            return {
+              results: [
+                { id: 1, resultType: 'complete', value: [issue(1, 'a'), issue(2, 'b')] },
+              ],
+              next: true,
+            }
+          case 'beginMutation':
+            return {
+              transaction: 'tx',
+              mutation: { id: 1, clientID: 'client', name: 'touch', timestamp: 0 },
+            }
+          case 'publish':
+            pages.push({ results: [{ id: 1, resultType: 'complete', patch: [2, 1] }] })
+            return {
+              results: [{ id: 1, resultType: 'complete', patch: [issue(1, 'renamed')] }],
+              next: true,
+            }
+          case 'publishNext':
+            return pages.shift()
+          case 'pending':
+            return []
+          case 'commitMutation':
+            return { clientID: 'client' }
+          default:
+            throw new Error('unexpected engine operation ' + input.op)
+        }
+      },
+      async close() {},
+    },
+  })
+  const delivered: Rows[] = []
+  zero.subscribe({ ast: { table: 'a' } }, (value) => delivered.push(rows(value)))
+  await zero.pending()
+  expect(delivered).toEqual([[issue(1, 'a'), issue(2, 'b'), issue(3, 'c')]])
+
+  await zero.mutate.touch()
+  expect(delivered).toHaveLength(2)
+  const [, [one, two, three]] = delivered as [Rows, Rows]
+  expect(one).toEqual(issue(1, 'renamed'))
+  expect(two).toBe(delivered[0]![2])
+  expect(three).toBe(delivered[0]![1])
+  expect(pages).toEqual([])
 })
