@@ -13,29 +13,12 @@ import {
   table,
 } from 'orez-sync-executor/zero'
 
-import { findPort } from '../../src/port.ts'
 import { installHttpPullTransport } from '../limesync/src/client/transport.ts'
-import { waitForWorker } from './wait-for-worker.mjs'
+import { startWorker } from './wait-for-worker.mjs'
 
-const port = await findPort(0)
-const server = Bun.spawn(
-  [
-    'bunx',
-    'wrangler',
-    'dev',
-    '--config',
-    'wrangler.ingest.toml',
-    '--local',
-    '--port',
-    String(port),
-  ],
-  { cwd: new URL('.', import.meta.url).pathname, stdout: 'inherit', stderr: 'inherit' }
-)
-const base = `http://127.0.0.1:${port}`
+const { server, base } = await startWorker('wrangler.ingest.toml', { timeoutMs: 20_000 })
 
 try {
-  await waitForWorker(base, { server, timeoutMs: 20_000, label: 'ingest harness' })
-
   const namespace = `ingest-${crypto.randomUUID()}`
   const origin = `${base}/${namespace}`
   const upstream = `${base}/upstream/${namespace}`

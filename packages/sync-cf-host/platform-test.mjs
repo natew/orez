@@ -1,32 +1,11 @@
 import assert from 'node:assert/strict'
 
-import { findPort } from '../../src/port.ts'
-import { waitForWorker } from './wait-for-worker.mjs'
+import { startWorker } from './wait-for-worker.mjs'
 
 const externalURL = process.env.M0_BASE_URL?.replace(/\/$/, '')
-const port = await findPort(0)
-const server = externalURL
-  ? undefined
-  : Bun.spawn(
-      [
-        'bunx',
-        'wrangler',
-        'dev',
-        '--config',
-        'wrangler.platform.toml',
-        '--local',
-        '--port',
-        String(port),
-      ],
-      {
-        cwd: new URL('.', import.meta.url).pathname,
-        stdout: 'inherit',
-        stderr: 'inherit',
-      }
-    )
-const baseURL = externalURL ?? `http://127.0.0.1:${port}`
-
-if (server) await waitForWorker(baseURL, { server, label: 'wrangler workerd' })
+const { server, base: baseURL } = externalURL
+  ? { base: externalURL }
+  : await startWorker('wrangler.platform.toml')
 
 let assertions = 0
 const check = (actual, expected, message) => {

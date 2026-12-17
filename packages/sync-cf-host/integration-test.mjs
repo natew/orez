@@ -1,35 +1,12 @@
 import assert from 'node:assert/strict'
 
-import { findPort } from '../../src/port.ts'
-import { waitForWorker } from './wait-for-worker.mjs'
+import { startWorker } from './wait-for-worker.mjs'
 
 const externalURL = process.env.M3_BASE_URL?.replace(/\/$/, '')
 const adminKey = process.env.M3_ADMIN_KEY ?? 'local-admin'
-const port = await findPort(0)
-const server = externalURL
-  ? undefined
-  : Bun.spawn(
-      [
-        'bunx',
-        'wrangler',
-        'dev',
-        '--config',
-        'wrangler.toml',
-        '--local',
-        '--var',
-        `ADMIN_KEY:${adminKey}`,
-        '--port',
-        String(port),
-      ],
-      {
-        cwd: new URL('.', import.meta.url).pathname,
-        stdout: 'inherit',
-        stderr: 'inherit',
-      }
-    )
-const baseURL = externalURL ?? `http://127.0.0.1:${port}`
-
-if (server) await waitForWorker(baseURL, { server, label: 'production workerd' })
+const { server, base: baseURL } = externalURL
+  ? { base: externalURL }
+  : await startWorker('wrangler.toml', { args: ['--var', `ADMIN_KEY:${adminKey}`] })
 
 let assertions = 0
 const equal = (actual, expected, message) => {

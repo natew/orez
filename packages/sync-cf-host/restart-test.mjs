@@ -7,41 +7,16 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { findPort } from '../../src/port.ts'
-import { waitForWorker } from './wait-for-worker.mjs'
+import { startWorker } from './wait-for-worker.mjs'
 
 const adminKey = 'local-admin'
-const port = await findPort(0)
 const persist = mkdtempSync(join(tmpdir(), 'sync-cf-restart-'))
-const baseURL = `http://127.0.0.1:${port}`
 const namespace = `restart-${crypto.randomUUID()}`
-const origin = `${baseURL}/${namespace}`
-
-function startWorkerd() {
-  return Bun.spawn(
-    [
-      'bunx',
-      'wrangler',
-      'dev',
-      '--config',
-      'wrangler.toml',
-      '--local',
-      '--persist-to',
-      persist,
-      '--var',
-      `ADMIN_KEY:${adminKey}`,
-      '--port',
-      String(port),
-    ],
-    {
-      cwd: new URL('.', import.meta.url).pathname,
-      stdout: 'inherit',
-      stderr: 'inherit',
-    }
-  )
-}
-
-const waitReady = () => waitForWorker(baseURL, { server, timeoutMs: 30_000 })
+const start = () =>
+  startWorker('wrangler.toml', {
+    args: ['--persist-to', persist, '--var', `ADMIN_KEY:${adminKey}`],
+    timeoutMs: 30_000,
+  })
 
 const admin = async (path, body) => {
   const response = await fetch(`${origin}${path}`, {
@@ -93,9 +68,10 @@ const storedRetention = () =>
     query: "SELECT value FROM _zsync_host_control WHERE key = 'retainChanges'",
   })
 
-let server = startWorkerd()
+let server, base, origin
 try {
-  await waitReady()
+  ;({ server, base } = await start())
+  origin = `${base}/${namespace}`
 
   const initialBilling = await admin('/admin/sql-billing')
   assert.equal(
@@ -116,8 +92,8 @@ try {
   // the real eviction: kill workerd, restart on the same durable storage
   server.kill()
   await server.exited
-  server = startWorkerd()
-  await waitReady()
+  ;({ server, base } = await start())
+  origin = `${base}/${namespace}`
 
   const restartBilling = await admin('/admin/sql-billing')
   assert.equal(
@@ -182,7 +158,7 @@ try {
 
   console.log('restart-test: PASS (retention override survives a real workerd restart)')
 } finally {
-  server.kill()
-  await server.exited.catch(() => {})
+  server?.kill()
+  await server?.exited.catch(() => {})
   rmSync(persist, { recursive: true, force: true })
 }

@@ -1,5 +1,4 @@
-import { findPort } from '../../src/port.ts'
-import { waitForWorker } from './wait-for-worker.mjs'
+import { startWorker } from './wait-for-worker.mjs'
 
 const percentile = (values, p) => {
   const sorted = [...values].sort((a, b) => a - b)
@@ -7,30 +6,11 @@ const percentile = (values, p) => {
 }
 
 const round = (value) => Math.round(value * 1_000) / 1_000
-const port = await findPort(0)
 const spawnedAt = performance.now()
-const server = Bun.spawn(
-  [
-    'bunx',
-    'wrangler',
-    'dev',
-    '--config',
-    'wrangler.toml',
-    '--local',
-    '--var',
-    'ADMIN_KEY:measure-admin',
-    '--port',
-    String(port),
-  ],
-  {
-    cwd: new URL('.', import.meta.url).pathname,
-    stdout: 'ignore',
-    stderr: 'inherit',
-  }
-)
-const baseURL = `http://127.0.0.1:${port}`
-
-await waitForWorker(baseURL, { server, label: 'wrangler workerd' })
+const { server, base: baseURL } = await startWorker('wrangler.toml', {
+  args: ['--var', 'ADMIN_KEY:measure-admin'],
+  stdout: 'ignore',
+})
 const readyAt = performance.now()
 
 function workerdRssKiB() {

@@ -3,34 +3,16 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { findPort } from '../../src/port.ts'
-import { waitForWorker } from './wait-for-worker.mjs'
+import { startWorker } from './wait-for-worker.mjs'
 
-const port = await findPort(0)
 const persist = mkdtempSync(join(tmpdir(), 'sync-cf-init-guard-'))
-const base = `http://127.0.0.1:${port}`
 const namespace = `init-guard-${crypto.randomUUID()}`
-let origin = `${base}/${namespace}`
-function start() {
-  return Bun.spawn(
-    [
-      'bunx',
-      'wrangler',
-      'dev',
-      '--config',
-      'test/init-guard-wrangler.toml',
-      '--local',
-      '--persist-to',
-      persist,
-      '--var',
-      'ADMIN_KEY:local-admin',
-      '--port',
-      String(port),
-    ],
-    { cwd: new URL('.', import.meta.url).pathname, stdout: 'inherit', stderr: 'inherit' }
-  )
-}
-const ready = () => waitForWorker(base, { server, timeoutMs: 30_000 })
+const start = () =>
+  startWorker('test/init-guard-wrangler.toml', {
+    args: ['--persist-to', persist, '--var', 'ADMIN_KEY:local-admin'],
+    timeoutMs: 30_000,
+  })
+
 async function admin(path, body) {
   const response = await fetch(`${origin}${path}`, {
     method: body === undefined ? 'GET' : 'POST',
@@ -43,9 +25,10 @@ async function admin(path, body) {
   assert.equal(response.status, 200, `admin ${path}: ${await response.clone().text()}`)
   return response.json()
 }
-let server = start()
+let server, base, origin
 try {
-  await ready()
+  ;({ server, base } = await start())
+  origin = `${base}/${namespace}`
   await admin('/admin/status')
   await admin('/admin/sql', {
     query: `WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<2000)
@@ -64,8 +47,7 @@ try {
   }
   server.kill()
   await server.exited
-  server = start()
-  await ready()
+  ;({ server, base } = await start())
   origin = `${base}/${namespace}`
   const billing = await admin('/admin/sql-billing')
   const status = await admin('/admin/status')
@@ -91,7 +73,7 @@ try {
   assert.equal(repaired.rows[0].rank, 1, 'a self-repairing initializer remains valid')
   console.log(`init-guard-test: PASS (${billing.rowsRead} reads for 2000 retained rows)`)
 } finally {
-  server.kill()
-  await server.exited.catch(() => {})
+  server?.kill()
+  await server?.exited.catch(() => {})
   rmSync(persist, { recursive: true, force: true })
 }

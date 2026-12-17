@@ -6,32 +6,12 @@
 // under query membership it must stay a few kilobytes and fast.
 import assert from 'node:assert/strict'
 
-import { findPort } from '../../src/port.ts'
-import { waitForWorker } from './wait-for-worker.mjs'
+import { startWorker } from './wait-for-worker.mjs'
 
 const adminKey = process.env.M3_ADMIN_KEY ?? 'local-admin'
-const port = await findPort(0)
-const server = Bun.spawn(
-  [
-    'bunx',
-    'wrangler',
-    'dev',
-    '--config',
-    'wrangler.toml',
-    '--local',
-    '--var',
-    `ADMIN_KEY:${adminKey}`,
-    '--port',
-    String(port),
-  ],
-  {
-    cwd: new URL('.', import.meta.url).pathname,
-    stdout: 'inherit',
-    stderr: 'inherit',
-  }
-)
-const baseURL = `http://127.0.0.1:${port}`
-await waitForWorker(baseURL, { server })
+const { server, base: baseURL } = await startWorker('wrangler.toml', {
+  args: ['--var', `ADMIN_KEY:${adminKey}`],
+})
 
 let assertions = 0
 const equal = (actual, expected, message) => {

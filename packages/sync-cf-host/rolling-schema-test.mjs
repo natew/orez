@@ -19,45 +19,30 @@ import {
   table,
 } from 'orez-sync-executor/zero'
 
-import { findPort } from '../../src/port.ts'
 import { installHttpPullTransport } from '../limesync/src/client/transport.ts'
-import { waitForWorker } from './wait-for-worker.mjs'
+import { startWorker } from './wait-for-worker.mjs'
 
-const cwd = new URL('.', import.meta.url).pathname
 const namespace = 'proj-rolling'
 
 async function deployed(persistTo, versions, work) {
-  const port = await findPort(0)
-  const server = Bun.spawn(
-    [
-      'bunx',
-      'wrangler',
-      'dev',
-      '--config',
-      'wrangler.rolling-schema.toml',
-      '--local',
+  const { server, base } = await startWorker('wrangler.rolling-schema.toml', {
+    args: [
       '--persist-to',
       persistTo,
-      '--port',
-      String(port),
       '--define',
       `HOST_SCHEMA:"${versions.host}"`,
       '--define',
       `DATA_SCHEMA:"${versions.data}"`,
     ],
-    { cwd, stdout: 'ignore', stderr: 'inherit' }
-  )
-  const base = `http://127.0.0.1:${port}`
+    stdout: 'ignore',
+    timeoutMs: 30_000,
+    path: '/versions',
+    accept: async (response) => {
+      assert.deepEqual(await response.json(), versions)
+      return true
+    },
+  })
   try {
-    await waitForWorker(`${base}/versions`, {
-      server,
-      timeoutMs: 30_000,
-      label: 'rolling schema harness',
-      accept: async (response) => {
-        assert.deepEqual(await response.json(), versions)
-        return true
-      },
-    })
     return await work(base)
   } finally {
     server.kill()
