@@ -28,7 +28,7 @@ async function waitFor(read: () => boolean, timeoutMs = 5_000) {
   throw new Error('timed out waiting for supervised pty state')
 }
 
-function createFixture(childSource = 'await new Promise(() => {})') {
+function createFixture(childSource = 'setInterval(() => {}, 60_000)') {
   const directory = mkdtempSync(join(tmpdir(), 'tko-run-pty-supervision-'))
   directories.push(directory)
   const startsPath = join(directory, 'starts.txt')
@@ -50,7 +50,7 @@ function createFixture(childSource = 'await new Promise(() => {})') {
   }
 }
 
-function startRunner(childSource = 'await new Promise(() => {})') {
+function startRunner(childSource = 'setInterval(() => {}, 60_000)') {
   const fixture = createFixture(childSource)
 
   const child = spawn('node', [RUNNER, '--watch', 'child'], {
