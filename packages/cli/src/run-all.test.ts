@@ -41,7 +41,7 @@ function startRunner(watch: boolean) {
   const startsPath = join(directory, 'starts.txt')
   writeFileSync(
     join(directory, 'child.ts'),
-    `import { appendFileSync } from 'node:fs'\nappendFileSync(process.env.STARTS_PATH!, String(process.pid) + '\\n')\nawait new Promise(() => {})\n`
+    `import { appendFileSync } from 'node:fs'\nappendFileSync(process.env.STARTS_PATH!, String(process.pid) + '\\n')\nsetInterval(() => {}, 60_000)\n`
   )
   writeFileSync(
     join(directory, 'package.json'),
