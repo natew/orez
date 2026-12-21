@@ -2239,7 +2239,10 @@ pub(crate) fn recompute_group_with_rehydrate(
             patch.push(json!({ "op": "put", "tableName": physical_table, "value": value }));
             emitted.insert((table.clone(), pk.clone()));
         } else if old > 0 && new == 0 {
-            let spec = tables.get(table).unwrap();
+            // a table the schema dropped has no client copy left to delete from
+            let Some(spec) = tables.get(table) else {
+                continue;
+            };
             let pk_obj: Value = serde_json::from_str(pk).unwrap_or(Value::Null);
             let physical_table = tables
                 .physical_name(table)
@@ -2358,9 +2361,10 @@ pub(crate) fn transitions_since(
             Some(SqlValue::Text(s)) => s.parse::<i64>().unwrap_or(0) > 0,
             _ => false,
         };
-        let spec = tables
-            .get(&table)
-            .ok_or_else(|| EngineError::internal(format!("member table '{table}' missing")))?;
+        // membership can outlive a table the schema dropped; its rows are not replayed
+        let Some(spec) = tables.get(&table) else {
+            continue;
+        };
         let physical_table = tables
             .physical_name(&table)
             .expect("member table has physical mapping");
