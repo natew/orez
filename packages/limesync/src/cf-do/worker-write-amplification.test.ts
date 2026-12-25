@@ -726,7 +726,9 @@ describe('billable write amplification on a synced namespace', () => {
 
     expect(result).toEqual({ rows: [], changes: 101 })
     expect(
-      ns.sql.exec("SELECT COUNT(*) AS n FROM _zero_changes WHERE table_name = 'file'").one()
+      ns.sql
+        .exec("SELECT COUNT(*) AS n FROM _zero_changes WHERE table_name = 'file'")
+        .one()
     ).toEqual({ n: 101 })
     expect(ns.sql.exec('SELECT COUNT(*) AS n FROM _zero_pending_changes').one()).toEqual({
       n: 0,
