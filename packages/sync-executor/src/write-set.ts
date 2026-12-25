@@ -136,7 +136,8 @@ export async function beginWriteSetCapture(
   const captureStart = await preparePackedLedger(applicationTx)
 
   let active = true
-  let operation = Promise.resolve<unknown>(undefined)
+  let written = Promise.resolve<unknown>(undefined)
+  let operation = written
   let fatalFailure: unknown
   let exactMode = false
   let rawWrite = false
@@ -147,13 +148,23 @@ export async function beginWriteSetCapture(
       throw new MutationWriteSetError('application transaction is no longer active')
     }
   }
-  const serialize = <Value>(work: () => Promise<Value>): Promise<Value> => {
-    assertActive()
-    const result = operation.then(work)
-    operation = result.then(
+  const settled = (work: Promise<unknown>) =>
+    work.then(
       () => undefined,
       () => undefined
     )
+  // a write follows every call made before it. a read follows only the writes, so
+  // reads asked for together share one round trip to a remote database.
+  const write = <Value>(work: () => Promise<Value>): Promise<Value> => {
+    assertActive()
+    const result = operation.then(work)
+    operation = written = settled(result)
+    return result
+  }
+  const read = <Value>(work: () => Promise<Value>): Promise<Value> => {
+    assertActive()
+    const result = written.then(work)
+    operation = Promise.all([operation, settled(result)])
     return result
   }
   const setMode = async (exact: boolean) => {
@@ -164,7 +175,7 @@ export async function beginWriteSetCapture(
 
   const transaction: ApplicationTransaction = {
     exec(sql, params, metadata) {
-      return serialize(async () => {
+      return write(async () => {
         // arbitrary sql keeps the product's trigger-backed "just use the db"
         // contract. generated helpers opt each modeled run into the packed lane.
         if (metadata?.capture !== 'exact') {
@@ -234,18 +245,19 @@ export async function beginWriteSetCapture(
       sql: string,
       params?: readonly unknown[]
     ) {
-      return serialize(async () => {
+      const writes = /\b(?:INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql)
+      if (!writes && /^\s*(?:SELECT|WITH)\b/i.test(sql)) {
+        return read(() => applicationTx.query<Row>(sql, params))
+      }
+      return write(async () => {
         await setMode(false)
         const rows = await applicationTx.query<Row>(sql, params)
-        rawWrite ||= /\b(?:INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql)
+        rawWrite ||= writes
         return rows
       })
     },
     queryAst(ast, format, queryName) {
-      return serialize(async () => {
-        await setMode(false)
-        return applicationTx.queryAst(ast, format, queryName)
-      })
+      return read(() => applicationTx.queryAst(ast, format, queryName))
     },
   }
 

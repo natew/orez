@@ -790,6 +790,62 @@ describe('sync executor', () => {
     ).toEqual([])
   })
 
+  test('reads asked for together overlap, and a write waits for them', async () => {
+    const { database } = sqliteDatabase()
+    const order: string[] = []
+    const remote: ApplicationDatabase = {
+      query: database.query,
+      transaction: (work) =>
+        database.transaction((tx) =>
+          work({
+            ...tx,
+            async query<Row extends Record<string, unknown> = Record<string, unknown>>(
+              sql: string,
+              params?: readonly unknown[]
+            ) {
+              const call = /SELECT id|INSERT INTO "item"/.exec(sql)?.[0]
+              if (!call) return tx.query<Row>(sql, params)
+              const name = call === 'SELECT id' ? 'read' : 'write'
+              order.push(`${name} sent`)
+              await new Promise((resolve) => setTimeout(resolve, 1))
+              const rows = await tx.query<Row>(sql, params)
+              order.push(`${name} answered ${name === 'read' ? rows.length : ''}`.trim())
+              return rows
+            },
+          })
+        ),
+    }
+    const read = 'SELECT id FROM item'
+    const executor = createSyncExecutor({
+      database: remote,
+      effects,
+      schema,
+      mutators: {
+        create: async ({ tx }) => {
+          const { query } = tx.dbTransaction.wrappedTransaction
+          await Promise.all([
+            query(read),
+            query(read),
+            tx.mutate.item.insert({ id: 'one', value: 'first' }),
+            query(read),
+          ])
+        },
+      } satisfies MutatorRegistry<typeof schema>,
+    })
+    await executor.push(push('create'), { userID: 'user-1' })
+
+    expect(order).toEqual([
+      'read sent',
+      'read sent',
+      'read answered 0',
+      'read answered 0',
+      'write sent',
+      'write answered',
+      'read sent',
+      'read answered 1',
+    ])
+  })
+
   test('metadata-less SQL remains on the trigger lane', async () => {
     const { database, sqlite } = sqliteDatabase()
     const mutators = {
