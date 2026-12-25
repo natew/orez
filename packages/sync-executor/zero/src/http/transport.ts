@@ -1111,6 +1111,9 @@ class HttpConnection implements SyncConnection {
   private async drainPushes() {
     this.pushInFlight = true
     try {
+      // zero sends a frame per mutation. let the ones issued together arrive, or
+      // the first leaves alone and the rest wait out its whole round trip
+      await new Promise((resolve) => setTimeout(resolve, 0))
       while (this.status !== 'closed' && this.pendingPushes.length > 0) {
         await this.push(this.takePushBatch())
       }

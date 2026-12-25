@@ -969,6 +969,35 @@ describe('Orez HTTP transport', () => {
     ])
   })
 
+  test('mutations issued together leave in one push', async () => {
+    const pushes: string[][] = []
+    install(
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = recordRequest(input, init)
+        if (request.path === '/pull') {
+          return jsonResponse({ cookie: request.body.cookie, unchanged: true })
+        }
+        pushes.push(request.body.mutations.map((mutation: any) => mutation.args[0].id))
+        return jsonResponse({
+          pushResponse: {
+            mutations: request.body.mutations.map((mutation: any) => ({
+              id: { clientID: mutation.clientID, id: mutation.id },
+              result: {},
+            })),
+          },
+        })
+      })
+    )
+    const zero = createZero()
+    await eventually(() => expect(zero.connection.state.current.name).toBe('connected'))
+    await Promise.all(
+      ['first', 'second', 'third'].map(
+        (id) => zero.mutate.project.create({ id, ownerId: 'u1', name: id }).server
+      )
+    )
+    expect(pushes).toEqual([['first', 'second', 'third']])
+  })
+
   test('a failure lifecycle event carries the HTTP status of a rejected pull', async () => {
     const lifecycle: HttpPullLifecycleEvent[] = []
     const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -2473,7 +2502,8 @@ describe('Orez HTTP transport', () => {
 
     // 8s Retry-After beats Zero's 5s floor, so the retry is still pending.
     expect(pushes).toHaveLength(1)
-    expect(pulls).toHaveLength(0)
+    // the connection's opening pull, and none while it backs off
+    expect(pulls).toHaveLength(1)
     // and a rate limit is transient: the client must still be trying, not
     // parked in the terminal error/needs-auth states.
     expect(['connecting', 'disconnected', 'connected']).toContain(
