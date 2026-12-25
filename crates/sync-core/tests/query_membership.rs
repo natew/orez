@@ -650,7 +650,7 @@ fn v5_membership_is_rebuilt_without_rowid_keeping_every_row() {
         .unwrap();
     assert_eq!(
         v.first().and_then(|r| r.get("v")),
-        Some(&SqlValue::Text("7".to_string()))
+        Some(&SqlValue::Text("8".to_string()))
     );
 
     // the delivered membership still drives the diff: nothing resends, and a
@@ -699,6 +699,45 @@ fn v6_queries_gain_retain_inactive_in_place() {
         h.recompute(&[]).is_empty(),
         "membership survives the upgrade"
     );
+}
+
+#[test]
+fn v7_query_state_gains_root_count_in_place() {
+    let mut h = Host::new();
+    h.register(
+        "q",
+        json!({ "table": "issue", "where": where_eq("closed", json!(false)), "orderBy": [["priority", "desc"]], "limit": 5 }),
+    );
+    h.desire("c1", "q", 1);
+    h.recompute(&[]);
+    h.exec("ALTER TABLE _zsync_query_state DROP COLUMN rootCount");
+    h.exec("UPDATE _zsync_query_meta SET version = 7 WHERE lock = 1");
+
+    init_query_schema(&mut h.db).unwrap();
+
+    // upgraded row starts with NULL rootCount; first recompute populates it and
+    // preserves membership, and the next change uses the incremental path cleanly.
+    h.exec("UPDATE issue SET title = 'v2' WHERE id = 'i1'");
+    let patch = h.recompute(&[("issue", "i1")]);
+    assert_eq!(patch.len(), 1);
+    let rows =
+        h.db.query(
+            "SELECT CAST(rootCount AS TEXT) AS rc FROM _zsync_query_state WHERE hash = 'q'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(rows[0].get("rc"), Some(&SqlValue::Text("3".to_string())));
+
+    h.exec("UPDATE issue SET closed = 1 WHERE id = 'i4'");
+    let del = h.recompute(&[("issue", "i4")]);
+    assert_eq!(del_ids(&del), vec!["i4"]);
+    let rows =
+        h.db.query(
+            "SELECT CAST(rootCount AS TEXT) AS rc FROM _zsync_query_state WHERE hash = 'q'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(rows[0].get("rc"), Some(&SqlValue::Text("2".to_string())));
 }
 
 #[test]

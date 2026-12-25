@@ -112,7 +112,10 @@ fn raw_pk(spec: &TableSpec, row: &crate::db::Row) -> Value {
 // place by copy and rename, keeping every row, so no client resyncs.
 //
 // v7: _zsync_queries gained retainInactive, added in place.
-pub(crate) const QUERY_SCHEMA_VERSION: i64 = 7;
+//
+// v8: _zsync_query_state gained rootCount, added in place, so non-binding
+// simple queries can update membership from only the touched rows.
+pub(crate) const QUERY_SCHEMA_VERSION: i64 = 8;
 
 // the per-row membership tables, keyed only by their primary key. the statement
 // head is a parameter so the v5 rebuild can create the new shape beside the old
@@ -218,6 +221,19 @@ fn migrate_query_schema(db: &mut dyn SyncDb) -> Result<(), EngineError> {
         if missing {
             db.exec(
                 "ALTER TABLE _zsync_queries ADD COLUMN retainInactive INTEGER NOT NULL DEFAULT 1",
+                &[],
+            )?;
+        }
+        let missing_count = !db
+            .query(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_zsync_query_state'
+                   AND sql NOT LIKE '%rootCount%'",
+                &[],
+            )?
+            .is_empty();
+        if missing_count {
+            db.exec(
+                "ALTER TABLE _zsync_query_state ADD COLUMN rootCount INTEGER",
                 &[],
             )?;
         }
@@ -389,6 +405,7 @@ pub fn init_query_schema(db: &mut dyn SyncDb) -> Result<(), EngineError> {
         "CREATE TABLE IF NOT EXISTS _zsync_query_state (
             clientGroupID TEXT NOT NULL,
             hash TEXT NOT NULL,
+            rootCount INTEGER,
             PRIMARY KEY (clientGroupID, hash)
         )",
         &[],
@@ -977,24 +994,97 @@ fn validate_queries(tables: &Tables, queries: &[ActiveQuery]) -> Result<(), Engi
     Ok(())
 }
 
-// the set of query hashes already computed at least once for the group
-fn read_query_state(db: &mut dyn SyncDb, group: &str) -> Result<BTreeSet<String>, EngineError> {
+// the set of query hashes already computed at least once for the group, with
+// the cached root member count for simple queries (None when unknown or inapplicable).
+fn read_query_state(
+    db: &mut dyn SyncDb,
+    group: &str,
+) -> Result<BTreeMap<String, Option<i64>>, EngineError> {
     let rows = db.query(
-        "SELECT hash FROM _zsync_query_state WHERE clientGroupID = ?",
+        "SELECT hash, CAST(rootCount AS TEXT) AS rc FROM _zsync_query_state WHERE clientGroupID = ?",
         &[text(group)],
     )?;
-    Ok(rows
-        .iter()
-        .filter_map(|r| str_col(r.get("hash")).ok())
-        .collect())
+    let mut out = BTreeMap::new();
+    for r in &rows {
+        if let Ok(hash) = str_col(r.get("hash")) {
+            let count = match r.get("rc") {
+                Some(SqlValue::Text(s)) => s.parse::<i64>().ok(),
+                _ => None,
+            };
+            out.insert(hash, count);
+        }
+    }
+    Ok(out)
 }
 
-fn set_query_state(db: &mut dyn SyncDb, group: &str, hash: &str) -> Result<(), EngineError> {
+fn set_query_state(
+    db: &mut dyn SyncDb,
+    group: &str,
+    hash: &str,
+    root_count: Option<i64>,
+) -> Result<(), EngineError> {
+    let count = root_count.map(SqlValue::Integer).unwrap_or(SqlValue::Null);
     db.exec(
-        "INSERT OR IGNORE INTO _zsync_query_state (clientGroupID, hash) VALUES (?, ?)",
-        &[text(group), text(hash)],
+        "INSERT INTO _zsync_query_state (clientGroupID, hash, rootCount) VALUES (?, ?, ?)
+         ON CONFLICT (clientGroupID, hash) DO UPDATE SET rootCount = excluded.rootCount
+         WHERE rootCount IS NOT excluded.rootCount",
+        &[text(group), text(hash), count],
     )?;
     Ok(())
+}
+
+// only the durable root keys intersecting `keys`, for O(|changed|) delta updates.
+fn read_query_row_keys_subset(
+    db: &mut dyn SyncDb,
+    group: &str,
+    hash: &str,
+    table: &str,
+    keys: &[&str],
+) -> Result<BTreeSet<String>, EngineError> {
+    let mut out = BTreeSet::new();
+    let chunk_size = SQL_BIND_LIMIT - 3;
+    for chunk in keys.chunks(chunk_size) {
+        let mut params = Vec::with_capacity(3 + chunk.len());
+        params.push(text(group));
+        params.push(text(hash));
+        params.push(text(table));
+        params.extend(chunk.iter().map(|&pk| text(pk)));
+        for row in db.query(
+            &format!(
+                "SELECT rowPk FROM _zsync_query_rows
+                 WHERE clientGroupID = ? AND hash = ? AND rowTable = ? AND rowPk IN ({})",
+                vec!["?"; chunk.len()].join(", "),
+            ),
+            &params,
+        )? {
+            if let Ok(pk) = str_col(row.get("rowPk")) {
+                out.insert(pk);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn has_any_subqueries(ast: &Ast) -> bool {
+    let mut subs = Vec::new();
+    all_subqueries(ast, &mut subs);
+    !subs.is_empty()
+}
+
+fn pk_pool_json(spec: &TableSpec, keys: &[&str]) -> String {
+    let pool: Vec<Value> = keys
+        .iter()
+        .map(|key| {
+            let pk: Value = serde_json::from_str(key).unwrap_or(Value::Null);
+            Value::Array(
+                spec.primary_key
+                    .iter()
+                    .map(|col| pk.get(col).cloned().unwrap_or(Value::Null))
+                    .collect(),
+            )
+        })
+        .collect();
+    Value::Array(pool).to_string()
 }
 
 fn str_col(v: Option<&SqlValue>) -> Result<String, EngineError> {
@@ -1899,7 +1989,7 @@ fn retire_inactive_queries(
     tables: &Tables,
     group: &str,
     queries: &mut Vec<ActiveQuery>,
-    computed: &BTreeSet<String>,
+    computed: &BTreeMap<String, Option<i64>>,
     version: i64,
     floor: i64,
 ) -> Result<BTreeSet<String>, EngineError> {
@@ -1914,7 +2004,7 @@ fn retire_inactive_queries(
             // ttl 0 drops as soon as no client desires it
             (false, since)
                 if !q.retain_inactive
-                    || !computed.contains(&q.hash)
+                    || !computed.contains_key(&q.hash)
                     || super::opacity::validate_encrypted_column_usage(tables, &q.ast).is_err() =>
             {
                 undesired.push((i64::MIN, since.is_some(), q.hash.clone()))
@@ -1956,7 +2046,7 @@ pub(crate) fn recompute_group_with_rehydrate(
         isolate_errors,
     } = options;
     let (mut queries, broken) = active_queries(db, group)?;
-    let mut computed: BTreeSet<String> = read_query_state(db, group)?;
+    let mut computed: BTreeMap<String, Option<i64>> = read_query_state(db, group)?;
     let mut expired =
         retire_inactive_queries(db, tables, group, &mut queries, &computed, version, floor)?;
     expired.extend(broken);
@@ -1979,7 +2069,7 @@ pub(crate) fn recompute_group_with_rehydrate(
         .iter()
         .filter(|q| {
             !q.ast.is_permission_result()
-                && computed.contains(&q.hash)
+                && computed.contains_key(&q.hash)
                 && !(rehydrate_all || rehydrate.contains(&q.hash))
                 && q.deps
                     .iter()
@@ -2006,7 +2096,9 @@ pub(crate) fn recompute_group_with_rehydrate(
 
     for q in &queries {
         let permission = q.ast.is_permission_result();
-        let was_computed = computed.contains(&q.hash);
+        let stored_count = computed.get(&q.hash).copied();
+        let was_computed = stored_count.is_some();
+        let root_count = stored_count.flatten();
         let rehydrate_query =
             rehydrate_all || rehydrate.contains(&q.hash) || (isolate_errors && !was_computed);
         let needs_recompute = !was_computed
@@ -2027,6 +2119,88 @@ pub(crate) fn recompute_group_with_rehydrate(
             )));
         };
         let ast = &q.ast;
+
+        // O(|changed|) incremental delta path for computed simple queries whose
+        // limit cannot bind even if every touched row matches: unchanged members
+        // cannot enter or leave, so only the touched keys are probed in the base
+        // table and _zsync_query_rows.
+        let simple = !permission && ast.start.is_none() && !has_any_subqueries(ast);
+        let delta_keys = if simple && was_computed && !rehydrate_query {
+            touched.get(q.root_table.as_str()).filter(|keys| {
+                !keys.is_empty()
+                    && match ast.limit {
+                        None => true,
+                        Some(limit) => root_count.is_some_and(|n| {
+                            n >= 0 && n.saturating_add(keys.len() as i64) <= limit
+                        }),
+                    }
+            })
+        } else {
+            None
+        };
+        if let Some(changed_keys) = delta_keys {
+            let compiled =
+                super::compile::compile_over(ast, tables, Some(pk_pool_json(spec, changed_keys)))?;
+            match query_member_rows(db, spec, &compiled.sql, &compiled.params, isolate_errors) {
+                Ok(rows) => {
+                    let durable_subset = read_query_row_keys_subset(
+                        db,
+                        group,
+                        &q.hash,
+                        &q.root_table,
+                        changed_keys,
+                    )?;
+                    let mut matched: BTreeSet<String> = BTreeSet::new();
+                    for row in rows {
+                        let pk_obj = raw_pk(spec, &row);
+                        let key = canonical_pk(spec, &pk_obj);
+                        matched.insert(key.clone());
+                        values.insert((q.root_table.clone(), key), row);
+                    }
+                    let mut delta_count: i64 = 0;
+                    for pk in matched.difference(&durable_subset) {
+                        arrivals.push((q.hash.clone(), q.root_table.clone(), pk.clone()));
+                        *ref_delta
+                            .entry((q.root_table.clone(), pk.clone()))
+                            .or_insert(0) += 1;
+                        delta_count += 1;
+                    }
+                    for pk in durable_subset.difference(&matched) {
+                        departures.push((q.hash.clone(), q.root_table.clone(), pk.clone()));
+                        *ref_delta
+                            .entry((q.root_table.clone(), pk.clone()))
+                            .or_insert(0) -= 1;
+                        delta_count -= 1;
+                    }
+                    if ast.limit.is_some()
+                        && let Some(old) = root_count
+                        && delta_count != 0
+                    {
+                        let next = (old + delta_count).max(0);
+                        computed.insert(q.hash.clone(), Some(next));
+                        set_query_state(db, group, &q.hash, Some(next))?;
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    if !q.desired {
+                        expired.insert(q.hash.clone());
+                        continue;
+                    }
+                    if !isolate_errors || !error.corrupt_storage {
+                        return Err(error);
+                    }
+                    db.exec(
+                        "DELETE FROM _zsync_query_state WHERE clientGroupID = ? AND hash = ?",
+                        &[text(group), text(&q.hash)],
+                    )?;
+                    computed.remove(&q.hash);
+                    failed_keys.extend(read_query_row_keys(db, group, &q.hash)?);
+                    errors.insert(q.hash.clone(), error.message);
+                    continue;
+                }
+            }
+        }
 
         // the query's live members = root rows + related-output child rows, keyed
         // by (table, pk). collecting into one set lets the diff/refcount logic
@@ -2055,7 +2229,7 @@ pub(crate) fn recompute_group_with_rehydrate(
                 return Ok(());
             }
 
-            let pooled = if computed.contains(&q.hash) && !rehydrate_query {
+            let pooled = if was_computed && !rehydrate_query {
                 pooled_root_rows(db, tables, spec, ast, &durable, &touched, isolate_errors)?
             } else {
                 None
@@ -2107,8 +2281,10 @@ pub(crate) fn recompute_group_with_rehydrate(
             errors.insert(q.hash.clone(), error.message);
             continue;
         }
-        if computed.insert(q.hash.clone()) {
-            set_query_state(db, group, &q.hash)?;
+        let next_count = (simple && ast.limit.is_some()).then_some(live.len() as i64);
+        if !was_computed || stored_count != Some(next_count) {
+            computed.insert(q.hash.clone(), next_count);
+            set_query_state(db, group, &q.hash, next_count)?;
         }
         values.extend(query_values);
 

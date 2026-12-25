@@ -204,7 +204,70 @@ fn steady_pull_read_cost() {
         println!("  {n:4} x {}", Meter::short(sql));
     }
     assert!(h.stmts < 24, "steady pull issued {} statements", h.stmts);
-    assert!(h.rows < 500, "steady pull read {} rows", h.rows);
+    assert!(h.rows < 100, "steady pull read {} rows", h.rows);
+}
+
+#[test]
+fn non_binding_limit_window_updates_incrementally() {
+    let mut h = Meter::new();
+    let tables = item_tables();
+    init_schema(&mut h, &tables).unwrap();
+    init_query_schema(&mut h).unwrap();
+    for i in 0..300 {
+        h.db.exec(
+            "INSERT INTO item_record VALUES (?, ?, ?, 0, NULL)",
+            &[
+                SqlValue::Text(format!("i{i}")),
+                SqlValue::Text(format!("label{i}")),
+                SqlValue::Real(i as f64),
+            ],
+        )
+        .unwrap();
+    }
+    let ast = json!({
+        "table": "item",
+        "where": { "type": "simple", "op": "=", "left": { "type": "column", "name": "done" },
+                   "right": { "type": "literal", "value": false } },
+        "orderBy": [["rank", "desc"]],
+        "limit": 4096,
+    });
+    let first = h
+        .transaction(|db| {
+            handle_query_pull(
+                db,
+                &tables,
+                4096,
+                &json!({
+                    "clientID": "c1", "clientGroupID": "g1", "cookie": Value::Null,
+                    "queries": { "version": 1, "patch": [{ "op": "put", "hash": "live", "ast": ast }] },
+                }),
+                "u1",
+            )
+        })
+        .unwrap();
+    h.db.exec(
+        "UPDATE item_record SET item_label = 'updated' WHERE item_id = 'i150'",
+        &[],
+    )
+    .unwrap();
+    h.reset();
+    let steady = h
+        .transaction(|db| {
+            handle_query_pull(
+                db,
+                &tables,
+                4096,
+                &json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": first["cookie"] }),
+                "u1",
+            )
+        })
+        .unwrap();
+    assert_eq!(steady["rowsPatch"].as_array().unwrap().len(), 1);
+    assert!(
+        h.rows < 60,
+        "non-binding limit window read {} rows instead of O(|changed|)",
+        h.rows
+    );
 }
 
 #[test]
@@ -590,7 +653,7 @@ fn abandoned_group_collector_does_not_scan_live_membership() {
              INSERT INTO _zsync_row_refs SELECT 'g-big', 'item',
                '{\"id\":\"big' || i || '\"}', 1, 1, NULL FROM n;
              WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i + 1 FROM n WHERE i < 29999)
-             INSERT INTO _zsync_query_state SELECT 'g-big', 'qs' || i FROM n;
+             INSERT INTO _zsync_query_state (clientGroupID, hash) SELECT 'g-big', 'qs' || i FROM n;
              INSERT INTO _zsync_client_group_seen VALUES ('g-big', 1000000);
              WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i + 1 FROM n WHERE i < 99)
              INSERT INTO _zsync_query_rows SELECT 'g-expired', 'qe', 'item',
@@ -598,11 +661,11 @@ fn abandoned_group_collector_does_not_scan_live_membership() {
              WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i + 1 FROM n WHERE i < 99)
              INSERT INTO _zsync_row_refs SELECT 'g-expired', 'item',
                '{\"id\":\"e' || i || '\"}', 1, 1, NULL FROM n;
-             INSERT INTO _zsync_query_state VALUES ('g-expired', 'qe');
+             INSERT INTO _zsync_query_state (clientGroupID, hash) VALUES ('g-expired', 'qe');
              INSERT INTO _zsync_client_group_seen VALUES ('g-expired', 0);
              INSERT INTO _zsync_query_rows VALUES ('g-orphan', 'qo', 'item', '{\"id\":\"o\"}');
              INSERT INTO _zsync_row_refs VALUES ('g-orphan', 'item', '{\"id\":\"o\"}', 1, 1, NULL);
-             INSERT INTO _zsync_query_state VALUES ('g-orphan', 'qo');",
+             INSERT INTO _zsync_query_state (clientGroupID, hash) VALUES ('g-orphan', 'qo');",
         )
         .unwrap();
     let count = |h: &mut Meter, table: &str, group: &str| -> i64 {
