@@ -1073,26 +1073,44 @@ export class ZeroDO extends DurableObject {
     this.watermarks = new DurableWatermarkState(this.sql)
     ctx.blockConcurrencyWhile(async () => {
       let recoveringTransactionId: string | null = null
+      // one sqlite_master scan per cold wake covers both tx-journal recovery
+      // and orphaned backup snapshot tables; scanning once per table name
+      // billed ~2k reads on every idle object wake.
+      let txTables: string[] = []
+      let bkTables: string[] = []
+      let recoveredCount = 0
       try {
-        let guardsSuspended = false
-        const recovered = this.rollbackAtomicallyWithoutForeignKeys(() => {
-          const transactionIDs = recoverTxJournal(
-            this.sql,
-            'application',
-            (transactionID) => {
-              if (!guardsSuspended) {
-                this.numberGuards?.suspend()
-                guardsSuspended = true
-              }
-              recoveringTransactionId = transactionID
-              this.rollbackPendingTrackedChanges(transactionID)
-            }
+        const transientTables = this.sql
+          .exec(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND (name GLOB '_orez_tx_*' OR name GLOB '_orez_bk_*')"
           )
-          for (const transactionID of transactionIDs)
-            this.deletePendingTrackedChanges(transactionID)
-          return transactionIDs
-        }, false)
-        if (recovered.length) this.invalidateSchemaCaches()
+          .toArray()
+          .map((row) => String(row.name))
+        txTables = transientTables.filter((name) => name.startsWith('_orez_tx_'))
+        bkTables = transientTables.filter((name) => name.startsWith('_orez_bk_'))
+        if (txTables.length > 0) {
+          let guardsSuspended = false
+          const recovered = this.rollbackAtomicallyWithoutForeignKeys(() => {
+            const transactionIDs = recoverTxJournal(
+              this.sql,
+              'application',
+              (transactionID) => {
+                if (!guardsSuspended) {
+                  this.numberGuards?.suspend()
+                  guardsSuspended = true
+                }
+                recoveringTransactionId = transactionID
+                this.rollbackPendingTrackedChanges(transactionID)
+              },
+              txTables
+            )
+            for (const transactionID of transactionIDs)
+              this.deletePendingTrackedChanges(transactionID)
+            return transactionIDs
+          }, false)
+          recoveredCount = recovered.length
+          if (recovered.length) this.invalidateSchemaCaches()
+        }
       } catch (error) {
         // transactionSync has restored the whole failed recovery attempt. retain
         // its durable evidence and keep the object available only for diagnostics.
@@ -1102,7 +1120,8 @@ export class ZeroDO extends DurableObject {
         }
       }
       if (!this.recoveryFailure) {
-        this.dropBackupSnapshotTables()
+        if (recoveredCount > 0) this.dropBackupSnapshotTables()
+        else if (bkTables.length > 0) this.dropBackupSnapshotTables(undefined, bkTables)
         // guards and the retired journal are triggers, which fire only on
         // writes, and the packed ledger reads either journal shape, so the
         // first write reconciles them and an object woken only to read writes
@@ -1214,18 +1233,21 @@ export class ZeroDO extends DurableObject {
     if (this.emptyConfiguredSchema) this.numberGuards = null
   }
 
-  private dropBackupSnapshotTables(id?: string): void {
+  private dropBackupSnapshotTables(id?: string, preScanned?: readonly string[]): void {
     this.backupMaintenance = true
     try {
       this.atomicallySync(() => {
-        const tables = this.sql
-          .exec(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB '_orez_bk_*'"
-          )
-          .toArray()
-        for (const { name } of tables) {
+        const names =
+          preScanned ??
+          this.sql
+            .exec(
+              "SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB '_orez_bk_*'"
+            )
+            .toArray()
+            .map((row) => String(row.name))
+        for (const name of names) {
           if (id !== undefined && !name.startsWith(`_orez_bk_${id}_`)) continue
-          this.sql.exec(`DROP TABLE "${String(name).replaceAll('"', '""')}"`).toArray()
+          this.sql.exec(`DROP TABLE "${name.replaceAll('"', '""')}"`).toArray()
         }
       })
     } finally {
@@ -1821,7 +1843,9 @@ export class ZeroDO extends DurableObject {
       const needsAtomicCapture =
         !!body.track ||
         (!!this.numberGuards && isSqlMutation(sql) && !isSqlRowMutation(sql)) ||
-        (this.cdc.active && (isSqlRowMutation(sql) || this.cdc.capturesSchemaChange(sql)))
+        (isSqlMutation(sql) &&
+          this.cdc.active &&
+          (isSqlRowMutation(sql) || this.cdc.capturesSchemaChange(sql)))
       const result = await this.withSchemaProvisioningWait(() =>
         needsAtomicCapture
           ? this.atomically(() =>

@@ -888,16 +888,24 @@ export function createOrezDataWorker<
     // of an empty namespace persists nothing
     private orezStateTables = false
 
+    private orezQueryOptionalTable<Row = Record<string, unknown>>(
+      statement: string,
+      ...params: unknown[]
+    ): Row[] | null {
+      try {
+        return this.orezStorage.sql.exec(statement, ...params).toArray() as Row[]
+      } catch (error) {
+        if (/no such table/i.test(errorMessage(error))) return null
+        throw error
+      }
+    }
+
     private orezStateTablesExist(): boolean {
       if (this.orezStateTables) return true
-      this.orezStateTables = Boolean(
-        this.orezStorage.sql
-          .exec(
-            `SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ?`,
-            readyTable
-          )
-          .toArray()[0]
+      const rows = this.orezQueryOptionalTable(
+        `SELECT 1 AS found FROM ${readyTable} LIMIT 1`
       )
+      this.orezStateTables = rows !== null
       return this.orezStateTables
     }
 
@@ -1102,11 +1110,12 @@ export function createOrezDataWorker<
 
     private orezApplicationSchemaReady(): boolean {
       if (this.orezReadyVersion === schemaVersion) return true
-      if (!this.orezStateTablesExist()) return false
-      const stored = this.orezStorage.sql
-        .exec(`SELECT version FROM ${readyTable} WHERE id = 1`)
-        .toArray()[0]
-      if (stored?.version !== schemaVersion) return false
+      const rows = this.orezQueryOptionalTable<{ version?: unknown }>(
+        `SELECT version FROM ${readyTable} WHERE id = 1`
+      )
+      if (rows === null) return false
+      this.orezStateTables = true
+      if (rows[0]?.version !== schemaVersion) return false
       this.orezReadyVersion = schemaVersion
       return true
     }
@@ -1153,14 +1162,12 @@ export function createOrezDataWorker<
     }
 
     private orezRestoreInProgress(): boolean {
-      return (
-        this.orezStateTablesExist() &&
-        Boolean(
-          this.orezStorage.sql
-            .exec(`SELECT id FROM ${restoreTable} WHERE id = 1`)
-            .toArray()[0]
-        )
+      const rows = this.orezQueryOptionalTable(
+        `SELECT id FROM ${restoreTable} WHERE id = 1`
       )
+      if (rows === null) return false
+      this.orezStateTables = true
+      return Boolean(rows[0])
     }
 
     private orezSchemaAttemptKey(): string {

@@ -130,6 +130,11 @@ interface ManifestRow {
   state: unknown
 }
 
+function isMissingTableError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return /no such table/i.test(message)
+}
+
 function manifestTableExists(sql: DurableSqlStorage): boolean {
   return (
     sql
@@ -789,14 +794,21 @@ function restoreSchemaSnapshot(
  * atomic storage transaction.
  */
 export function commitTxJournal(sql: DurableSqlStorage, txID: string): void {
-  if (manifestTableExists(sql)) {
-    for (const row of manifestRows(sql, txID)) {
+  try {
+    const rows = manifestRows(sql, txID)
+    for (const row of rows) {
       if (row.snapshot) dropTable(sql, row.snapshot)
     }
-    sql.exec(`DELETE FROM "${TX_MANIFEST_TABLE}" WHERE tx_id = ?`, txID)
+    if (rows.length > 0) {
+      sql.exec(`DELETE FROM "${TX_MANIFEST_TABLE}" WHERE tx_id = ?`, txID)
+    }
+  } catch (error) {
+    if (!isMissingTableError(error)) throw error
   }
-  if (schemaTableExists(sql)) {
+  try {
     sql.exec(`DELETE FROM "${TX_SCHEMA_TABLE}" WHERE tx_id = ?`, txID)
+  } catch (error) {
+    if (!isMissingTableError(error)) throw error
   }
 }
 
@@ -1374,14 +1386,23 @@ export function snapshotSideEffectWriteTables(
 export function recoverTxJournal(
   sql: DurableSqlStorage,
   owner?: string,
-  beforeRollback?: (txID: string) => void
+  beforeRollback?: (txID: string) => void,
+  preScannedTxTables?: readonly string[]
 ): string[] {
+  const txTables =
+    preScannedTxTables ??
+    sql
+      .exec(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '\\_orez\\_tx\\_%' ESCAPE '\\'"
+      )
+      .toArray()
+      .map((row) => String(row.name))
+  if (txTables.length === 0) return []
+  const txTableSet = new Set(txTables)
   const recovered: string[] = []
   const transactionIDs = new Set<string>()
   for (const table of [TX_MANIFEST_TABLE, TX_SCHEMA_TABLE]) {
-    const exists =
-      table === TX_MANIFEST_TABLE ? manifestTableExists(sql) : schemaTableExists(sql)
-    if (!exists) continue
+    if (!txTableSet.has(table)) continue
     const txRows =
       owner === undefined
         ? sql.exec(`SELECT DISTINCT tx_id FROM ${quoteIdent(table)}`).toArray()
@@ -1403,21 +1424,27 @@ export function recoverTxJournal(
   // killed tx. live transactions (any owner) are protected by their manifest
   // rows, which are created atomically with the snapshot table.
   const referenced = new Set(
-    manifestTableExists(sql)
+    txTableSet.has(TX_MANIFEST_TABLE)
       ? sql
           .exec(`SELECT snapshot FROM "${TX_MANIFEST_TABLE}" WHERE snapshot IS NOT NULL`)
           .toArray()
           .map((row) => String(row.snapshot))
       : []
   )
-  const orphanTables = sql
-    .exec(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '\\_orez\\_tx\\_%' ESCAPE '\\' AND name != ?",
-      TX_MANIFEST_TABLE
-    )
-    .toArray()
-    .map((row) => String(row.name))
-    .filter((name) => name !== TX_SCHEMA_TABLE && !referenced.has(name))
+  const candidateOrphans =
+    recovered.length > 0
+      ? sql
+          .exec(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '\\_orez\\_tx\\_%' ESCAPE '\\' AND name != ?",
+            TX_MANIFEST_TABLE
+          )
+          .toArray()
+          .map((row) => String(row.name))
+      : txTables
+  const orphanTables = candidateOrphans.filter(
+    (name) =>
+      name !== TX_MANIFEST_TABLE && name !== TX_SCHEMA_TABLE && !referenced.has(name)
+  )
   for (const name of orphanTables) dropTable(sql, name)
 
   return recovered

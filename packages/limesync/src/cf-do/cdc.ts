@@ -711,29 +711,44 @@ export class TransactionalCdc {
   #undrained = 0
   #pendingReady = false
   #captureStale = false
+  #loaded = false
 
-  constructor(private readonly sql: DurableSqlStorage) {
-    // the capture tables include the pending journal, so without them no
-    // capture row can be waiting to drain
-    const captured = this.tableExists(CDC_TABLES)
-    if (captured) this.ensureTables()
-    this.#registrations = this.loadRegistrations()
-    this.#active = this.#registrations.size > 0
-    this.loadDrainMark(captured)
-    this.#captureStale = this.hasStaleCapture()
+  constructor(private readonly sql: DurableSqlStorage) {}
+
+  private ensureLoaded(): void {
+    if (this.#loaded) return
+    this.#loaded = true
+    try {
+      const registrations = this.loadRegistrations()
+      const captured = registrations !== null
+      this.#registrations = registrations ?? new Map()
+      this.#active = this.#registrations.size > 0
+      this.loadDrainMark(captured)
+      this.#captureStale = this.hasStaleCapture(captured)
+    } catch (error) {
+      this.#loaded = false
+      throw error
+    }
   }
 
-  private loadDrainMark(pendingExists = this.tableExists(PENDING_CHANGES_TABLE)): void {
+  private loadDrainMark(probePending = true): void {
     this.#drained = 0
     this.#undrained = 0
-    if (!pendingExists) return
-    const row = this.sql
-      .exec(
-        'SELECT COALESCE(MAX(id), 0) AS last, ' +
-          "COALESCE(MIN(CASE WHEN transaction_id = '' THEN id END), 0) AS undrained " +
-          `FROM ${PENDING_CHANGES_TABLE}`
-      )
-      .one()
+    if (!probePending) return
+    let row: Record<string, unknown> | undefined
+    try {
+      row = this.sql
+        .exec(
+          'SELECT COALESCE(MAX(id), 0) AS last, ' +
+            "COALESCE(MIN(CASE WHEN transaction_id = '' THEN id END), 0) AS undrained " +
+            `FROM ${PENDING_CHANGES_TABLE}`
+        )
+        .one()
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (/no such table/i.test(message)) return
+      throw error
+    }
     this.#drained = Number(row?.last ?? 0)
     this.#undrained = Number(row?.undrained ?? 0)
   }
@@ -745,13 +760,15 @@ export class TransactionalCdc {
    * object that is only read never pays the rebuild.
    */
   get captureStale(): boolean {
+    this.ensureLoaded()
     return this.#captureStale
   }
 
-  private hasStaleCapture(): boolean {
+  private hasStaleCapture(pendingMayExist = true): boolean {
     for (const registration of this.#registrations.values()) {
       if (registration.version !== CDC_SCHEMA_VERSION) return true
     }
+    if (!pendingMayExist) return false
     return this.pendingAutoincrement()
   }
 
@@ -772,8 +789,10 @@ export class TransactionalCdc {
    * pass through the owner's write path.
    */
   upgradeCapture(): void {
+    this.ensureLoaded()
     this.#captureStale = false
     try {
+      if (this.#registrations.size > 0) this.ensureTables()
       this.rebuildStaleTriggers()
       // a journal still holding rows keeps its ids until a later upgrade
       if (
@@ -798,6 +817,7 @@ export class TransactionalCdc {
    * id exceeds every remaining one, is still drained.
    */
   pendingRowsDeleted(): void {
+    this.ensureLoaded()
     if (this.#drained === 0) return
     this.#drained = Number(
       this.sql
@@ -830,6 +850,7 @@ export class TransactionalCdc {
   }
 
   get active(): boolean {
+    this.ensureLoaded()
     return this.#active
   }
 
@@ -853,18 +874,26 @@ export class TransactionalCdc {
     this.#verified.clear()
     this.#context = undefined
     this.#pendingReady = false
-    this.loadDrainMark()
+    this.#loaded = true
     const registrations = this.loadRegistrations()
-    this.#registrations = registrations
+    const captured = registrations !== null
+    this.loadDrainMark(true)
+    this.#registrations = registrations ?? new Map()
     this.#active = this.#registrations.size > 0
-    this.#captureStale = this.hasStaleCapture()
+    this.#captureStale = this.hasStaleCapture(captured)
   }
 
-  private loadRegistrations(): Map<string, Registration> {
+  private loadRegistrations(): Map<string, Registration> | null {
     // reload runs before journal rollback; even no-op schema writes can prevent
     // workerd from disabling foreign keys around parent-table restoration.
-    if (!this.tableExists(CDC_TABLES)) return new Map()
-    const rows = this.sql.exec(`SELECT * FROM ${quoteIdent(CDC_TABLES)}`).toArray()
+    let rows: Array<Record<string, unknown>>
+    try {
+      rows = this.sql.exec(`SELECT * FROM ${quoteIdent(CDC_TABLES)}`).toArray()
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (/no such table/i.test(message)) return null
+      throw error
+    }
     const registrations = new Map<string, Registration>()
     for (const row of rows) {
       const physicalTable = String(row.physical_table ?? '')
@@ -893,8 +922,8 @@ export class TransactionalCdc {
         )
       }
 
-      const publish = Number(row.publish)
-      const version = Number(row.schema_version)
+      const publish = row.publish === undefined ? 1 : Number(row.publish)
+      const version = row.schema_version === undefined ? 0 : Number(row.schema_version)
       if (
         (publish !== 0 && publish !== 1) ||
         !Number.isSafeInteger(version) ||
@@ -992,6 +1021,7 @@ export class TransactionalCdc {
 
   /** Private vs synced for an already-registered physical table. */
   tableVisibility(physicalTable: string): 'private' | 'synced' | null {
+    this.ensureLoaded()
     const registration = this.registered(physicalTable)
     if (!registration) return null
     return registration.publish ? 'synced' : 'private'
@@ -1006,10 +1036,12 @@ export class TransactionalCdc {
    * its deletes would never reach the changefeed.
    */
   coversRowUndo(physicalTable: string): boolean {
+    this.ensureLoaded()
     return this.#registrations.has(physicalTable) && this.#verified.has(physicalTable)
   }
 
   capturesTable(tableName: string): boolean {
+    this.ensureLoaded()
     return (
       this.#active &&
       [...this.#registrations.values()].some(
@@ -1020,6 +1052,7 @@ export class TransactionalCdc {
 
   /** True when a DDL statement must atomically suspend and rebuild CDC triggers. */
   capturesSchemaChange(sql: string): boolean {
+    this.ensureLoaded()
     return schemaChangeTargets(sql).some((table) => this.#registrations.has(table))
   }
 
@@ -1036,6 +1069,7 @@ export class TransactionalCdc {
    * storage transaction so capture is never observably disabled.
    */
   beginSchemaChange(sql: string): SuspendedCdcTable[] {
+    this.ensureLoaded()
     const suspended: SuspendedCdcTable[] = []
     for (const physicalTableName of schemaChangeTargets(sql)) {
       const registration = this.registered(physicalTableName)
@@ -1054,6 +1088,7 @@ export class TransactionalCdc {
 
   /** Re-introspect changed tables and rebuild their triggers from the live shape. */
   finishSchemaChange(suspended: SuspendedCdcTable[]): void {
+    this.ensureLoaded()
     for (const registration of suspended) {
       if (this.ensureTable(registration, true)) continue
       this.sql.exec(
@@ -1121,6 +1156,7 @@ export class TransactionalCdc {
     refresh = false,
     authoritative = refresh
   ): boolean {
+    this.ensureLoaded()
     const physicalTableName = String(registration.physicalTableName || '')
     const cached = this.registered(physicalTableName)
     const tableName =
@@ -1213,6 +1249,7 @@ export class TransactionalCdc {
 
   /** Replace the captured-table set with the caller's authoritative list. */
   syncTables(registrations: CdcTableRegistration[]): void {
+    this.ensureLoaded()
     const desired = new Map<string, CdcTableRegistration>()
     for (const registration of registrations ?? []) {
       const physicalTableName = String(registration?.physicalTableName || '')
@@ -1248,6 +1285,7 @@ export class TransactionalCdc {
 
   /** Name the transaction the next statement's captured changes belong to. */
   setTransaction(transactionID: string): void {
+    this.ensureLoaded()
     if (!this.#active) return
     this.#context ??= String(
       this.sql
@@ -1265,6 +1303,7 @@ export class TransactionalCdc {
 
   /** The changes captured since the last drain, oldest first. */
   drain(): CapturedRowChange[] {
+    this.ensureLoaded()
     if (!this.#active) return []
     const rows = this.sql
       .exec(

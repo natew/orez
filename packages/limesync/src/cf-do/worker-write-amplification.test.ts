@@ -539,4 +539,102 @@ describe('billable write amplification on a synced namespace', () => {
 
     expect(ns.zero.writeBudget.status().logicalRows).toBe(1)
   })
+
+  it('scans sqlite_master at most once on cold boot and never on schema ready or tx commit', async () => {
+    const { createOrezDataWorker } = await import('./lite-data-worker.js')
+    const nativeDb = new BetterSqlite3(':memory:')
+    nativeDb.exec(
+      'CREATE TABLE _orez_application_schema (id INTEGER PRIMARY KEY CHECK (id = 1), version TEXT NOT NULL)'
+    )
+    nativeDb.exec(
+      "INSERT INTO _orez_application_schema (id, version) VALUES (1, 'v-cold')"
+    )
+    nativeDb.exec('CREATE TABLE item (id TEXT PRIMARY KEY)')
+
+    const masterScans: string[] = []
+    const sql = {
+      exec(statement: string, ...params: unknown[]) {
+        if (/\bsqlite_master\b/i.test(statement)) masterScans.push(statement)
+        const stmt = nativeDb.prepare(statement)
+        if (stmt.reader) {
+          const rows = stmt.all(...params)
+          return {
+            toArray: () => rows,
+            one: () => rows[0],
+            columnNames: stmt.columns().map((column: any) => column.name),
+            rowsWritten: 0,
+            rowsRead: rows.length,
+          }
+        }
+        const info = stmt.run(...params)
+        return {
+          toArray: () => [],
+          one: () => undefined,
+          columnNames: [],
+          rowsWritten: Number(info.changes),
+          rowsRead: 0,
+        }
+      },
+    }
+    let bootPromise: Promise<unknown> = Promise.resolve()
+    const ctx = {
+      id: { name: 'ns:acct-cold-check', toString: () => 'id-cold' },
+      blockConcurrencyWhile(work: () => Promise<unknown>) {
+        bootPromise = work()
+        return bootPromise
+      },
+      waitUntil() {},
+      storage: {
+        sql,
+        get: async () => undefined,
+        put: async () => {},
+        async transaction<T>(work: () => T | Promise<T>) {
+          nativeDb.exec('BEGIN')
+          try {
+            const value = await work()
+            nativeDb.exec('COMMIT')
+            return value
+          } catch (error) {
+            nativeDb.exec('ROLLBACK')
+            throw error
+          }
+        },
+        transactionSync<T>(work: () => T) {
+          nativeDb.exec('BEGIN')
+          try {
+            const value = work()
+            nativeDb.exec('COMMIT')
+            return value
+          } catch (error) {
+            nativeDb.exec('ROLLBACK')
+            throw error
+          }
+        },
+      },
+    }
+    const runtime = createOrezDataWorker({
+      name: 'coldcheck',
+      schema: {
+        version: 'v-cold',
+        publicTables: [{ table: 'item', publicTable: 'public.item' }],
+        migrate: async () => undefined,
+        schema: createSchema({
+          tables: [table('item').columns({ id: string() }).primaryKey('id')],
+        }),
+      },
+    })
+    const zero = new runtime.ZeroDO(ctx as any, {} as any)
+    await bootPromise
+    await zero.applicationSqlQuery('SELECT id FROM item')
+    expect(masterScans).toHaveLength(1)
+
+    // warm the one-shot first-write maintenance, then verify steady-state
+    // journaled transactions never scan sqlite_master on begin or commit
+    beginTxJournal(sql as any, 'tx-cold-warm', 'application')
+    commitTxJournal(sql as any, 'tx-cold-warm')
+    masterScans.length = 0
+    beginTxJournal(sql as any, 'tx-cold', 'application')
+    commitTxJournal(sql as any, 'tx-cold')
+    expect(masterScans).toHaveLength(0)
+  })
 })
