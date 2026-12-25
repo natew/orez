@@ -2868,7 +2868,11 @@ export class ZeroDO extends DurableObject {
           for (let index = 0; index < statements.length; index++) {
             const statement = statements[index]!
             this.assertApplicationSqlSession(session)
-            const track = applicationSqlTrack(statement.metadata)
+            const metadataTrack = applicationSqlTrack(statement.metadata)
+            const track = metadataTrack && {
+              ...metadataTrack,
+              returnRows: statement.returning === true,
+            }
             session.statements++
             try {
               const mutation =
@@ -4157,35 +4161,32 @@ export class ZeroDO extends DurableObject {
     captured: readonly CapturedRowChange[],
     snapshotted: ReadonlySet<string>
   ) {
+    const published: CapturedRowChange[] = []
     const removed: number[] = []
     const kept: number[] = []
     for (const change of captured) {
       const publish = change.publish !== false
       if (!change.transactionID) {
-        if (publish) {
-          this.appendCommittedTrackedChange(
-            change.tableName,
-            change.op,
-            change.rowData,
-            change.oldData
-          )
-        }
+        if (publish) published.push(change)
         removed.push(change.pendingID)
       } else if (snapshotted.has(change.physicalTableName)) {
         ;(publish ? kept : removed).push(change.pendingID)
       }
     }
+    this.appendCommittedTrackedChanges(published)
+    // one json parameter: workerd refuses more than 100 bound values, and one
+    // statement can change any number of rows.
     if (removed.length > 0) {
       this.sql.exec(
-        `DELETE FROM _zero_pending_changes WHERE id IN (${removed.map(() => '?').join(', ')})`,
-        ...removed
+        'DELETE FROM _zero_pending_changes WHERE id IN (SELECT value FROM json_each(?))',
+        JSON.stringify(removed)
       )
       this.cdc.pendingRowsDeleted()
     }
     if (kept.length > 0) {
       this.sql.exec(
-        `UPDATE _zero_pending_changes SET undoable = 0 WHERE id IN (${kept.map(() => '?').join(', ')})`,
-        ...kept
+        'UPDATE _zero_pending_changes SET undoable = 0 WHERE id IN (SELECT value FROM json_each(?))',
+        JSON.stringify(kept)
       )
     }
   }
@@ -4216,31 +4217,29 @@ export class ZeroDO extends DurableObject {
       })
       return
     }
-    this.appendCommittedTrackedChange(
-      change.tableName,
-      change.op,
-      change.rowData,
-      change.oldData
-    )
+    this.appendCommittedTrackedChanges([change])
   }
 
-  private appendCommittedTrackedChange(
-    tableName: string,
-    op: 'INSERT' | 'UPDATE' | 'DELETE',
-    rowData: Record<string, unknown> | null,
-    oldData: Record<string, unknown> | null
+  private appendCommittedTrackedChanges(
+    changes: readonly Pick<
+      CapturedRowChange,
+      'tableName' | 'op' | 'rowData' | 'oldData'
+    >[]
   ) {
+    if (changes.length === 0) return
     this.watermarks.ensureTables()
-    const watermark = this.watermarks.next()
-    this.sql.exec(
-      'INSERT INTO _zero_changes (watermark, table_name, op, row_data, old_data) VALUES (?, ?, ?, ?, ?)',
-      watermark,
-      tableName,
-      op,
-      rowData ? JSON.stringify(rowData) : null,
-      oldData ? JSON.stringify(oldData) : null
-    )
-    this.watermarks.mark(watermark)
+    const first = this.watermarks.next()
+    for (const [index, { tableName, op, rowData, oldData }] of changes.entries()) {
+      this.sql.exec(
+        'INSERT INTO _zero_changes (watermark, table_name, op, row_data, old_data) VALUES (?, ?, ?, ?, ?)',
+        first + index,
+        tableName,
+        op,
+        rowData ? JSON.stringify(rowData) : null,
+        oldData ? JSON.stringify(oldData) : null
+      )
+    }
+    this.watermarks.mark(first + changes.length - 1)
     if (this.changeLogRetention) {
       this.pruneChanges(this.changeLogRetention)
     }

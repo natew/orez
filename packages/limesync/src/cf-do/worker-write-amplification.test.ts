@@ -36,6 +36,8 @@ function createSqliteStorage() {
   const totalChanges = () =>
     Number(nativeDb.prepare('SELECT total_changes() AS c').get().c)
   const exec = (sql: string, ...params: unknown[]) => {
+    // the limit workerd sets on every durable object database
+    if (params.length > 100) throw new Error('too many SQL variables')
     const before = totalChanges()
     const stmt = nativeDb.prepare(sql)
     let rows: Array<Record<string, unknown>> = []
@@ -698,6 +700,7 @@ describe('billable write amplification on a synced namespace', () => {
       {
         sql: "UPDATE user SET name = 'updated' WHERE id = 'u1' RETURNING id, name",
         returning: true,
+        metadata: { kind: 'update', table: 'user', publicTable: 'user' },
       },
     ])
     expect(ret).toEqual({ rows: [{ id: 'u1', name: 'updated' }], changes: 1 })
@@ -707,5 +710,26 @@ describe('billable write amplification on a synced namespace', () => {
         .exec("SELECT table_name, op FROM _zero_changes WHERE table_name = 'user'")
         .toArray()
     ).toEqual([{ table_name: 'user', op: 'UPDATE' }])
+  })
+
+  it('publishes one statement that changes more synced rows than workerd binds values', async () => {
+    const ns = await controlNamespace()
+    for (let index = 0; index < 101; index++)
+      ns.sql.exec(`INSERT INTO file VALUES ('many-${index}', 'p1', 'seed')`)
+    ns.zero.cdc.drain()
+    ns.sql.exec('DELETE FROM _zero_pending_changes')
+    ns.zero.cdc.pendingRowsDeleted()
+
+    const [result] = await ns.zero.runApplicationSqlBatch([
+      { sql: "UPDATE file SET body = 'changed' WHERE id LIKE 'many-%'" },
+    ])
+
+    expect(result).toEqual({ rows: [], changes: 101 })
+    expect(
+      ns.sql.exec("SELECT COUNT(*) AS n FROM _zero_changes WHERE table_name = 'file'").one()
+    ).toEqual({ n: 101 })
+    expect(ns.sql.exec('SELECT COUNT(*) AS n FROM _zero_pending_changes').one()).toEqual({
+      n: 0,
+    })
   })
 })
