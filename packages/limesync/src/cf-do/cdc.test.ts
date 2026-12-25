@@ -292,6 +292,28 @@ describe('TransactionalCdc', () => {
     expect(cdc.capturesTable('public.item')).toBe(true)
   })
 
+  it('captures the next write when the first load of a woken object fails', () => {
+    const { sql } = createSqliteStorage()
+    sql.exec('CREATE TABLE item (id INTEGER PRIMARY KEY, body TEXT)')
+    new TransactionalCdc(sql).syncTables([
+      { physicalTableName: 'item', tableName: 'public.item' },
+    ])
+    let failing = true
+    const woken = new TransactionalCdc({
+      exec(statement: string, ...params: unknown[]) {
+        if (failing) throw new Error('storage unavailable')
+        return sql.exec(statement, ...params)
+      },
+    } as DurableSqlStorage)
+    expect(() => woken.reload()).toThrow('storage unavailable')
+    failing = false
+
+    expect(woken.active).toBe(true)
+    woken.setTransaction('')
+    sql.exec("INSERT INTO item VALUES (1, 'a')")
+    expect(woken.drain().map(({ op }) => op)).toEqual(['INSERT'])
+  })
+
   it('invalidates trigger verification even when corrupt metadata makes reload fail', () => {
     const { nativeDb, sql } = createSqliteStorage()
     sql.exec('CREATE TABLE kept (id INTEGER PRIMARY KEY)')

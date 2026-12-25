@@ -710,25 +710,26 @@ export class TransactionalCdc {
   #drained = 0
   #undrained = 0
   #pendingReady = false
-  #captureStale = false
+  // undefined until a write asks: telling costs a sqlite_master scan
+  #captureStale: boolean | undefined = false
   #loaded = false
 
   constructor(private readonly sql: DurableSqlStorage) {}
 
   private ensureLoaded(): void {
     if (this.#loaded) return
+    const registrations = this.loadRegistrations()
+    this.loadDrainMark(registrations !== null)
+    this.adopt(registrations)
+  }
+
+  // the last step of a load, so one that throws leaves the state unloaded and
+  // the next access tries again instead of writing with capture off
+  private adopt(registrations: Map<string, Registration> | null): void {
+    this.#registrations = registrations ?? new Map()
+    this.#active = this.#registrations.size > 0
+    this.#captureStale = registrations === null ? false : undefined
     this.#loaded = true
-    try {
-      const registrations = this.loadRegistrations()
-      const captured = registrations !== null
-      this.#registrations = registrations ?? new Map()
-      this.#active = this.#registrations.size > 0
-      this.loadDrainMark(captured)
-      this.#captureStale = this.hasStaleCapture(captured)
-    } catch (error) {
-      this.#loaded = false
-      throw error
-    }
   }
 
   private loadDrainMark(probePending = true): void {
@@ -761,14 +762,13 @@ export class TransactionalCdc {
    */
   get captureStale(): boolean {
     this.ensureLoaded()
-    return this.#captureStale
+    return (this.#captureStale ??= this.hasStaleCapture())
   }
 
-  private hasStaleCapture(pendingMayExist = true): boolean {
+  private hasStaleCapture(): boolean {
     for (const registration of this.#registrations.values()) {
       if (registration.version !== CDC_SCHEMA_VERSION) return true
     }
-    if (!pendingMayExist) return false
     return this.pendingAutoincrement()
   }
 
@@ -874,13 +874,9 @@ export class TransactionalCdc {
     this.#verified.clear()
     this.#context = undefined
     this.#pendingReady = false
-    this.#loaded = true
     const registrations = this.loadRegistrations()
-    const captured = registrations !== null
-    this.loadDrainMark(true)
-    this.#registrations = registrations ?? new Map()
-    this.#active = this.#registrations.size > 0
-    this.#captureStale = this.hasStaleCapture(captured)
+    this.loadDrainMark()
+    this.adopt(registrations)
   }
 
   private loadRegistrations(): Map<string, Registration> | null {

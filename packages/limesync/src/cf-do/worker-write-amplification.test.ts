@@ -576,6 +576,11 @@ describe('billable write amplification on a synced namespace', () => {
         }
       },
     }
+    // a synced namespace holds capture tables, whose own upkeep must not scan either
+    new TransactionalCdc(sql as any).syncTables([
+      { physicalTableName: 'item', tableName: 'public.item' },
+    ])
+    masterScans.length = 0
     let bootPromise: Promise<unknown> = Promise.resolve()
     const ctx = {
       id: { name: 'ns:acct-cold-check', toString: () => 'id-cold' },
