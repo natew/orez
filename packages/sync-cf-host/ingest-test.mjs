@@ -659,8 +659,9 @@ try {
   assert.ok(Number.isSafeInteger(upstreamBudget.logicalRows))
   assert.ok(upstreamBudget.billableRows > upstreamBudget.logicalRows)
 
-  // a changes request that began before APP committed may still be in flight
-  // when the delegated response arrives. the push must wait through that stale
+  // a push right after a completed round reaches APP without waiting for the
+  // changes request in flight, which may still be open when the delegated
+  // response arrives. the push must then wait through that stale
   // round and run one new ingest before it journals the lmid, so the effect
   // row and the acknowledgement land together in the next pull.
   const concurrentNamespace = `concurrent-${crypto.randomUUID()}`
@@ -700,7 +701,12 @@ try {
     queries: allItemsQueries,
   })
   assert.equal(concurrentInitial.status, 200)
-  await setConcurrentControl({ appHeld: true })
+  await setConcurrentControl({ appHeld: true, changesHeld: true })
+  const staleNotifyPending = fetch(`${concurrentOrigin}/notify`, {
+    method: 'POST',
+    headers: { 'x-admin-key': 'ingest-harness-admin' },
+  })
+  await waitForConcurrentControl('changesActive')
   const concurrentPushPending = concurrentPost('/push', {
     clientGroupID: 'concurrent-group',
     pushVersion: 1,
@@ -723,12 +729,6 @@ try {
     ],
   })
   await waitForConcurrentControl('appActive')
-  await setConcurrentControl({ changesHeld: true })
-  const staleNotifyPending = fetch(`${concurrentOrigin}/notify`, {
-    method: 'POST',
-    headers: { 'x-admin-key': 'ingest-harness-admin' },
-  })
-  await waitForConcurrentControl('changesActive')
   await setConcurrentControl({ appHeld: false })
   await waitForConcurrentControl('appCompleted')
   await Bun.sleep(100)

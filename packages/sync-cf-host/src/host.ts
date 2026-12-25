@@ -86,6 +86,7 @@ const WAKE_SUBSCRIBER_TAG = 'orez:wake-subscriber'
 const IDENTITY_HEADER = 'x-orez-sync-identity'
 const WAKE_ISSUED_AT_HEADER = 'x-orez-wake-issued-at'
 const DEFAULT_SNAPSHOT_PAGE_ROWS = 2_000
+const PUSH_BARRIER_MS = 30_000
 // a fresh replica pages every modeled table; the first page of each is small
 // and fetched concurrently so the snapshot costs one round trip, not one per table.
 const SNAPSHOT_PREFETCH_PAGE_ROWS = 250
@@ -940,6 +941,7 @@ export function createSyncDurableObject<
     // during the replay wait for it instead of racing past into an empty hub.
     #realtimeReady: Promise<void> | null = null
     #ingestPromise: Promise<number> | null = null
+    #ingestedAt = 0
     // set by a commit notification that reached a running alarm's ingest late
     #notifyPending = false
     #recordingIngestBillable = false
@@ -2175,11 +2177,17 @@ export function createSyncDurableObject<
           const targets = snapshotCompleted ? null : this.#wakeTargets(startingWatermark)
           await this.#enqueueWake('__upstream__', changedTables, targets)
         }
+        this.#ingestedAt = Date.now()
         return total
-      })().finally(() => {
-        this.#snapshotPrefetch = null
-        this.#ingestPromise = null
-      })
+      })()
+        .catch((error: unknown) => {
+          this.#ingestedAt = 0
+          throw error
+        })
+        .finally(() => {
+          this.#snapshotPrefetch = null
+          this.#ingestPromise = null
+        })
       return this.#ingestPromise
     }
 
@@ -3337,10 +3345,13 @@ export function createSyncDurableObject<
         if (clientGroupID) this.#beginActivePull(clientGroupID)
         try {
           // pull and push both establish the upstream schema and snapshot barrier.
+          // a push right after a completed round already has it, and reads its own
+          // effects in the round that follows the mutation.
           const ingestStarted = performance.now()
           const fetchesBefore = this.#upstreamFetches
           try {
-            await this.#ingest(upstreamPath)
+            if (route === '/pull' || Date.now() - this.#ingestedAt > PUSH_BARRIER_MS)
+              await this.#ingest(upstreamPath)
           } catch (error) {
             return errorResponse(error)
           }
