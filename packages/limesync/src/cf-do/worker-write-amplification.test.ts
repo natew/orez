@@ -673,7 +673,9 @@ describe('billable write amplification on a synced namespace', () => {
     expect(res).toEqual({ rows: [], changes: 1 })
     expect(ns.written.reduce((sum, w) => sum + w.rows, 0)).toBe(1)
     expect(
-      ns.written.some((w) => /_zero_pending_changes|_orez_tx_schema|_orez_cdc_context/i.test(w.sql))
+      ns.written.some((w) =>
+        /_zero_pending_changes|_orez_tx_schema|_orez_cdc_context/i.test(w.sql)
+      )
     ).toBe(false)
 
     // a failure mid-batch rolls back every earlier statement atomically via transactionSync
@@ -701,7 +703,9 @@ describe('billable write amplification on a synced namespace', () => {
     expect(ret).toEqual({ rows: [{ id: 'u1', name: 'updated' }], changes: 1 })
     expect(didCommit).toEqual([{ published: true, changedData: true }])
     expect(
-      ns.sql.exec("SELECT table_name, op FROM _zero_changes WHERE table_name = 'user'").toArray()
+      ns.sql
+        .exec("SELECT table_name, op FROM _zero_changes WHERE table_name = 'user'")
+        .toArray()
     ).toEqual([{ table_name: 'user', op: 'UPDATE' }])
   })
 })

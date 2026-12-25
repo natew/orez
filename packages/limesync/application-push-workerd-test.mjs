@@ -23,7 +23,8 @@ export class BudgetProbe extends BudgetBase {
     )
     const client = this.applicationSqlLocalClient('budget')
     await client.registerTables([{ table: 'comment', publicTable: 'comment', publish: false }])
-    await client.exec("INSERT INTO comment VALUES ('kept', 1) RETURNING id")
+    // a transaction, so the journal's own first writes land before the budget is primed.
+    await client.transaction(null, (tx) => tx.exec("INSERT INTO comment VALUES ('kept', 1) RETURNING id"))
     this.sql.exec('CREATE TABLE budget_padding (id INTEGER PRIMARY KEY)')
     // real metered writes put the next journal marker + RETURNING insert over 56.
     const padding = 52 - this.writeBudget.status().windowRows

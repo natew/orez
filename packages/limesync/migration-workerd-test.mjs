@@ -381,7 +381,7 @@ try {
     rowsWritten: 65,
     sessions: 3,
     readSessions: 1,
-    statements: 108,
+    statements: 107,
     callbacks: 0,
   })
   // the retained ledger history must add no scan or snapshot cost.
