@@ -86,6 +86,14 @@ async function createWorkerCore() {
     windowMs: 300_000,
     now: () => 1,
   })
+  zero.requestsSinceBoot = {
+    fetch: 0,
+    applicationSqlSessions: 0,
+    applicationSqlReadSessions: 0,
+    applicationSqlWriteSessions: 0,
+    sqlStatements: 0,
+  }
+  zero.writeGrantWaitMs = { record() {} }
   zero.tableSchemas = new Map()
   zero.schemaTables = new Set<string>()
   zero.pendingChangesSchemaReady = false
@@ -641,5 +649,59 @@ describe('billable write amplification on a synced namespace', () => {
     beginTxJournal(sql as any, 'tx-cold', 'application')
     commitTxJournal(sql as any, 'tx-cold')
     expect(masterScans).toHaveLength(0)
+  })
+
+  it('runs a synchronous private-table batch with zero tx-journal or pending-changes writes and atomic rollback', async () => {
+    const ns = await controlNamespace()
+    ns.zero.cdc.syncTables([
+      { physicalTableName: 'user', tableName: 'user' },
+      { physicalTableName: 'file', tableName: 'file', publish: false },
+    ])
+    ns.zero.cdc.drain()
+
+    // warm the context row to '' once; every later sync batch writes only the application rows
+    await ns.zero.runApplicationSqlBatch([
+      { sql: "UPDATE file SET body = 'warm' WHERE id = 'f1'" },
+    ])
+
+    ns.start()
+    const [res] = await ns.zero.runApplicationSqlBatch([
+      { sql: "UPDATE file SET body = 'sync-batch' WHERE id = 'f1'" },
+    ])
+    ns.stop()
+
+    expect(res).toEqual({ rows: [], changes: 1 })
+    expect(ns.written.reduce((sum, w) => sum + w.rows, 0)).toBe(1)
+    expect(
+      ns.written.some((w) => /_zero_pending_changes|_orez_tx_schema|_orez_cdc_context/i.test(w.sql))
+    ).toBe(false)
+
+    // a failure mid-batch rolls back every earlier statement atomically via transactionSync
+    await expect(
+      ns.zero.runApplicationSqlBatch([
+        { sql: "UPDATE file SET body = 'rolled-back' WHERE id = 'f1'" },
+        { sql: "INSERT INTO user (id, name) VALUES ('u1', 'dup-pk')" },
+      ])
+    ).rejects.toThrow(/UNIQUE constraint failed/)
+    expect(ns.sql.exec("SELECT body FROM file WHERE id = 'f1'").one()).toEqual({
+      body: 'sync-batch',
+    })
+
+    // synced tables mutated in a sync batch still publish cleanly, and roll back on error
+    const didCommit: Array<{ published: boolean; changedData: boolean }> = []
+    ns.zero.applicationSqlDidCommit = (published: boolean, changedData: boolean) => {
+      didCommit.push({ published, changedData })
+    }
+    const [ret] = await ns.zero.runApplicationSqlBatch([
+      {
+        sql: "UPDATE user SET name = 'updated' WHERE id = 'u1' RETURNING id, name",
+        returning: true,
+      },
+    ])
+    expect(ret).toEqual({ rows: [{ id: 'u1', name: 'updated' }], changes: 1 })
+    expect(didCommit).toEqual([{ published: true, changedData: true }])
+    expect(
+      ns.sql.exec("SELECT table_name, op FROM _zero_changes WHERE table_name = 'user'").toArray()
+    ).toEqual([{ table_name: 'user', op: 'UPDATE' }])
   })
 })

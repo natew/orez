@@ -4,7 +4,7 @@ import type { TrackedOperation } from './tx-journal.js'
 import type { DurableSqlStorage } from './watermark.js'
 
 /** Bump whenever the generated trigger bodies change. */
-export const CDC_SCHEMA_VERSION = 4
+export const CDC_SCHEMA_VERSION = 5
 
 export const PENDING_CHANGES_TABLE = '_zero_pending_changes'
 const CDC_TABLES = '_orez_cdc_tables'
@@ -699,6 +699,7 @@ interface Registration {
  */
 export class TransactionalCdc {
   #active = false
+  #hasPublished = false
   #registrations = new Map<string, Registration>()
   #verified = new Set<string>()
   // what the context row holds (unknown after an aborted transaction), and
@@ -707,6 +708,7 @@ export class TransactionalCdc {
   // statement that never drained (a foreign-key action of DDL): the first
   // drain still takes those, from the oldest.
   #context: string | undefined
+  #sawOpenTransaction = false
   #drained = 0
   #undrained = 0
   #pendingReady = false
@@ -727,9 +729,20 @@ export class TransactionalCdc {
   // the next access tries again instead of writing with capture off
   private adopt(registrations: Map<string, Registration> | null): void {
     this.#registrations = registrations ?? new Map()
-    this.#active = this.#registrations.size > 0
+    this.syncFlags()
     this.#captureStale = registrations === null ? false : undefined
     this.#loaded = true
+  }
+
+  private syncFlags(): void {
+    this.#active = this.#registrations.size > 0
+    this.#hasPublished = false
+    for (const registration of this.#registrations.values()) {
+      if (registration.publish) {
+        this.#hasPublished = true
+        break
+      }
+    }
   }
 
   private loadDrainMark(probePending = true): void {
@@ -854,6 +867,11 @@ export class TransactionalCdc {
     return this.#active
   }
 
+  get hasPublishedTables(): boolean {
+    this.ensureLoaded()
+    return this.#hasPublished
+  }
+
   /** Force the next per-table ensure to re-read SQLite's live schema. */
   invalidateSchema(): void {
     this.#verified.clear()
@@ -873,6 +891,7 @@ export class TransactionalCdc {
     // triggers back, so no cached verification can survive even a failed load.
     this.#verified.clear()
     this.#context = undefined
+    this.#sawOpenTransaction = false
     this.#pendingReady = false
     const registrations = this.loadRegistrations()
     this.loadDrainMark()
@@ -1094,7 +1113,7 @@ export class TransactionalCdc {
       this.#registrations.delete(registration.physicalTableName)
       this.#verified.delete(registration.physicalTableName)
     }
-    this.#active = this.#registrations.size > 0
+    this.syncFlags()
   }
 
   private triggerDefinitions(
@@ -1126,10 +1145,27 @@ export class TransactionalCdc {
       `INSERT INTO ${PENDING_CHANGES_TABLE} ` +
       '(transaction_id, physical_table_name, table_name, publish, op, ' +
       'row_journal, old_journal, new_rowid, old_rowid, undoable)'
+
+    if (!registration.publish) {
+      // rollback-only tables only need capture inside an open multi-statement
+      // transaction; outside one, sqlite's storage transaction handles rollback
+      // natively with zero pending-journal writes.
+      const selectHead = `SELECT transaction_id, ${quoteLiteral(registration.physicalTableName)}, ${logicalTable}, 0`
+      const fromOpenTx = `FROM ${quoteIdent(CDC_CONTEXT)} WHERE id = 1 AND transaction_id != ''`
+      return [
+        `CREATE TRIGGER ${insertName} AFTER INSERT ON ${physicalTable} BEGIN ` +
+          `${insertInto} ${selectHead}, 'INSERT', ${newRow}, NULL, ${newRowid}, NULL, 1 ${fromOpenTx}; END`,
+        `CREATE TRIGGER ${updateName} AFTER UPDATE ON ${physicalTable} ` +
+          `WHEN ${changedWhen(columns)} BEGIN ` +
+          `${insertInto} ${selectHead}, 'UPDATE', ${newRow}, ${oldRow}, ${newRowid}, ${oldRowid}, 1 ${fromOpenTx}; END`,
+        `CREATE TRIGGER ${deleteName} AFTER DELETE ON ${physicalTable} BEGIN ` +
+          `${insertInto} ${selectHead}, 'DELETE', NULL, ${oldRow}, NULL, ${oldRowid}, 1 ${fromOpenTx}; END`,
+      ]
+    }
+
     const head =
       `COALESCE((SELECT transaction_id FROM ${quoteIdent(CDC_CONTEXT)} WHERE id = 1), ''), ` +
-      `${quoteLiteral(registration.physicalTableName)}, ${logicalTable}, ` +
-      `${registration.publish ? 1 : 0}`
+      `${quoteLiteral(registration.physicalTableName)}, ${logicalTable}, 1`
 
     return [
       `CREATE TRIGGER ${insertName} AFTER INSERT ON ${physicalTable} BEGIN ` +
@@ -1200,7 +1236,7 @@ export class TransactionalCdc {
         )
         this.#registrations.delete(physicalTableName)
         this.#verified.delete(physicalTableName)
-        this.#active = this.#registrations.size > 0
+        this.syncFlags()
       }
       return false
     }
@@ -1239,7 +1275,7 @@ export class TransactionalCdc {
       })
     }
     this.#verified.add(physicalTableName)
-    this.#active = true
+    this.syncFlags()
     return true
   }
 
@@ -1276,7 +1312,7 @@ export class TransactionalCdc {
       this.#verified.delete(table)
     }
     for (const registration of desired.values()) this.ensureTable(registration, true)
-    this.#active = this.#registrations.size > 0
+    this.syncFlags()
   }
 
   /** Name the transaction the next statement's captured changes belong to. */
@@ -1288,19 +1324,31 @@ export class TransactionalCdc {
         .exec(`SELECT transaction_id FROM ${quoteIdent(CDC_CONTEXT)} WHERE id = 1`)
         .toArray()[0]?.transaction_id ?? ''
     )
-    if (this.#context === transactionID) return
+    if (this.#context === transactionID) {
+      if (transactionID !== '') this.#sawOpenTransaction = true
+      return
+    }
     this.sql.exec(
       `INSERT INTO ${quoteIdent(CDC_CONTEXT)} (id, transaction_id) VALUES (1, ?) ` +
         'ON CONFLICT (id) DO UPDATE SET transaction_id = excluded.transaction_id',
       transactionID
     )
     this.#context = transactionID
+    if (transactionID !== '') this.#sawOpenTransaction = true
   }
 
   /** The changes captured since the last drain, oldest first. */
   drain(): CapturedRowChange[] {
     this.ensureLoaded()
     if (!this.#active) return []
+    if (
+      this.#context === '' &&
+      !this.#hasPublished &&
+      this.#undrained === 0 &&
+      !this.#sawOpenTransaction
+    ) {
+      return []
+    }
     const rows = this.sql
       .exec(
         'SELECT id, transaction_id, physical_table_name, table_name, publish, op, ' +
@@ -1314,6 +1362,7 @@ export class TransactionalCdc {
       )
       .toArray()
     this.#undrained = 0
+    if (this.#context === '') this.#sawOpenTransaction = false
     if (rows.length === 0) return []
     this.#drained = Math.max(this.#drained, Number(rows[rows.length - 1]!.id))
     return rows.map((row) => {

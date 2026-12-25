@@ -1144,16 +1144,34 @@ export function createOrezDataWorker<
       this.orezReadyVersion = schemaVersion
     }
 
+    private orezBackupMarkerReady = false
+
     private orezBumpBackupMarker(): void {
-      this.orezStorage.sql.exec(
-        `CREATE TABLE IF NOT EXISTS ${backupMarkerTable} (id INTEGER PRIMARY KEY CHECK (id = 1), write_seq INTEGER NOT NULL DEFAULT 0)`
-      )
-      this.orezStorage.sql.exec(
-        `INSERT INTO ${backupMarkerTable} (id, write_seq) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET write_seq = write_seq + 1`
-      )
+      if (!this.orezBackupMarkerReady) {
+        this.orezStorage.sql.exec(
+          `CREATE TABLE IF NOT EXISTS ${backupMarkerTable} (id INTEGER PRIMARY KEY CHECK (id = 1), write_seq INTEGER NOT NULL DEFAULT 0)`
+        )
+        this.orezBackupMarkerReady = true
+      }
+      try {
+        this.orezStorage.sql.exec(
+          `INSERT INTO ${backupMarkerTable} (id, write_seq) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET write_seq = write_seq + 1`
+        )
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (!/no such table/i.test(message)) throw error
+        this.orezStorage.sql.exec(
+          `CREATE TABLE IF NOT EXISTS ${backupMarkerTable} (id INTEGER PRIMARY KEY CHECK (id = 1), write_seq INTEGER NOT NULL DEFAULT 0)`
+        )
+        this.orezBackupMarkerReady = true
+        this.orezStorage.sql.exec(
+          `INSERT INTO ${backupMarkerTable} (id, write_seq) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET write_seq = write_seq + 1`
+        )
+      }
     }
 
     async orezBeginRestore(): Promise<void> {
+      this.orezBackupMarkerReady = false
       this.orezBeginApplicationSchemaReconcile()
       this.orezStorage.sql.exec(
         `INSERT INTO ${restoreTable} (id, started_at) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET started_at = excluded.started_at`,

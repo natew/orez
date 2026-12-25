@@ -755,7 +755,7 @@ describe('ZeroDO transactional CDC integration', () => {
     expect(sql.exec('SELECT high FROM _zsync_watermark').toArray()).toEqual([{ high: 7 }])
     expect(
       sql.exec('SELECT DISTINCT schema_version FROM _orez_cdc_tables').toArray()
-    ).toEqual([{ schema_version: 4 }])
+    ).toEqual([{ schema_version: 5 }])
     expect(pendingSql()).toBe(currentPending)
     expect(
       sql
@@ -980,7 +980,7 @@ describe('ZeroDO transactional CDC integration', () => {
     await migration.exec(rows('moved'))
 
     expect(zero.writeBudget.status()).toMatchObject({ tripped: false, windowRows: 0 })
-    expect(zero.writeBudget.status().billableRows).toBeGreaterThan(100)
+    expect(zero.writeBudget.status().billableRows).toBeGreaterThanOrEqual(100)
     const app = (zero as any).applicationSqlLocalClient('named')
     await app.exec("INSERT INTO moved (id) VALUES ('after')")
     await app.exec('CREATE TABLE copied (id TEXT PRIMARY KEY)')

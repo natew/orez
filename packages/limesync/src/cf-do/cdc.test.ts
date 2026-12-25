@@ -195,7 +195,7 @@ describe('TransactionalCdc', () => {
     sql.exec("INSERT INTO item VALUES (1, 'captured')")
 
     expect(sql.exec('SELECT schema_version FROM _orez_cdc_tables').toArray()).toEqual([
-      { schema_version: 4 },
+      { schema_version: 5 },
     ])
     expect(cdc.drain()).toMatchObject([
       { tableName: 'public.item', op: 'INSERT', rowData: { id: 1, body: 'captured' } },
@@ -245,7 +245,7 @@ describe('TransactionalCdc', () => {
     ).toEqual([])
     expect(
       sql.exec('SELECT DISTINCT schema_version FROM _orez_cdc_tables').toArray()
-    ).toEqual([{ schema_version: 4 }])
+    ).toEqual([{ schema_version: 5 }])
     expect(cdc.drain()).toMatchObject([
       {
         tableName: 'public.other',
@@ -444,6 +444,16 @@ describe('TransactionalCdc', () => {
         .one()
     ).toEqual({ publish: 0 })
 
+    // outside a transaction, rollback-only triggers write nothing to pending_changes
+    cdc.setTransaction('')
+    sql.exec('INSERT INTO ledger VALUES (20, 200)')
+    expect(cdc.drain()).toEqual([])
+    expect(sql.exec('SELECT COUNT(*) AS n FROM _zero_pending_changes').one()).toEqual({
+      n: 1,
+    })
+
+    // inside an open transaction, rollback-only triggers still capture exact undo rows
+    cdc.setTransaction('tx-demote')
     sql.exec('INSERT INTO ledger VALUES (2, 20)')
     sql.exec('UPDATE ledger SET amount = 21 WHERE id = 2')
     const [insert, update] = cdc.drain()
@@ -455,6 +465,7 @@ describe('TransactionalCdc', () => {
     expect(Object.keys(update?.rowJournal ?? {})).toEqual(['id'])
     expect(Object.keys(update?.oldJournal ?? {}).sort()).toEqual(['amount', 'id'])
 
+    cdc.setTransaction('')
     cdc.syncTables([{ physicalTableName: 'ledger', tableName: 'public.ledger' }])
     sql.exec('INSERT INTO ledger VALUES (3, 30)')
     expect(cdc.drain()).toMatchObject([{ op: 'INSERT', rowData: { id: 3, amount: 30 } }])
@@ -474,6 +485,7 @@ describe('TransactionalCdc', () => {
     expect(
       cdc.ensureTable({ physicalTableName: 'ledger', tableName: 'public.ledger' })
     ).toBe(true)
+    cdc.setTransaction('tx-keep-publish')
     sql.exec('INSERT INTO ledger VALUES (1, 10)')
     expect(cdc.drain()).toMatchObject([{ publish: false, rowData: null }])
 
@@ -485,6 +497,7 @@ describe('TransactionalCdc', () => {
         publish: false,
       })
     ).toBe(true)
+    cdc.setTransaction('')
     sql.exec("INSERT INTO item VALUES (1, 'kept')")
     expect(cdc.drain()).toMatchObject([{ rowData: { id: 1, body: 'kept' } }])
   })

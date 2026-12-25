@@ -2823,6 +2823,117 @@ export class ZeroDO extends DurableObject {
    * by the data it moves cannot trip the circuit and strand the namespace
    * unmigrated. A circuit an ordinary runaway tripped still refuses it.
    */
+  protected async runApplicationSqlBatch<
+    Row extends Record<string, unknown> = Record<string, unknown>,
+  >(
+    statements: readonly {
+      readonly sql: string
+      readonly params?: readonly unknown[]
+      readonly returning?: boolean
+      readonly metadata?: SqlStatementMetadata
+    }[],
+    options: {
+      priority?: ApplicationSqlSessionPriority
+      maintenance?: boolean
+      beforeSql?: () => Promise<void> | void
+      formatError?: (
+        error: unknown,
+        index: number,
+        statement: {
+          readonly sql: string
+          readonly params?: readonly unknown[]
+          readonly returning?: boolean
+          readonly metadata?: SqlStatementMetadata
+        }
+      ) => void
+    } = {}
+  ): Promise<{ rows: Row[]; changes: number }[]> {
+    this.assertApplicationSqlRecovery()
+    const session = this.openApplicationSqlSession(
+      crypto.randomUUID(),
+      { readOnly: false, priority: options.priority ?? 'normal' },
+      options.maintenance === true
+    )
+    let published = false
+    let changedData = false
+    let outcome: 'committed' | 'error' = 'committed'
+    let caughtError: unknown
+    let results: { rows: Row[]; changes: number }[] = []
+    try {
+      await session.begin()
+      if (options.beforeSql) await options.beforeSql()
+      if (statements.length > 0) {
+        results = await this.atomically(() => {
+          const out: { rows: Row[]; changes: number }[] = []
+          for (let index = 0; index < statements.length; index++) {
+            const statement = statements[index]!
+            this.assertApplicationSqlSession(session)
+            const track = applicationSqlTrack(statement.metadata)
+            session.statements++
+            try {
+              const mutation =
+                isSqlMutation(statement.sql) &&
+                !this.isNoOpCreateTableIfNotExists(statement.sql)
+              const result = this.executeSQL(
+                statement.sql,
+                [...(statement.params ?? [])],
+                track,
+                '',
+                session.telemetry,
+                null,
+                true
+              )
+              if (result.capturedChanges && result.capturedChanges > 0) {
+                published = true
+              }
+              if (
+                mutation &&
+                this.applicationSqlChangedData(statement.sql, result.changes)
+              ) {
+                changedData = true
+              }
+              out.push(
+                statement.returning
+                  ? { rows: result.rows as Row[], changes: result.rows.length }
+                  : { rows: [], changes: result.changes }
+              )
+            } catch (error) {
+              options.formatError?.(error, index, statement)
+              throw error
+            }
+          }
+          return out
+        }, session)
+      }
+    } catch (error) {
+      outcome = 'error'
+      caughtError = error
+    } finally {
+      if (session.state !== 'closed') {
+        this.releaseApplicationSqlTurn(session, { pump: false })
+      }
+      try {
+        if (outcome === 'committed') {
+          this.withMaintenanceSql(session, () =>
+            this.applicationSqlDidCommit(published, changedData)
+          )
+        }
+      } catch (error) {
+        outcome = 'error'
+        caughtError = error
+      } finally {
+        this.finishApplicationSqlTelemetry(
+          session,
+          outcome,
+          outcome === 'error' ? caughtError : undefined
+        )
+        this.pumpApplicationSqlQueue()
+      }
+    }
+    if (outcome === 'error') throw caughtError
+    return results
+  }
+
   protected applicationSqlLocalClient(
     namespace: string,
     options: Pick<ApplicationSqlClientOptions, 'priority'> & {
@@ -2858,8 +2969,13 @@ export class ZeroDO extends DurableObject {
     return {
       namespace,
       query: (sql, params = []) => run(true, (session) => session.query(sql, params)),
-      exec: (sql, params = [], metadata) =>
-        run(false, (session) => session.exec(sql, params, metadata)),
+      exec: async (sql, params = [], metadata) => {
+        const [result] = await this.runApplicationSqlBatch([{ sql, params, metadata }], {
+          priority: options.priority ?? 'normal',
+          maintenance: options.maintenance === true,
+        })
+        return { changes: result?.changes ?? 0 }
+      },
       registerTables: (tables) => run(false, (session) => session.registerTables(tables)),
       transaction: (compileQuery, work, queryBudget) =>
         transaction(false, compileQuery, work, queryBudget),
@@ -3087,6 +3203,12 @@ export class ZeroDO extends DurableObject {
     return isSqlRowMutation(sql) ? changes > 0 : true
   }
 
+  private isNoOpCreateTableIfNotExists(sql: string): boolean {
+    if (!/^\s*CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\b/i.test(sql)) return false
+    const targets = schemaChangeTargets(sql)
+    return targets.length > 0 && targets.every((table) => this.tableExists(table))
+  }
+
   private prepareApplicationSqlMutation(
     sessionID: string,
     sql: string,
@@ -3094,14 +3216,8 @@ export class ZeroDO extends DurableObject {
   ): boolean {
     if (!isSqlMutation(sql)) return false
     if (!isSqlRowMutation(sql)) {
+      if (this.isNoOpCreateTableIfNotExists(sql)) return false
       const targets = schemaChangeTargets(sql)
-      if (
-        /^\s*CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\b/i.test(sql) &&
-        targets.length > 0 &&
-        targets.every((table) => this.tableExists(table))
-      ) {
-        return false
-      }
       beginTxJournal(this.sql, sessionID, 'application')
       snapshotTxSchema(this.sql, sessionID, 'application', targets)
       return true
