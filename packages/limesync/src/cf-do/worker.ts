@@ -504,8 +504,28 @@ const BACKUP_SNAPSHOT_MEMORY_MAX_DB_BYTES = 32 * 1024 * 1024
 // active page before CREATE TABLE spills without reading the whole table.
 const BACKUP_SNAPSHOT_SCAN_PAGE_ROWS = 256
 // objects of the same class share one 128 MB isolate, so cap combined held
-// snapshot bytes across all concurrent exports in this isolate.
-let isolateBackupSnapshotMemoryBytes = 0
+// snapshot bytes across all concurrent exports in this isolate. track owners
+// weakly with an idle TTL so hibernated/evicted DOs or dropped readers never
+// wedge the isolate quota permanently.
+const BACKUP_SNAPSHOT_MEMORY_TTL_MS = 10 * 60 * 1000
+const isolateBackupSnapshots = new Map<
+  string,
+  { bytes: number; expiresAt: number; owner: WeakRef<ZeroDO> }
+>()
+
+function activeIsolateBackupSnapshotBytes(now = Date.now()): number {
+  let total = 0
+  for (const [id, entry] of isolateBackupSnapshots) {
+    const owner = entry.owner.deref()
+    if (!owner || now >= entry.expiresAt) {
+      isolateBackupSnapshots.delete(id)
+      owner?.expireBackupSnapshotMemory(id)
+      continue
+    }
+    total += entry.bytes
+  }
+  return total
+}
 
 function estimateBackupRowBytes(values: readonly unknown[]): number {
   let bytes = 32
@@ -1336,14 +1356,18 @@ export class ZeroDO extends DurableObject {
     )
   }
 
+  /** @internal */
+  expireBackupSnapshotMemory(id: string): void {
+    if (this.backupSnapshotMemory?.id === id) this.backupSnapshotMemory = null
+    if (this.backupSnapshotEmptyTables?.id === id) this.backupSnapshotEmptyTables = null
+    if (this.backupSnapshotID === id) this.backupSnapshotID = null
+  }
+
   private releaseBackupSnapshotMemory(): void {
     const held = this.backupSnapshotMemory
     this.backupSnapshotMemory = null
     if (!held) return
-    isolateBackupSnapshotMemoryBytes = Math.max(
-      0,
-      isolateBackupSnapshotMemoryBytes - held.bytes
-    )
+    isolateBackupSnapshots.delete(held.id)
   }
 
   async backupSnapshot(
@@ -1360,7 +1384,7 @@ export class ZeroDO extends DurableObject {
         this.backupSnapshotIsolateMaxBytes ?? BACKUP_SNAPSHOT_ISOLATE_MAX_BYTES
       const effectiveMaxMemoryBytes = Math.min(
         maxMemoryBytes,
-        Math.max(0, maxIsolateBytes - isolateBackupSnapshotMemoryBytes)
+        Math.max(0, maxIsolateBytes - activeIsolateBackupSnapshotBytes())
       )
       const maxMemoryRows =
         this.backupSnapshotMemoryMaxRows ?? BACKUP_SNAPSHOT_MEMORY_MAX_ROWS
@@ -1585,7 +1609,11 @@ export class ZeroDO extends DurableObject {
             tables: result.memoryTables,
             bytes: result.totalMemoryBytes,
           }
-          isolateBackupSnapshotMemoryBytes += result.totalMemoryBytes
+          isolateBackupSnapshots.set(id, {
+            bytes: result.totalMemoryBytes,
+            expiresAt: Date.now() + BACKUP_SNAPSHOT_MEMORY_TTL_MS,
+            owner: new WeakRef(this),
+          })
           if (result.inline) {
             this.backupSnapshotEmptyTables = null
             return {
@@ -1636,6 +1664,8 @@ export class ZeroDO extends DurableObject {
       throw new TypeError('backup page limit must be an integer from 1 through 1000')
     }
     if (this.backupSnapshotMemory?.id === id) {
+      const lease = isolateBackupSnapshots.get(id)
+      if (lease) lease.expiresAt = Date.now() + BACKUP_SNAPSHOT_MEMORY_TTL_MS
       const tuples = this.backupSnapshotMemory.tables.get(table)
       if (!tuples || afterRowid >= tuples.length) return []
       const slice = tuples.slice(afterRowid, afterRowid + limit)
