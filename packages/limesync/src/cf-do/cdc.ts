@@ -844,8 +844,10 @@ export class TransactionalCdc {
 
   private rebuildStaleTriggers(): void {
     let upgraded = false
+    let snapshot: { tables: Set<string>; triggers: Map<string, string> } | undefined
     for (const [physicalTableName, registration] of [...this.#registrations]) {
       if (registration.version === CDC_SCHEMA_VERSION) continue
+      snapshot ??= this.readSchemaSnapshot()
       upgraded = true
       this.ensureTable(
         {
@@ -854,11 +856,13 @@ export class TransactionalCdc {
           publish: registration.publish,
           ...(registration.automatic ? { automatic: true } : null),
         },
-        true
+        true,
+        true,
+        snapshot
       )
     }
     // only an older version's triggers wrote the buffer
-    if (upgraded && this.tableExists(RETIRED_CDC_BUFFER))
+    if (upgraded && this.tableExists(RETIRED_CDC_BUFFER, snapshot))
       this.sql.exec(`DROP TABLE ${quoteIdent(RETIRED_CDC_BUFFER)}`)
   }
 
@@ -1002,7 +1006,27 @@ export class TransactionalCdc {
     this.#pendingReady = true
   }
 
-  private tableExists(table: string): boolean {
+  private readSchemaSnapshot(): { tables: Set<string>; triggers: Map<string, string> } {
+    const tables = new Set<string>()
+    const triggers = new Map<string, string>()
+    for (const row of this.sql
+      .exec(
+        "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'trigger')"
+      )
+      .toArray()) {
+      const name = String(row.name ?? '')
+      if (!name) continue
+      if (row.type === 'table') tables.add(name)
+      else if (row.type === 'trigger') triggers.set(name, String(row.sql ?? ''))
+    }
+    return { tables, triggers }
+  }
+
+  private tableExists(
+    table: string,
+    snapshot?: { tables: Set<string>; triggers: Map<string, string> }
+  ): boolean {
+    if (snapshot) return snapshot.tables.has(table)
     // Durable Object SQL's `one()` throws when a query returns zero rows,
     // unlike several SQLite adapters that return undefined. Existence checks
     // need the portable zero-or-one-row cursor contract.
@@ -1016,8 +1040,18 @@ export class TransactionalCdc {
     )
   }
 
-  private triggersMatch(table: string, definitions: string[]): boolean {
+  private triggersMatch(
+    table: string,
+    definitions: string[],
+    snapshot?: { tables: Set<string>; triggers: Map<string, string> }
+  ): boolean {
     const names = triggerNames(table)
+    if (snapshot) {
+      return names.every((name) => {
+        const sql = snapshot.triggers.get(name)
+        return sql !== undefined && definitions.includes(sql)
+      })
+    }
     const placeholders = names.map(() => '?').join(', ')
     return (
       this.sql
@@ -1071,8 +1105,15 @@ export class TransactionalCdc {
     return schemaChangeTargets(sql).some((table) => this.#registrations.has(table))
   }
 
-  private dropTriggers(table: string): void {
+  private dropTriggers(
+    table: string,
+    snapshot?: { tables: Set<string>; triggers: Map<string, string> }
+  ): void {
     for (const name of triggerNames(table)) {
+      if (snapshot) {
+        if (!snapshot.triggers.has(name)) continue
+        snapshot.triggers.delete(name)
+      }
       this.sql.exec(`DROP TRIGGER IF EXISTS ${quoteIdent(name)}`)
     }
   }
@@ -1186,7 +1227,8 @@ export class TransactionalCdc {
   ensureTable(
     registration: CdcTableRegistration,
     refresh = false,
-    authoritative = refresh
+    authoritative = refresh,
+    snapshot?: { tables: Set<string>; triggers: Map<string, string> }
   ): boolean {
     this.ensureLoaded()
     const physicalTableName = String(registration.physicalTableName || '')
@@ -1218,7 +1260,11 @@ export class TransactionalCdc {
     ) {
       return true
     }
-    if (!physicalTableName || !tableName || !this.tableExists(physicalTableName)) {
+    if (
+      !physicalTableName ||
+      !tableName ||
+      !this.tableExists(physicalTableName, snapshot)
+    ) {
       return false
     }
 
@@ -1229,7 +1275,7 @@ export class TransactionalCdc {
     const identity = tableIdentity(this.sql, physicalTableName)
     if (!identity) {
       if (cached) {
-        this.dropTriggers(physicalTableName)
+        this.dropTriggers(physicalTableName, snapshot)
         this.sql.exec(
           `DELETE FROM ${quoteIdent(CDC_TABLES)} WHERE physical_table = ?`,
           physicalTableName
@@ -1252,10 +1298,14 @@ export class TransactionalCdc {
       previous.automatic === automatic &&
       previous.version === CDC_SCHEMA_VERSION &&
       JSON.stringify(previous.columns) === JSON.stringify(capturedColumns) &&
-      this.triggersMatch(physicalTableName, definitions)
+      this.triggersMatch(physicalTableName, definitions, snapshot)
     if (!unchanged) {
-      this.dropTriggers(physicalTableName)
-      for (const definition of definitions) this.sql.exec(definition)
+      this.dropTriggers(physicalTableName, snapshot)
+      const names = triggerNames(physicalTableName)
+      for (let i = 0; i < definitions.length; i++) {
+        this.sql.exec(definitions[i]!)
+        if (snapshot) snapshot.triggers.set(names[i]!, definitions[i]!)
+      }
       this.sql.exec(
         `INSERT OR REPLACE INTO ${quoteIdent(CDC_TABLES)} ` +
           '(physical_table, table_name, columns_json, publish, schema_version, automatic) VALUES (?, ?, ?, ?, ?, ?)',
@@ -1299,11 +1349,14 @@ export class TransactionalCdc {
 
     if (!this.#active && desired.size === 0 && this.#registrations.size === 0) return
     this.ensureTables()
+    // read sqlite_master once for the whole sync pass instead of scanning it per
+    // table for tableExists, triggersMatch, and each DROP TRIGGER IF EXISTS.
+    const snapshot = this.readSchemaSnapshot()
     const installed = [...this.#registrations.keys()]
     for (const table of installed) {
       const registration = this.#registrations.get(table)
       if (desired.has(table) || registration?.publish === false) continue
-      this.dropTriggers(table)
+      this.dropTriggers(table, snapshot)
       this.sql.exec(
         `DELETE FROM ${quoteIdent(CDC_TABLES)} WHERE physical_table = ?`,
         table
@@ -1311,7 +1364,9 @@ export class TransactionalCdc {
       this.#registrations.delete(table)
       this.#verified.delete(table)
     }
-    for (const registration of desired.values()) this.ensureTable(registration, true)
+    for (const registration of desired.values()) {
+      this.ensureTable(registration, true, true, snapshot)
+    }
     this.syncFlags()
   }
 
