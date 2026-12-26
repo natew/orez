@@ -18,8 +18,9 @@ use crate::db::{DbError, SqlValue, SyncDb};
 use crate::error::EngineError;
 use crate::value::ZeroColumnType;
 
-// bump whenever init_schema changes a durable DDL or migration surface.
-pub const SCHEMA_VERSION: u32 = 5;
+// bump whenever init_schema or additive wake/query index DDL changes so hosts
+// re-run the idempotent schema pass once per namespace without breaking rollback.
+pub const SCHEMA_VERSION: u32 = 6;
 
 #[derive(Debug, Clone)]
 pub struct TableSpec {

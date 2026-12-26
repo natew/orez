@@ -59,8 +59,6 @@ const MAX_CHANGED_ROWS: usize = 512;
 const MAX_CORRELATED_ROWS: usize = 256;
 // above this many distinct connected groups, fall back to the unscoped table/key index
 const MAX_SCOPED_WAKE_GROUPS: usize = 64;
-// 24 * 4 = 96 binds (under Cloudflare's 100-bind cap) and <= 32 compound terms
-const WAKE_GROUP_EXISTS_CHUNK: usize = 24;
 
 fn text(s: impl Into<String>) -> SqlValue {
     SqlValue::Text(s.into())
@@ -625,30 +623,21 @@ impl Targeting<'_> {
             if remaining.is_empty() {
                 return Ok(());
             }
-            // one EXISTS per remaining connected group seeks the covering
-            // (clientGroupID, wakeTable, wakeKey) index and stops at the first
-            // matching hash, never reading abandoned groups' wake keys.
-            for chunk in remaining.chunks(WAKE_GROUP_EXISTS_CHUNK) {
-                let mut sql = String::new();
-                let mut params = Vec::with_capacity(chunk.len() * 4);
-                for (i, group) in chunk.iter().enumerate() {
-                    if i > 0 {
-                        sql.push_str(" UNION ALL ");
-                    }
-                    sql.push_str(
-                        "SELECT ? AS clientGroupID WHERE EXISTS (
-                           SELECT 1 FROM _zsync_wake_keys
-                           WHERE clientGroupID = ? AND wakeTable = ? AND wakeKey = ?
-                         )",
-                    );
-                    params.push(text(group.as_str()));
-                    params.push(text(group.as_str()));
-                    params.push(text(table));
-                    params.push(text(key));
-                }
-                self.add_groups(&sql, &params)?;
-            }
-            return Ok(());
+            // json_each keeps the check to 3 binds and 0 compound terms
+            // (Durable Object SQLite caps compound SELECTs at 5 terms) while
+            // seeking the covering (clientGroupID, wakeTable, wakeKey) index
+            // once per remaining connected group.
+            let list = serde_json::to_string(&remaining)
+                .map_err(|_| EngineError::internal("wake group list cannot be encoded"))?;
+            return self.add_groups(
+                "SELECT g.value AS clientGroupID
+                 FROM json_each(?) AS g
+                 WHERE EXISTS (
+                   SELECT 1 FROM _zsync_wake_keys
+                   WHERE clientGroupID = g.value AND wakeTable = ? AND wakeKey = ?
+                 )",
+                &[text(list), text(table), text(key)],
+            );
         }
         self.add_groups(
             "SELECT DISTINCT clientGroupID FROM _zsync_wake_keys

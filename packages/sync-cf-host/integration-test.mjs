@@ -55,8 +55,11 @@ const mutation = (clientID, id, name, args) => ({
   mutations: [{ type: 'custom', clientID, id, name, args: [args] }],
 })
 
-async function openWake(clientID, userID) {
-  const url = `${origin.replace('http:', 'ws:')}/wake?clientID=${encodeURIComponent(clientID)}`
+async function openWake(clientID, userID, clientGroupID) {
+  const groupParam = clientGroupID
+    ? `&clientGroupID=${encodeURIComponent(clientGroupID)}`
+    : ''
+  const url = `${origin.replace('http:', 'ws:')}/wake?clientID=${encodeURIComponent(clientID)}${groupParam}`
   const protocol = `orez-auth.${Buffer.from(`token-${userID}`).toString('base64url')}`
   const socket = new WebSocket(url, protocol)
   const messages = []
@@ -1030,6 +1033,75 @@ try {
   receiver.socket.close()
   bystander.socket.close()
   pusher.socket.close()
+  await new Promise((resolve) => setTimeout(resolve, 100))
+
+  // Scoped wake targeting in real workerd with 8 connected groups (> 5, the
+  // DO SQLite compound-SELECT term limit): every socket carries clientGroupID
+  // so #wakeTargets uses engine_wake_targets_for_groups and wakes only reached groups.
+  const subscribeScoped = async (clientID, userID, name, args) => {
+    const clientGroupID = `group-${clientID}`
+    const pulled = await post(
+      '/pull',
+      {
+        clientID,
+        clientGroupID,
+        cookie: null,
+        queries: {
+          version: 1,
+          patch: [{ op: 'put', hash: `${clientID}-q`, name, args }],
+        },
+      },
+      userID
+    )
+    equal(pulled.status, 200, `${clientID} registers ${name}`)
+    return openWake(clientID, userID, clientGroupID)
+  }
+  const scopedSockets = {
+    all: await subscribeScoped('scoped-all', 'user-a', 'allProjects', []),
+    owner: await subscribeScoped('scoped-owner', 'wake-scoped-owner', 'myProjects', []),
+    miss1: await subscribeScoped('scoped-miss-1', 'user-a', 'projectById', [
+      { id: 'p-miss-1' },
+    ]),
+    miss2: await subscribeScoped('scoped-miss-2', 'user-a', 'projectById', [
+      { id: 'p-miss-2' },
+    ]),
+    miss3: await subscribeScoped('scoped-miss-3', 'user-a', 'projectById', [
+      { id: 'p-miss-3' },
+    ]),
+    miss4: await subscribeScoped('scoped-miss-4', 'user-a', 'projectById', [
+      { id: 'p-miss-4' },
+    ]),
+    miss5: await subscribeScoped('scoped-miss-5', 'user-a', 'projectById', [
+      { id: 'p-miss-5' },
+    ]),
+    miss6: await subscribeScoped('scoped-miss-6', 'user-a', 'projectById', [
+      { id: 'p-miss-6' },
+    ]),
+  }
+  const scopedPush = await post(
+    '/push',
+    mutation('wake-pusher', 6, 'project.create', {
+      id: 'wake-scoped-project',
+      ownerId: 'wake-scoped-owner',
+      name: 'scoped',
+    }),
+    'user-b'
+  )
+  equal(scopedPush.status, 200, 'scoped 8-group wake push status')
+  await eventually(
+    () => {
+      assert.ok(scopedSockets.all.messages.length >= 1, 'scoped-all woke')
+      assert.ok(scopedSockets.owner.messages.length >= 1, 'scoped-owner woke')
+    },
+    1_000,
+    'scoped 8-group wake delivery'
+  )
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  for (const [key, conn] of Object.entries(scopedSockets)) {
+    const expected = key === 'all' || key === 'owner'
+    equal(conn.messages.length > 0, expected, `scoped 8-group wake: ${key}`)
+    conn.socket.close()
+  }
 
   console.log(
     `M3 production ${externalURL ? 'deployed' : 'workerd'} integration passed (${assertions} assertions)`
