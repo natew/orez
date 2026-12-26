@@ -196,6 +196,68 @@ export default {
 
       return Response.json({ copyMs, beforeMarker, afterMarker, before, after, copied, triggers, dropped, importBefore, importAfter, trippedApplicationWrite, imported })
     }
+    if (action === 'backup-spill-proof') {
+      // db size stays ~14.5 MB (under 32 MiB) and row count stays 3500 (under 65,536),
+      // so the snapshot begins streaming via source.raw() and spills mid-table once
+      // estimated memory crosses 24 MiB (~3,049 rows x ~8.2 KiB).
+      const client = dataWorker.applicationSqlClient(env, namespace)
+      const stub = env.ZERO_SQL_DO.get(env.ZERO_SQL_DO.idFromName(instance))
+      await client.exec('CREATE TABLE a_small (id INTEGER PRIMARY KEY, body TEXT)')
+      await client.exec('CREATE TABLE b_empty (id INTEGER PRIMARY KEY, body TEXT)')
+      await client.exec('CREATE TABLE c_payload (id INTEGER PRIMARY KEY, body TEXT)')
+      await client.exec("INSERT INTO a_small VALUES (1, 'ok')")
+      await client.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3500) INSERT INTO c_payload SELECT i, printf('%4096s', 'x') FROM n")
+      const snapshot = await stub.backupSnapshot({
+        markerTable: '_orez_backup_meta',
+        excludedTables: ['_orez_backup_meta'],
+      })
+      const copiedSmall = await client.query('SELECT count(*) AS rows FROM "_orez_bk_' + snapshot.id + '_a_small"')
+      const copiedPayload = await client.query('SELECT count(*) AS rows FROM "_orez_bk_' + snapshot.id + '_c_payload"')
+      const firstPage = await snapshot.lease.readPage('c_payload', 0, 2)
+      await stub.backupSnapshotDrop(snapshot.id)
+      snapshot.lease[Symbol.dispose]()
+      const dropped = await client.query("SELECT name FROM sqlite_master WHERE name GLOB '_orez_bk_*'")
+      return Response.json({
+        inlineRows: snapshot.inlineRows ?? null,
+        emptyTables: snapshot.emptyTables ?? [],
+        copiedSmall,
+        copiedPayload,
+        firstPageLen: firstPage.length,
+        dropped,
+      })
+    }
+    if (action === 'backup-memory-paged-proof') {
+      // ~2 MB DB, ~4.1 MiB estimated (> 1 MiB inline, <= 24 MiB memory): streams from DO
+      // memory via lease.readPage with zero SQLite write rows.
+      const client = dataWorker.applicationSqlClient(env, namespace)
+      const stub = env.ZERO_SQL_DO.get(env.ZERO_SQL_DO.idFromName(instance))
+      await client.exec('CREATE TABLE payload (id INTEGER PRIMARY KEY, body TEXT)')
+      await client.exec('CREATE TABLE empty_t (id INTEGER PRIMARY KEY)')
+      await client.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) INSERT INTO payload SELECT i, printf('%1000s', 'y') FROM n")
+      const status = () =>
+        stub
+          .fetch(new Request('https://fixture.invalid/_orez/status', { headers: { 'x-orez-admin-token': 'migration-cost-admin' } }))
+          .then((r) => r.json())
+      const before = await status()
+      const snapshot = await stub.backupSnapshot({
+        markerTable: '_orez_backup_meta',
+        excludedTables: ['_orez_backup_meta'],
+      })
+      const afterSnapshot = await status()
+      const page1 = await snapshot.lease.readPage('payload', 0, 500)
+      const page2 = await snapshot.lease.readPage('payload', page1[page1.length - 1].__orez_backup_rowid, 500)
+      await stub.backupSnapshotDrop(snapshot.id)
+      snapshot.lease[Symbol.dispose]()
+      const afterDrop = await status()
+      return Response.json({
+        inlineRows: snapshot.inlineRows ?? null,
+        emptyTables: snapshot.emptyTables ?? [],
+        page1Len: page1.length,
+        page2Len: page2.length,
+        snapshotRowsWritten: afterSnapshot.sqlBillingSinceBoot.rowsWritten - before.sqlBillingSinceBoot.rowsWritten,
+        dropRowsWritten: afterDrop.sqlBillingSinceBoot.rowsWritten - afterSnapshot.sqlBillingSinceBoot.rowsWritten,
+      })
+    }
     if (action === 'seed') {
       // a namespace with ledger history but no reconciled schema. application
       // sql over rpc would converge the schema first, so the history lands the
@@ -496,6 +558,31 @@ try {
       markerAfter: proof.afterMarker,
     })
   )
+  const spillResponse = await fetch(
+    `${base}/backup-spill-proof/proj-spill-${crypto.randomUUID()}`,
+    { method: 'POST' }
+  )
+  assert.equal(spillResponse.status, 200, await spillResponse.clone().text())
+  const spill = await spillResponse.json()
+  assert.equal(spill.inlineRows, null)
+  assert.ok(spill.emptyTables.includes('b_empty'))
+  assert.deepEqual(spill.copiedSmall, [{ rows: 1 }])
+  assert.deepEqual(spill.copiedPayload, [{ rows: 3500 }])
+  assert.equal(spill.firstPageLen, 2)
+  assert.deepEqual(spill.dropped, [])
+
+  const pagedResponse = await fetch(
+    `${base}/backup-memory-paged-proof/proj-paged-${crypto.randomUUID()}`,
+    { method: 'POST' }
+  )
+  assert.equal(pagedResponse.status, 200, await pagedResponse.clone().text())
+  const paged = await pagedResponse.json()
+  assert.equal(paged.inlineRows, null)
+  assert.ok(paged.emptyTables.includes('empty_t'))
+  assert.equal(paged.page1Len, 500)
+  assert.equal(paged.page2Len, 500)
+  assert.equal(paged.snapshotRowsWritten, 0)
+  assert.equal(paged.dropRowsWritten, 0)
 } finally {
   server.kill()
   await server.exited

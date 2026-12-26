@@ -495,8 +495,16 @@ const BACKUP_SNAPSHOT_READ = Symbol('backupSnapshotRead')
 const BACKUP_SNAPSHOT_INLINE_MAX_BYTES = 1024 * 1024
 const BACKUP_SNAPSHOT_INLINE_MAX_ROWS = 4096
 const BACKUP_SNAPSHOT_MEMORY_MAX_BYTES = 24 * 1024 * 1024
+const BACKUP_SNAPSHOT_ISOLATE_MAX_BYTES = 32 * 1024 * 1024
 const BACKUP_SNAPSHOT_MEMORY_MAX_ROWS = 65_536
 const BACKUP_SNAPSHOT_MEMORY_MAX_DB_BYTES = 32 * 1024 * 1024
+// page size for in-memory raw() scans: workerd keeps a sqlite3_stmt locked until
+// the cursor drains to EOF, so reading in small rowid pages lets us drain the
+// active page before CREATE TABLE spills without reading the whole table.
+const BACKUP_SNAPSHOT_SCAN_PAGE_ROWS = 256
+// objects of the same class share one 128 MB isolate, so cap combined held
+// snapshot bytes across all concurrent exports in this isolate.
+let isolateBackupSnapshotMemoryBytes = 0
 
 function estimateBackupRowBytes(values: readonly unknown[]): number {
   let bytes = 32
@@ -755,12 +763,14 @@ export class ZeroDO extends DurableObject {
   private backupSnapshotMemory: {
     id: string
     tables: Map<string, unknown[][]>
+    bytes: number
   } | null = null
   private backupSnapshotEmptyTables: {
     id: string
     tables: Set<string>
   } | null = null
   private backupSnapshotMemoryMaxBytes = BACKUP_SNAPSHOT_MEMORY_MAX_BYTES
+  private backupSnapshotIsolateMaxBytes = BACKUP_SNAPSHOT_ISOLATE_MAX_BYTES
   private backupSnapshotMemoryMaxRows = BACKUP_SNAPSHOT_MEMORY_MAX_ROWS
   private backupSnapshotInlineMaxBytes = BACKUP_SNAPSHOT_INLINE_MAX_BYTES
   private backupSnapshotInlineMaxRows = BACKUP_SNAPSHOT_INLINE_MAX_ROWS
@@ -1325,6 +1335,16 @@ export class ZeroDO extends DurableObject {
     )
   }
 
+  private releaseBackupSnapshotMemory(): void {
+    const held = this.backupSnapshotMemory
+    this.backupSnapshotMemory = null
+    if (!held) return
+    isolateBackupSnapshotMemoryBytes = Math.max(
+      0,
+      isolateBackupSnapshotMemoryBytes - held.bytes
+    )
+  }
+
   async backupSnapshot(
     options: NamespaceBackupSnapshotOptions
   ): Promise<NamespaceBackupSnapshot> {
@@ -1335,10 +1355,16 @@ export class ZeroDO extends DurableObject {
       const id = crypto.randomUUID()
       const maxMemoryBytes =
         this.backupSnapshotMemoryMaxBytes ?? BACKUP_SNAPSHOT_MEMORY_MAX_BYTES
+      const maxIsolateBytes =
+        this.backupSnapshotIsolateMaxBytes ?? BACKUP_SNAPSHOT_ISOLATE_MAX_BYTES
+      const effectiveMaxMemoryBytes = Math.min(
+        maxMemoryBytes,
+        Math.max(0, maxIsolateBytes - isolateBackupSnapshotMemoryBytes)
+      )
       const maxMemoryRows =
         this.backupSnapshotMemoryMaxRows ?? BACKUP_SNAPSHOT_MEMORY_MAX_ROWS
       const maxInlineBytes = Math.min(
-        maxMemoryBytes,
+        effectiveMaxMemoryBytes,
         this.backupSnapshotInlineMaxBytes ?? BACKUP_SNAPSHOT_INLINE_MAX_BYTES
       )
       const maxInlineRows = Math.min(
@@ -1371,14 +1397,17 @@ export class ZeroDO extends DurableObject {
               !isNamespaceBackupTableExcluded(row.name, excluded) &&
               !isNamespaceBackupTableExcluded(row.tbl_name, excluded)
           )
-          const tables = schema
-            .filter((row) => row.type === 'table')
-            .map((row) => row.name)
+          const tableSchemas = new Map(
+            schema
+              .filter((row) => row.type === 'table')
+              .map((row) => [row.name, String(row.sql ?? '')] as const)
+          )
+          const tables = [...tableSchemas.keys()]
           const columns: Record<string, string[]> = {}
           const memoryTables = new Map<string, unknown[][]>()
           const emptyTables = new Set<string>()
           let inMemory =
-            maxMemoryBytes > 0 &&
+            effectiveMaxMemoryBytes > 0 &&
             maxMemoryRows > 0 &&
             dbSize <= BACKUP_SNAPSHOT_MEMORY_MAX_DB_BYTES
           let totalMemoryRows = 0
@@ -1399,10 +1428,11 @@ export class ZeroDO extends DurableObject {
 
           const spillToPhysical = (currentTable: string) => {
             inMemory = false
-            for (const prevName of memoryTables.keys()) {
+            const previousTables = [...memoryTables.keys()]
+            memoryTables.clear()
+            for (const prevName of previousTables) {
               materializePhysicalTable(prevName)
             }
-            memoryTables.clear()
             materializePhysicalTable(currentTable)
           }
 
@@ -1410,35 +1440,86 @@ export class ZeroDO extends DurableObject {
             const escaped = name.replaceAll('"', '""')
             if (inMemory) {
               const remainingRows = maxMemoryRows - totalMemoryRows
-              const source = this.sql.exec(
-                `SELECT * FROM "${escaped}" LIMIT ?`,
-                remainingRows + 1
-              )
-              const cols = source.columnNames
-              columns[name] = cols
-              const rows = source.toArray()
-              if (rows.length === 0) {
-                emptyTables.add(name)
-                continue
-              }
-              if (rows.length > remainingRows) {
-                spillToPhysical(name)
-                continue
-              }
+              const tableSql = tableSchemas.get(name) ?? ''
+              const canPageByRowid =
+                !/\bWITHOUT\s+ROWID\b/i.test(tableSql) && !/\b_rowid_\b/i.test(tableSql)
               const tuples: unknown[][] = []
               let tableBytes = 0
               let overflow = false
-              for (const row of rows) {
-                const tuple = cols.map((col) => row[col])
-                tableBytes += estimateBackupRowBytes(tuple)
-                if (totalMemoryBytes + tableBytes > maxMemoryBytes) {
-                  overflow = true
-                  break
+              if (canPageByRowid) {
+                let hasLastRowid = false
+                let lastRowid: unknown = 0
+                while (!overflow) {
+                  const pageLimit = Math.min(
+                    BACKUP_SNAPSHOT_SCAN_PAGE_ROWS,
+                    remainingRows - tuples.length + 1
+                  )
+                  const page = hasLastRowid
+                    ? this.sql.exec(
+                        `SELECT _rowid_, * FROM "${escaped}" WHERE _rowid_ > ? ORDER BY _rowid_ LIMIT ?`,
+                        lastRowid,
+                        pageLimit
+                      )
+                    : this.sql.exec(
+                        `SELECT _rowid_, * FROM "${escaped}" ORDER BY _rowid_ LIMIT ?`,
+                        pageLimit
+                      )
+                  if (!columns[name]) columns[name] = page.columnNames.slice(1)
+                  let pageRows = 0
+                  // always drain the small page to EOF so workerd finalizes the
+                  // sqlite3_stmt before any spill runs CREATE TABLE.
+                  for (const rawRow of page.raw()) {
+                    pageRows++
+                    if (overflow) continue
+                    const values = Array.isArray(rawRow) ? rawRow : Array.from(rawRow)
+                    lastRowid = values[0]
+                    hasLastRowid = true
+                    if (tuples.length >= remainingRows) {
+                      overflow = true
+                      tuples.length = 0
+                      continue
+                    }
+                    const tuple = values.slice(1)
+                    tableBytes += estimateBackupRowBytes(tuple)
+                    if (totalMemoryBytes + tableBytes > effectiveMaxMemoryBytes) {
+                      overflow = true
+                      tuples.length = 0
+                      continue
+                    }
+                    tuples.push(tuple)
+                  }
+                  if (pageRows < pageLimit) break
                 }
-                tuples.push(tuple)
+              } else {
+                const source = this.sql.exec(
+                  `SELECT * FROM "${escaped}" LIMIT ?`,
+                  remainingRows + 1
+                )
+                columns[name] = source.columnNames
+                for (const rawRow of source.raw()) {
+                  if (overflow) continue
+                  if (tuples.length >= remainingRows) {
+                    overflow = true
+                    tuples.length = 0
+                    continue
+                  }
+                  const tuple = Array.isArray(rawRow) ? rawRow : Array.from(rawRow)
+                  tableBytes += estimateBackupRowBytes(tuple)
+                  if (totalMemoryBytes + tableBytes > effectiveMaxMemoryBytes) {
+                    overflow = true
+                    tuples.length = 0
+                    continue
+                  }
+                  tuples.push(tuple)
+                }
               }
               if (overflow) {
+                tuples.length = 0
                 spillToPhysical(name)
+                continue
+              }
+              if (tuples.length === 0) {
+                emptyTables.add(name)
                 continue
               }
               memoryTables.set(name, tuples)
@@ -1481,13 +1562,20 @@ export class ZeroDO extends DurableObject {
               inMemory &&
               totalMemoryRows <= maxInlineRows &&
               totalMemoryBytes <= maxInlineBytes,
+            totalMemoryBytes,
             memoryTables,
             emptyTables,
           }
         })
         this.backupSnapshotID = id
         if (result.inMemory) {
-          this.backupSnapshotMemory = { id, tables: result.memoryTables }
+          this.releaseBackupSnapshotMemory()
+          this.backupSnapshotMemory = {
+            id,
+            tables: result.memoryTables,
+            bytes: result.totalMemoryBytes,
+          }
+          isolateBackupSnapshotMemoryBytes += result.totalMemoryBytes
           if (result.inline) {
             this.backupSnapshotEmptyTables = null
             return {
@@ -1511,7 +1599,7 @@ export class ZeroDO extends DurableObject {
             lease: new BackupSnapshotLease(this, id, result.tables),
           }
         }
-        this.backupSnapshotMemory = null
+        this.releaseBackupSnapshotMemory()
         this.backupSnapshotEmptyTables = { id, tables: result.emptyTables }
         return {
           id: result.id,
@@ -1591,7 +1679,7 @@ export class ZeroDO extends DurableObject {
       this.backupSnapshotEmptyTables = null
     }
     if (this.backupSnapshotMemory?.id === id) {
-      this.backupSnapshotMemory = null
+      this.releaseBackupSnapshotMemory()
       return
     }
     return this.withLocalApplicationSqlSession(false, () => {

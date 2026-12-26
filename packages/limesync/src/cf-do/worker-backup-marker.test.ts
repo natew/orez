@@ -22,18 +22,33 @@ function createSqliteStorage() {
   const nativeDb = new BetterSqlite3(':memory:')
   const exec = (sql: string, ...params: unknown[]) => {
     const stmt = nativeDb.prepare(sql)
-    let rows: Array<Record<string, unknown>> = []
-    let rowsWritten = 0
-    if (stmt.reader) {
-      rows = stmt.all(...params)
-    } else {
-      rowsWritten = Number(stmt.run(...params).changes)
+    const columnNames = stmt.reader
+      ? stmt.columns().map((column: any) => column.name)
+      : []
+    if (!stmt.reader) {
+      const rowsWritten = Number(stmt.run(...params).changes)
+      return {
+        toArray: () => [],
+        one: () => undefined,
+        raw: function* () {},
+        columnNames,
+        rowsWritten,
+      }
+    }
+    let materialized: Array<Record<string, unknown>> | null = null
+    const readAll = () => {
+      if (materialized === null) materialized = stmt.all(...params)
+      return materialized
     }
     return {
-      toArray: () => rows,
-      one: () => rows[0],
-      columnNames: stmt.reader ? stmt.columns().map((column: any) => column.name) : [],
-      rowsWritten,
+      toArray: readAll,
+      one: () => readAll()[0],
+      raw: () => {
+        stmt.raw(true)
+        return stmt.iterate(...params)
+      },
+      columnNames,
+      rowsWritten: 0,
     }
   }
   return { nativeDb, sql: { exec } }
@@ -536,5 +551,106 @@ describe('physical backup snapshots', () => {
       'no longer active'
     )
     core.nativeDb.close()
+  })
+
+  it('streams via raw() in bounded pages without toArray() and stops at the byte cap before spilling', async () => {
+    const core = await createWorkerCore()
+    core.zero.backupSnapshotMemoryMaxBytes = 400
+    core.nativeDb.exec(
+      "CREATE TABLE wide (id INTEGER PRIMARY KEY, body TEXT); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600) INSERT INTO wide SELECT i, printf('%100s', 'x') FROM n"
+    )
+    const rawExec = core.zero.sql.exec
+    let rawYields = 0
+    let selectToArrayCalls = 0
+    core.zero.sql.exec = (sql: string, ...params: unknown[]) => {
+      const cursor = rawExec(sql, ...params)
+      if (!sql.startsWith('SELECT ') || !sql.includes('FROM "wide"')) return cursor
+      return {
+        ...cursor,
+        toArray: () => {
+          selectToArrayCalls++
+          return cursor.toArray()
+        },
+        raw: function* () {
+          for (const row of cursor.raw()) {
+            rawYields++
+            yield row
+          }
+        },
+      }
+    }
+    const snapshot = await core.zero.backupSnapshot({
+      markerTable: 'missing',
+      excludedTables: [],
+    })
+    expect(selectToArrayCalls).toBe(0)
+    // stops after draining only the first bounded scan page (256 rows), never all 600.
+    expect(rawYields).toBe(256)
+    expect(snapshot.inlineRows).toBeUndefined()
+    expect(
+      core.nativeDb
+        .prepare(`SELECT count(*) AS n FROM "_orez_bk_${snapshot.id}_wide"`)
+        .get()
+    ).toEqual({ n: 600 })
+    await core.zero.backupSnapshotDrop(snapshot.id)
+    core.nativeDb.close()
+  })
+
+  it('caps combined held snapshot memory across DOs in one isolate and releases once on drop', async () => {
+    const first = await createWorkerCore()
+    const second = await createWorkerCore()
+    const third = await createWorkerCore()
+    for (const core of [first, second, third]) {
+      core.zero.backupSnapshotMemoryMaxBytes = 2000
+      core.zero.backupSnapshotIsolateMaxBytes = 1500
+      core.zero.backupSnapshotInlineMaxBytes = 100
+      core.nativeDb.exec(
+        "CREATE TABLE item (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO item VALUES (1, printf('%400s', 'a'))"
+      )
+    }
+    // each snapshot estimates ~864 bytes: fits per-object (2000) and isolate (1500),
+    // but two concurrent snapshots (~1728 bytes) exceed the 1500-byte isolate cap.
+    const snapA = await first.zero.backupSnapshot({
+      markerTable: 'missing',
+      excludedTables: [],
+    })
+    expect(first.zero.backupSnapshotMemory).not.toBeNull()
+    expect(
+      first.nativeDb
+        .prepare("SELECT name FROM sqlite_master WHERE name GLOB '_orez_bk_*'")
+        .all()
+    ).toEqual([])
+
+    const snapB = await second.zero.backupSnapshot({
+      markerTable: 'missing',
+      excludedTables: [],
+    })
+    expect(second.zero.backupSnapshotMemory).toBeNull()
+    expect(
+      second.nativeDb
+        .prepare("SELECT name FROM sqlite_master WHERE name GLOB '_orez_bk_*'")
+        .all()
+    ).toEqual([{ name: `_orez_bk_${snapB.id}_item` }])
+
+    // dropping snapA twice must release its bytes once and reopen isolate headroom.
+    await first.zero.backupSnapshotDrop(snapA.id)
+    await first.zero.backupSnapshotDrop(snapA.id)
+
+    const snapC = await third.zero.backupSnapshot({
+      markerTable: 'missing',
+      excludedTables: [],
+    })
+    expect(third.zero.backupSnapshotMemory).not.toBeNull()
+    expect(
+      third.nativeDb
+        .prepare("SELECT name FROM sqlite_master WHERE name GLOB '_orez_bk_*'")
+        .all()
+    ).toEqual([])
+
+    await second.zero.backupSnapshotDrop(snapB.id)
+    await third.zero.backupSnapshotDrop(snapC.id)
+    first.nativeDb.close()
+    second.nativeDb.close()
+    third.nativeDb.close()
   })
 })
