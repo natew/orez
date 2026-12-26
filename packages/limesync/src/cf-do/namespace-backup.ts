@@ -200,6 +200,363 @@ const REPLICATION_BOOKKEEPING_TABLES = new Set([
   '_orez__zero_replication_slots',
 ])
 
+const BACKUP_INT64_MIN = -9223372036854775808n
+const BACKUP_INT64_MAX = 9223372036854775807n
+const BACKUP_SAFE_INT_MIN = -9007199254740991
+const BACKUP_SAFE_INT_MAX = 9007199254740991
+const BACKUP_SAFE_INT_MIN_BIG = -9007199254740991n
+const BACKUP_SAFE_INT_MAX_BIG = 9007199254740991n
+
+export type NamespaceBackupInt64Value = {
+  readonly $orezInt64: string
+}
+
+export type NamespaceBackupBlobValue = {
+  readonly $orezBlob: string
+}
+
+export type NamespaceBackupRealValue = {
+  readonly $orezReal: string
+}
+
+export function isNamespaceBackupInt64Value(
+  value: unknown
+): value is NamespaceBackupInt64Value {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const keys = Object.keys(value)
+  if (keys.length !== 1 || keys[0] !== '$orezInt64') return false
+  const raw = (value as { $orezInt64: unknown }).$orezInt64
+  if (typeof raw !== 'string' || !/^-?\d+$/.test(raw)) return false
+  const parsed = BigInt(raw)
+  return (
+    parsed >= BACKUP_INT64_MIN && parsed <= BACKUP_INT64_MAX && parsed.toString() === raw
+  )
+}
+
+export function isNamespaceBackupBlobValue(
+  value: unknown
+): value is NamespaceBackupBlobValue {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const keys = Object.keys(value)
+  if (keys.length !== 1 || keys[0] !== '$orezBlob') return false
+  const raw = (value as { $orezBlob: unknown }).$orezBlob
+  return typeof raw === 'string' && /^(?:[0-9a-fA-F]{2})*$/.test(raw)
+}
+
+export function isNamespaceBackupRealValue(
+  value: unknown
+): value is NamespaceBackupRealValue {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const keys = Object.keys(value)
+  if (keys.length !== 1 || keys[0] !== '$orezReal') return false
+  const raw = (value as { $orezReal: unknown }).$orezReal
+  if (typeof raw !== 'string') return false
+  if (raw === 'Inf' || raw === '-Inf') return true
+  if (!/^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(raw)) return false
+  return Number.isFinite(Number(raw))
+}
+
+function joinSqlConcat(terms: readonly string[]): string {
+  if (terms.length === 0) return "''"
+  let level = terms.slice()
+  while (level.length > 1) {
+    const next: string[] = []
+    for (let i = 0; i < level.length; i += 2) {
+      next.push(i + 1 < level.length ? `(${level[i]} || ${level[i + 1]})` : level[i]!)
+    }
+    level = next
+  }
+  return level[0]!
+}
+
+const BACKUP_PACK_FIRST_COL_THRESHOLD = 100
+
+function backupMaskTerm(ref: string, index: number): string {
+  const unsafeInt = `typeof(${ref})='integer' AND (${ref}>${BACKUP_SAFE_INT_MAX} OR ${ref}<${BACKUP_SAFE_INT_MIN})`
+  // preserve integer-valued or infinite REALs so restore's integer CAST never
+  // turns a REAL 42.0 in an untyped/BLOB column into INTEGER or Inf into NULL.
+  const specialReal = `typeof(${ref})='real' AND (${ref}=CAST(${ref} AS INTEGER) OR ${ref}=9e999 OR ${ref}=-9e999)`
+  return `CASE WHEN ${unsafeInt} THEN ',i${index}' WHEN ${specialReal} THEN ',r${index}' ELSE '' END`
+}
+
+function backupProjTerm(ref: string): string {
+  const unsafeInt = `typeof(${ref})='integer' AND (${ref}>${BACKUP_SAFE_INT_MAX} OR ${ref}<${BACKUP_SAFE_INT_MIN})`
+  const infiniteReal = `typeof(${ref})='real' AND (${ref}=9e999 OR ${ref}=-9e999)`
+  return `CASE WHEN (${unsafeInt}) OR (${infiniteReal}) THEN CAST(${ref} AS TEXT) ELSE ${ref} END`
+}
+
+function backupPackCellExpr(ref: string): string {
+  return (
+    `CASE WHEN ${ref} IS NULL THEN 'n' ` +
+    `WHEN typeof(${ref})='blob' THEN 'b' || hex(${ref}) ` +
+    `WHEN typeof(${ref})='integer' THEN 'i' || CAST(${ref} AS TEXT) ` +
+    `WHEN typeof(${ref})='real' THEN 'r' || CASE WHEN ${ref}=9e999 THEN 'Inf' WHEN ${ref}=-9e999 THEN '-Inf' ELSE CAST(${ref} AS TEXT) END ` +
+    `ELSE 't' || ${ref} END`
+  )
+}
+
+function decodePackedBackupCell(encoded: string): unknown {
+  const tag = encoded[0]
+  const payload = encoded.slice(1)
+  if (tag === 'n') return null
+  if (tag === 't') return payload
+  if (tag === 'b') return { $orezBlob: payload }
+  if (tag === 'i') {
+    const parsed = BigInt(payload)
+    return parsed >= BACKUP_SAFE_INT_MIN_BIG && parsed <= BACKUP_SAFE_INT_MAX_BIG
+      ? Number(parsed)
+      : { $orezInt64: payload }
+  }
+  if (tag === 'r') {
+    if (payload === 'Inf' || payload === '-Inf') return { $orezReal: payload }
+    const num = Number(payload)
+    return Number.isSafeInteger(num) ? { $orezReal: payload } : num
+  }
+  throw new Error(`invalid packed backup cell tag: ${tag ?? ''}`)
+}
+
+export type BackupSafeQueryPlan = {
+  sql: string
+  hasRowid: boolean
+  packedFirstCol: boolean
+}
+
+// alias source columns to short c0..cN names in an inner subquery and fold the
+// rowid + balanced-depth type mask into column 0 so wide tables with long names
+// stay within workerd's 100-column result cap and 100 KB SQL statement limit.
+// BLOBs pass through as native ArrayBuffers without SQL hex() doubling.
+export function buildBackupSafeQuery(
+  options:
+    | {
+        mode: 'rowid-paged'
+        table: string
+        columns: readonly string[]
+        afterRowid: boolean
+      }
+    | {
+        mode: 'full'
+        table: string
+        columns: readonly string[]
+      }
+    | {
+        mode: 'physical'
+        table: string
+        columnCount: number
+      }
+): BackupSafeQueryPlan {
+  const tableSql = `"${quoteIdentifier(options.table)}"`
+  if (options.mode === 'physical') {
+    const count = options.columnCount
+    const packedFirstCol = count >= BACKUP_PACK_FIRST_COL_THRESHOLD
+    const startIdx = packedFirstCol ? 1 : 0
+    const maskTerms: string[] = []
+    const projs: string[] = []
+    for (let i = startIdx; i < count; i++) {
+      maskTerms.push(backupMaskTerm(`c${i}`, i))
+      projs.push(backupProjTerm(`c${i}`))
+    }
+    const maskExpr = joinSqlConcat(maskTerms)
+    const headExpr = packedFirstCol
+      ? `(CAST(rowid AS TEXT) || ${maskExpr} || ':' || ${backupPackCellExpr('c0')})`
+      : `(CAST(rowid AS TEXT) || ${maskExpr})`
+    const selectList = projs.length > 0 ? `${headExpr}, ${projs.join(', ')}` : headExpr
+    return {
+      sql: `SELECT ${selectList} FROM ${tableSql} WHERE rowid > ? ORDER BY rowid LIMIT ?`,
+      hasRowid: true,
+      packedFirstCol,
+    }
+  }
+
+  const count = options.columns.length
+  const packedFirstCol = count >= BACKUP_PACK_FIRST_COL_THRESHOLD
+
+  if (options.mode === 'rowid-paged') {
+    const whereSql = options.afterRowid ? ' WHERE _rowid_ > CAST(? AS INTEGER)' : ''
+    if (!packedFirstCol) {
+      const innerCols = options.columns.map(
+        (col, i) => `"${quoteIdentifier(col)}" AS c${i}`
+      )
+      const inner = `SELECT CAST(_rowid_ AS TEXT) AS r${innerCols.length > 0 ? `, ${innerCols.join(', ')}` : ''} FROM ${tableSql}${whereSql} ORDER BY _rowid_ LIMIT ?`
+      const maskTerms = options.columns.map((_, i) => backupMaskTerm(`c${i}`, i))
+      const projs = options.columns.map((_, i) => backupProjTerm(`c${i}`))
+      const headExpr = `(r || ${joinSqlConcat(maskTerms)})`
+      const selectList = projs.length > 0 ? `${headExpr}, ${projs.join(', ')}` : headExpr
+      return {
+        sql: `SELECT ${selectList} FROM (${inner}) ORDER BY CAST(r AS INTEGER)`,
+        hasRowid: true,
+        packedFirstCol: false,
+      }
+    }
+    const q0 = `"${quoteIdentifier(options.columns[0]!)}"`
+    const restInner = options.columns
+      .slice(1)
+      .map((col, offset) => `"${quoteIdentifier(col)}" AS c${offset + 1}`)
+    const inner = `SELECT (CAST(_rowid_ AS TEXT) || ':' || ${backupPackCellExpr(q0)}) AS c0, ${restInner.join(', ')} FROM ${tableSql}${whereSql} ORDER BY _rowid_ LIMIT ?`
+    const maskTerms = options.columns
+      .slice(1)
+      .map((_, offset) => backupMaskTerm(`c${offset + 1}`, offset + 1))
+    const projs = options.columns
+      .slice(1)
+      .map((_, offset) => backupProjTerm(`c${offset + 1}`))
+    const rowidExpr = `substr(c0, 1, instr(c0, ':') - 1)`
+    // slice the packed c0 tail as BLOB bytes because SQLite TEXT substr stops at
+    // embedded NUL bytes; the prefix up to ':' is ASCII _rowid_ so byte offset matches.
+    const packedTailExpr = `CAST(substr(CAST(c0 AS BLOB), instr(c0, ':')) AS TEXT)`
+    const headExpr = `(${rowidExpr} || ${joinSqlConcat(maskTerms)} || ${packedTailExpr})`
+    return {
+      sql: `SELECT ${headExpr}, ${projs.join(', ')} FROM (${inner}) ORDER BY CAST(${rowidExpr} AS INTEGER)`,
+      hasRowid: true,
+      packedFirstCol: true,
+    }
+  }
+
+  const innerCols = options.columns.map((col, i) => `"${quoteIdentifier(col)}" AS c${i}`)
+  const inner = `SELECT ${innerCols.join(', ')} FROM ${tableSql} LIMIT ?`
+  if (!packedFirstCol) {
+    const maskTerms = options.columns.map((_, i) => backupMaskTerm(`c${i}`, i))
+    const projs = options.columns.map((_, i) => backupProjTerm(`c${i}`))
+    const headExpr = joinSqlConcat(maskTerms)
+    const selectList = projs.length > 0 ? `${headExpr}, ${projs.join(', ')}` : headExpr
+    return {
+      sql: `SELECT ${selectList} FROM (${inner})`,
+      hasRowid: false,
+      packedFirstCol: false,
+    }
+  }
+  const maskTerms = options.columns
+    .slice(1)
+    .map((_, offset) => backupMaskTerm(`c${offset + 1}`, offset + 1))
+  const projs = options.columns
+    .slice(1)
+    .map((_, offset) => backupProjTerm(`c${offset + 1}`))
+  const headExpr = `(${joinSqlConcat(maskTerms)} || ':' || ${backupPackCellExpr('c0')})`
+  return {
+    sql: `SELECT ${headExpr}, ${projs.join(', ')} FROM (${inner})`,
+    hasRowid: false,
+    packedFirstCol: true,
+  }
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = ''
+  for (let i = 0; i < bytes.byteLength; i++) {
+    out += bytes[i]!.toString(16).padStart(2, '0')
+  }
+  return out
+}
+
+function hexToBytes(hexValue: string): Uint8Array {
+  const out = new Uint8Array(hexValue.length / 2)
+  for (let i = 0; i < out.byteLength; i++) {
+    out[i] = Number.parseInt(hexValue.slice(i * 2, i * 2 + 2), 16)
+  }
+  return out
+}
+
+export function normalizeBackupCellValue(value: unknown): unknown {
+  if (value === Infinity) return { $orezReal: 'Inf' }
+  if (value === -Infinity) return { $orezReal: '-Inf' }
+  if (
+    value === null ||
+    value === undefined ||
+    typeof value === 'string' ||
+    typeof value === 'number' ||
+    typeof value === 'boolean'
+  ) {
+    return value
+  }
+  if (typeof value === 'bigint') {
+    return value >= BACKUP_SAFE_INT_MIN_BIG && value <= BACKUP_SAFE_INT_MAX_BIG
+      ? Number(value)
+      : { $orezInt64: value.toString() }
+  }
+  if (value instanceof ArrayBuffer) {
+    return { $orezBlob: bytesToHex(new Uint8Array(value)) }
+  }
+  if (ArrayBuffer.isView(value)) {
+    return {
+      $orezBlob: bytesToHex(
+        new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+      ),
+    }
+  }
+  if (
+    isNamespaceBackupInt64Value(value) ||
+    isNamespaceBackupBlobValue(value) ||
+    isNamespaceBackupRealValue(value)
+  ) {
+    return value
+  }
+  throw new TypeError(`unsupported backup cell value type: ${typeof value}`)
+}
+
+export function decodeBackupSafeQueryRow(
+  rawRow: Iterable<unknown>,
+  plan: Pick<BackupSafeQueryPlan, 'hasRowid' | 'packedFirstCol'>
+): { rowid: string | null; values: unknown[] } {
+  const raw = Array.isArray(rawRow) ? rawRow : Array.from(rawRow)
+  const head = String(raw[0] ?? '')
+  let rowid: string | null = null
+  let typeMask: string
+  let values: unknown[]
+  let normalizeFrom: number
+
+  if (plan.packedFirstCol) {
+    const colon = head.indexOf(':')
+    if (colon === -1) {
+      throw new Error('malformed packed backup row header')
+    }
+    const meta = head.slice(0, colon)
+    if (plan.hasRowid) {
+      const comma = meta.indexOf(',')
+      rowid = comma === -1 ? meta : meta.slice(0, comma)
+      typeMask = comma === -1 ? '' : meta.slice(comma)
+    } else {
+      typeMask = meta
+    }
+    values = [decodePackedBackupCell(head.slice(colon + 1)), ...raw.slice(1)]
+    normalizeFrom = 1
+  } else {
+    if (plan.hasRowid) {
+      const comma = head.indexOf(',')
+      rowid = comma === -1 ? head : head.slice(0, comma)
+      typeMask = comma === -1 ? '' : head.slice(comma)
+    } else {
+      typeMask = head
+    }
+    values = raw.slice(1)
+    normalizeFrom = 0
+  }
+
+  if (typeMask.length > 0) {
+    for (const part of typeMask.slice(1).split(',')) {
+      const tag = part[0]
+      const index = Number(part.slice(1))
+      if (!Number.isInteger(index) || index < normalizeFrom || index >= values.length) {
+        continue
+      }
+      if (tag === 'i') {
+        values[index] = { $orezInt64: String(values[index]) }
+      } else if (tag === 'b') {
+        values[index] = { $orezBlob: String(values[index]) }
+      } else if (tag === 'r') {
+        const cell = values[index]
+        if (cell === Infinity) {
+          values[index] = { $orezReal: 'Inf' }
+        } else if (cell === -Infinity) {
+          values[index] = { $orezReal: '-Inf' }
+        } else {
+          values[index] = { $orezReal: String(cell) }
+        }
+      }
+    }
+  }
+  for (let i = normalizeFrom; i < values.length; i++) {
+    values[i] = normalizeBackupCellValue(values[i])
+  }
+  return { rowid, values }
+}
+
 function quoteIdentifier(value: string) {
   return value.replaceAll('"', '""')
 }
@@ -471,7 +828,7 @@ export function createNamespaceBackupManager<Env>(
       tables.push({
         name,
         sql,
-        columns: columns[name]!,
+        columns: Object.hasOwn(columns, name) ? columns[name]! : [],
         indexes: indexes
           .filter((index) => index.tbl_name === name)
           .map((index) => String(index.sql)),
@@ -493,7 +850,7 @@ export function createNamespaceBackupManager<Env>(
     ) =>
     async (lease: NamespaceBackupSnapshot['lease']) => {
       const lines: ScanLine[] = []
-      const tableRows: Record<string, number> = {}
+      const tableRows = new Map<string, number>()
       const next: ScanCursor = { ...cursor }
       let produced = 0
       const openNextTable = () => {
@@ -515,7 +872,7 @@ export function createNamespaceBackupManager<Env>(
           lines.push(line)
           produced += line.bytes.byteLength
           next.tableOpened = true
-          tableRows[table.name] = tableRows[table.name] ?? 0
+          if (!tableRows.has(table.name)) tableRows.set(table.name, 0)
           if (emptyTables.has(table.name)) {
             openNextTable()
             continue
@@ -538,13 +895,16 @@ export function createNamespaceBackupManager<Env>(
         next.rowidCursor = lastRowid
         const sourceRows = rows.map((row) =>
           Object.fromEntries(
-            table.columns.map((column, index) => [column, row[`c${index}`]])
+            table.columns.map((column, index) => [
+              column,
+              normalizeBackupCellValue(row[`c${index}`]),
+            ])
           )
         )
         const line = encodeLine({ kind: 'rows', table: table.name, rows: sourceRows })
         lines.push(line)
         produced += line.bytes.byteLength
-        tableRows[table.name] = (tableRows[table.name] ?? 0) + rows.length
+        tableRows.set(table.name, (tableRows.get(table.name) ?? 0) + rows.length)
         const perRow = Math.max(1, Math.ceil(line.bytes.byteLength / rows.length))
         next.limit = Math.max(20, Math.min(1000, Math.floor(chunkTargetBytes / perRow)))
         if (rows.length < usedLimit) openNextTable()
@@ -589,7 +949,7 @@ export function createNamespaceBackupManager<Env>(
       let bufferedBytes = 0
       let totalBytes = 0
       let rowTotal = 0
-      const tableRows: Record<string, number> = {}
+      const tableRows = new Map<string, number>()
       const digest = sha256.create()
 
       // an abort that races an in-flight uploadPart can leave the part behind, and
@@ -659,7 +1019,7 @@ export function createNamespaceBackupManager<Env>(
                 ...(table.triggers.length > 0 ? { triggers: table.triggers } : {}),
               })
             )
-            tableRows[table.name] = 0
+            tableRows.set(table.name, 0)
             const tuples = Object.hasOwn(snapshot.inlineRows, table.name)
               ? snapshot.inlineRows[table.name]
               : undefined
@@ -670,7 +1030,10 @@ export function createNamespaceBackupManager<Env>(
               const slice = tuples.slice(offset, offset + limit)
               const sourceRows = slice.map((tuple) =>
                 Object.fromEntries(
-                  table.columns.map((column, index) => [column, tuple[index]])
+                  table.columns.map((column, index) => [
+                    column,
+                    normalizeBackupCellValue(tuple[index]),
+                  ])
                 )
               )
               const line = encodeLine({
@@ -679,7 +1042,7 @@ export function createNamespaceBackupManager<Env>(
                 rows: sourceRows,
               })
               appendLine(line)
-              tableRows[table.name] = (tableRows[table.name] ?? 0) + slice.length
+              tableRows.set(table.name, (tableRows.get(table.name) ?? 0) + slice.length)
               rowTotal += slice.length
               offset += slice.length
               const perRow = Math.max(1, Math.ceil(line.bytes.byteLength / slice.length))
@@ -703,8 +1066,8 @@ export function createNamespaceBackupManager<Env>(
               emptyTables
             )(snapshot.lease)
             for (const line of chunk.lines) appendLine(line)
-            for (const [table, count] of Object.entries(chunk.tableRows)) {
-              tableRows[table] = (tableRows[table] ?? 0) + count
+            for (const [table, count] of chunk.tableRows) {
+              tableRows.set(table, (tableRows.get(table) ?? 0) + count)
               rowTotal += count
             }
             cursor = chunk.next
@@ -734,7 +1097,7 @@ export function createNamespaceBackupManager<Env>(
         marker,
         tables: tables.length,
         rows: rowTotal,
-        tableRows,
+        tableRows: Object.fromEntries(tableRows),
         bytes: totalBytes,
         parts: partUploads.length,
       }
@@ -985,18 +1348,64 @@ export function createNamespaceBackupManager<Env>(
     ): NamespaceBackupStatement[] =>
       rows.map((row) => {
         const columns = Object.keys(row)
-        const signature = `${name}\0${columns.join('\0')}`
+        const specialCols: Array<readonly [number, 'i' | 'r' | 'inf' | 'ninf']> = []
+        const params: unknown[] = []
+        for (let index = 0; index < columns.length; index++) {
+          const column = columns[index]!
+          const value = row[column]
+          if (isNamespaceBackupInt64Value(value)) {
+            specialCols.push([index, 'i'])
+            params.push(value.$orezInt64)
+          } else if (isNamespaceBackupBlobValue(value)) {
+            // bind raw bytes directly so >1 MiB BLOBs stay under SQLite/workerd's
+            // 2 MiB value limit instead of doubling as hex text through unhex(?).
+            params.push(hexToBytes(value.$orezBlob))
+          } else if (isNamespaceBackupRealValue(value)) {
+            if (value.$orezReal === 'Inf') {
+              specialCols.push([index, 'inf'])
+            } else if (value.$orezReal === '-Inf') {
+              specialCols.push([index, 'ninf'])
+            } else {
+              specialCols.push([index, 'r'])
+              params.push(value.$orezReal)
+            }
+          } else if (typeof value === 'number' && Number.isSafeInteger(value)) {
+            // workerd binds JS numbers as SQLite REAL unless cast in SQL;
+            // integer-valued REALs are tagged $orezReal above so safe JSON
+            // integers restore with exact INTEGER storage class everywhere.
+            specialCols.push([index, 'i'])
+            params.push(String(value))
+          } else if (value !== null && typeof value === 'object') {
+            throw new Error(`unsupported backup cell object in ${name}.${column}`)
+          } else {
+            params.push(value)
+          }
+        }
+        const signature =
+          specialCols.length === 0
+            ? `${name}\0${columns.join('\0')}`
+            : `${name}\0${columns.join('\0')}\0s:${specialCols.map(([i, t]) => `${t}${i}`).join(',')}`
         let sql = insertSql.get(signature)
         if (!sql) {
+          const specialMap = specialCols.length > 0 ? new Map(specialCols) : null
           sql =
             `INSERT INTO "${quoteIdentifier(name)}" (` +
             columns.map((column) => `"${quoteIdentifier(column)}"`).join(', ') +
-            `) VALUES (${columns.map(() => '?').join(', ')})`
+            `) VALUES (${columns
+              .map((_, index) => {
+                const kind = specialMap?.get(index)
+                if (kind === 'i') return 'CAST(? AS INTEGER)'
+                if (kind === 'r') return 'CAST(? AS REAL)'
+                if (kind === 'inf') return '9e999'
+                if (kind === 'ninf') return '-9e999'
+                return '?'
+              })
+              .join(', ')})`
           insertSql.set(signature, sql)
         }
         return {
           sql,
-          params: columns.map((column) => row[column]),
+          params,
         }
       })
 
@@ -1120,7 +1529,7 @@ export function createNamespaceBackupManager<Env>(
         `row count mismatch: footer says ${footer.rows}, imported ${rowTotal} + skipped bookkeeping ${skippedRows}`
       )
     }
-    const counts: Record<string, number> = {}
+    const counts = new Map<string, number>()
     for (const name of tableNames) {
       const rows = await options.query(
         env,
@@ -1128,7 +1537,7 @@ export function createNamespaceBackupManager<Env>(
         `SELECT COUNT(*) AS n FROM "${quoteIdentifier(name)}"`,
         []
       )
-      counts[name] = Number(rows[0]?.n) || 0
+      counts.set(name, Number(rows[0]?.n) || 0)
     }
     await options.afterImport?.(env, namespace)
     const summary = {
@@ -1138,7 +1547,7 @@ export function createNamespaceBackupManager<Env>(
       sourceNs: String(header.ns ?? ''),
       tables: tableNames.length,
       rows: rowTotal,
-      counts,
+      counts: Object.fromEntries(counts),
     } as const
     log({
       phase: 'restore',

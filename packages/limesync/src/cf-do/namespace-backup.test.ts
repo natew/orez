@@ -1541,4 +1541,138 @@ describe('namespace backup restore', () => {
     ])
     target.close()
   })
+
+  it('rejects malformed or out-of-range $orezInt64 markers on restore', async () => {
+    const target = new BetterSqlite3(':memory:')
+    const bad = dump([
+      {
+        kind: 'header',
+        format: 'orez-backup-v2',
+        integrity: 'sha256',
+        ns: 'singleton',
+        exportedAt: '2026-01-01T00:00:00.000Z',
+        marker: 1,
+        orderedTables: true,
+      },
+      {
+        kind: 'table',
+        name: 'item',
+        sql: 'CREATE TABLE item (id INTEGER PRIMARY KEY)',
+        indexes: [],
+      },
+      {
+        kind: 'rows',
+        table: 'item',
+        rows: [{ id: { $orezInt64: '9223372036854775808' } }],
+      },
+      { kind: 'footer', tables: 1, rows: 1 },
+    ])
+    const { bucket } = bucketWith('backups/singleton/bad.ndjson', bad)
+    const manager = createNamespaceBackupManager({
+      format: 'orez-backup-v2',
+      markerTable: '_test_backup_meta',
+      files: () => bucket,
+      query: async (_env, _ns, sql, params) => target.prepare(sql).all(...params),
+      snapshot: async () => {
+        throw new Error('unexpected snapshot during restore')
+      },
+      dropSnapshot: async () => {},
+      batch: async (_env, _ns, statements) => {
+        for (const stmt of statements) {
+          target.prepare(stmt.sql).run(...(stmt.params ?? []))
+        }
+      },
+      listNamespaces: async () => ['singleton'],
+    })
+    await expect(
+      manager.importNamespace({}, 'singleton', 'backups/singleton/bad.ndjson')
+    ).rejects.toThrow('unsupported backup cell object in item.id')
+    target.close()
+  })
+
+  it('normalizes raw Uint8Array BLOBs on export and rejects malformed $orezBlob markers on restore', async () => {
+    const bucket = writableBucket()
+    const target = new BetterSqlite3(':memory:')
+    const manager = createNamespaceBackupManager({
+      format: 'orez-backup-v2',
+      markerTable: '_test_backup_meta',
+      files: () => bucket.bucket,
+      query: async (_env, _ns, sql, params) => target.prepare(sql).all(...params),
+      snapshot: async () => ({
+        id: 'snap-blob',
+        marker: 1,
+        tables: ['blobs'],
+        columns: { blobs: ['id', 'raw'] },
+        schema: [
+          {
+            name: 'blobs',
+            tbl_name: 'blobs',
+            type: 'table',
+            sql: 'CREATE TABLE blobs (id INTEGER PRIMARY KEY, raw BLOB)',
+          },
+        ],
+        inlineRows: {
+          blobs: [
+            [1, new Uint8Array([0x01, 0x02, 0xff, 0x00])],
+            [2, new Uint8Array([])],
+          ],
+        },
+        lease: { readPage: async () => [], [Symbol.dispose]: () => {} },
+      }),
+      dropSnapshot: async () => {},
+      batch: async (_env, _ns, statements) => {
+        for (const stmt of statements) {
+          target.prepare(stmt.sql).run(...(stmt.params ?? []))
+        }
+      },
+      listNamespaces: async () => ['singleton'],
+    })
+    const exported = await manager.exportNamespace({}, 'singleton')
+    const restored = await manager.importNamespace({}, 'singleton', exported.summary.key)
+    expect(restored.rows).toBe(2)
+    expect(
+      target
+        .prepare('SELECT id, typeof(raw) AS t, hex(raw) AS h FROM blobs ORDER BY id')
+        .all()
+    ).toEqual([
+      { id: 1, t: 'blob', h: '0102FF00' },
+      { id: 2, t: 'blob', h: '' },
+    ])
+    const badBlob = dump([
+      {
+        kind: 'header',
+        format: 'orez-backup-v2',
+        integrity: 'sha256',
+        ns: 'singleton',
+        exportedAt: '2026-01-01T00:00:00.000Z',
+        marker: 1,
+        orderedTables: true,
+      },
+      {
+        kind: 'table',
+        name: 'blobs',
+        sql: 'CREATE TABLE blobs (id INTEGER PRIMARY KEY, raw BLOB)',
+        indexes: [],
+      },
+      { kind: 'rows', table: 'blobs', rows: [{ id: 1, raw: { $orezBlob: 'xyz' } }] },
+      { kind: 'footer', tables: 1, rows: 1 },
+    ])
+    const { bucket: badBucket } = bucketWith('backups/singleton/bad-blob.ndjson', badBlob)
+    const badManager = createNamespaceBackupManager({
+      format: 'orez-backup-v2',
+      markerTable: '_test_backup_meta',
+      files: () => badBucket,
+      query: async () => [],
+      snapshot: async () => {
+        throw new Error('unexpected')
+      },
+      dropSnapshot: async () => {},
+      batch: async () => {},
+      listNamespaces: async () => ['singleton'],
+    })
+    await expect(
+      badManager.importNamespace({}, 'singleton', 'backups/singleton/bad-blob.ndjson')
+    ).rejects.toThrow('unsupported backup cell object in blobs.raw')
+    target.close()
+  })
 })

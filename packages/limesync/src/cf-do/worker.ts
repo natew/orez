@@ -34,6 +34,11 @@ import {
   type CdcTableRegistration,
 } from './cdc.js'
 import {
+  buildBackupSafeQuery,
+  decodeBackupSafeQueryRow,
+  isNamespaceBackupBlobValue,
+  isNamespaceBackupInt64Value,
+  isNamespaceBackupRealValue,
   isNamespaceBackupTableExcluded,
   isNamespaceBackupTriggerExcluded,
   type NamespaceBackupSnapshot,
@@ -536,6 +541,12 @@ function estimateBackupRowBytes(values: readonly unknown[]): number {
       bytes += value.byteLength + 16
     } else if (ArrayBuffer.isView(value)) {
       bytes += value.byteLength + 16
+    } else if (isNamespaceBackupInt64Value(value)) {
+      bytes += value.$orezInt64.length * 2 + 48
+    } else if (isNamespaceBackupBlobValue(value)) {
+      bytes += value.$orezBlob.length * 2 + 48
+    } else if (isNamespaceBackupRealValue(value)) {
+      bytes += value.$orezReal.length * 2 + 48
     } else {
       bytes += 16
     }
@@ -789,6 +800,10 @@ export class ZeroDO extends DurableObject {
   private backupSnapshotEmptyTables: {
     id: string
     tables: Set<string>
+  } | null = null
+  private backupSnapshotColumnCounts: {
+    id: string
+    counts: Map<string, number>
   } | null = null
   private backupSnapshotMemoryMaxBytes = BACKUP_SNAPSHOT_MEMORY_MAX_BYTES
   private backupSnapshotIsolateMaxBytes = BACKUP_SNAPSHOT_ISOLATE_MAX_BYTES
@@ -1360,6 +1375,7 @@ export class ZeroDO extends DurableObject {
   expireBackupSnapshotMemory(id: string): void {
     if (this.backupSnapshotMemory?.id === id) this.backupSnapshotMemory = null
     if (this.backupSnapshotEmptyTables?.id === id) this.backupSnapshotEmptyTables = null
+    if (this.backupSnapshotColumnCounts?.id === id) this.backupSnapshotColumnCounts = null
     if (this.backupSnapshotID === id) this.backupSnapshotID = null
   }
 
@@ -1439,7 +1455,7 @@ export class ZeroDO extends DurableObject {
               .map((row) => [row.name, String(row.sql ?? '')] as const)
           )
           const tables = [...tableSchemas.keys()]
-          const columns: Record<string, string[]> = {}
+          const columns = new Map<string, string[]>()
           const memoryTables = new Map<string, unknown[][]>()
           const emptyTables = new Set<string>()
           let inMemory =
@@ -1450,9 +1466,10 @@ export class ZeroDO extends DurableObject {
           let totalMemoryBytes = 0
 
           const materializePhysicalTable = (name: string) => {
-            const projection = columns[name]!.map(
-              (column, index) => `"${column.replaceAll('"', '""')}" AS c${index}`
-            ).join(', ')
+            const projection = columns
+              .get(name)!
+              .map((column, index) => `"${column.replaceAll('"', '""')}" AS c${index}`)
+              .join(', ')
             const target = `_orez_bk_${id}_${name}`.replaceAll('"', '""')
             this.sql.exec(`DROP TABLE IF EXISTS "${target}"`).toArray()
             this.sql
@@ -1474,6 +1491,14 @@ export class ZeroDO extends DurableObject {
 
           for (const name of tables) {
             const escaped = name.replaceAll('"', '""')
+            // omit generated/hidden columns (PRAGMA table_xinfo hidden != 0) so
+            // restore INSERTs never target generated columns; DDL recomputes them.
+            const tableColumns = this.sql
+              .exec(`PRAGMA table_xinfo("${escaped}")`)
+              .toArray()
+              .filter((col) => Number(col.hidden) === 0)
+              .map((col) => String(col.name))
+            columns.set(name, tableColumns)
             if (inMemory) {
               const remainingRows = maxMemoryRows - totalMemoryRows
               const tableSql = tableSchemas.get(name) ?? ''
@@ -1483,6 +1508,13 @@ export class ZeroDO extends DurableObject {
               let tableBytes = 0
               let overflow = false
               if (canPageByRowid) {
+                const firstPagePlan = buildBackupSafeQuery({
+                  mode: 'rowid-paged',
+                  table: name,
+                  columns: tableColumns,
+                  afterRowid: false,
+                })
+                let nextPagePlan: ReturnType<typeof buildBackupSafeQuery> | null = null
                 let lastRowid: string | null = null
                 while (!overflow) {
                   const pageLimit = Math.min(
@@ -1491,32 +1523,33 @@ export class ZeroDO extends DurableObject {
                   )
                   // read _rowid_ as text and compare as integer so 64-bit integer
                   // primary keys above 2^53 never round and skip rows across pages.
+                  const pagePlan =
+                    lastRowid !== null
+                      ? (nextPagePlan ??= buildBackupSafeQuery({
+                          mode: 'rowid-paged',
+                          table: name,
+                          columns: tableColumns,
+                          afterRowid: true,
+                        }))
+                      : firstPagePlan
                   const page =
                     lastRowid !== null
-                      ? this.sql.exec(
-                          `SELECT CAST(_rowid_ AS TEXT), * FROM "${escaped}" WHERE _rowid_ > CAST(? AS INTEGER) ORDER BY _rowid_ LIMIT ?`,
-                          lastRowid,
-                          pageLimit
-                        )
-                      : this.sql.exec(
-                          `SELECT CAST(_rowid_ AS TEXT), * FROM "${escaped}" ORDER BY _rowid_ LIMIT ?`,
-                          pageLimit
-                        )
-                  if (!columns[name]) columns[name] = page.columnNames.slice(1)
+                      ? this.sql.exec(pagePlan.sql, lastRowid, pageLimit)
+                      : this.sql.exec(pagePlan.sql, pageLimit)
                   let pageRows = 0
                   // always drain the small page to EOF so workerd finalizes the
                   // sqlite3_stmt before any spill runs CREATE TABLE.
                   for (const rawRow of page.raw()) {
                     pageRows++
                     if (overflow) continue
-                    const values = Array.isArray(rawRow) ? rawRow : Array.from(rawRow)
-                    lastRowid = String(values[0])
+                    const decoded = decodeBackupSafeQueryRow(rawRow, pagePlan)
+                    lastRowid = decoded.rowid
                     if (tuples.length >= remainingRows) {
                       overflow = true
                       tuples.length = 0
                       continue
                     }
-                    const tuple = values.slice(1)
+                    const tuple = decoded.values
                     tableBytes += estimateBackupRowBytes(tuple)
                     if (totalMemoryBytes + tableBytes > effectiveMaxMemoryBytes) {
                       overflow = true
@@ -1528,11 +1561,12 @@ export class ZeroDO extends DurableObject {
                   if (pageRows < pageLimit) break
                 }
               } else {
-                const source = this.sql.exec(
-                  `SELECT * FROM "${escaped}" LIMIT ?`,
-                  remainingRows + 1
-                )
-                columns[name] = source.columnNames
+                const fullPlan = buildBackupSafeQuery({
+                  mode: 'full',
+                  table: name,
+                  columns: tableColumns,
+                })
+                const source = this.sql.exec(fullPlan.sql, remainingRows + 1)
                 for (const rawRow of source.raw()) {
                   if (overflow) continue
                   if (tuples.length >= remainingRows) {
@@ -1540,7 +1574,7 @@ export class ZeroDO extends DurableObject {
                     tuples.length = 0
                     continue
                   }
-                  const tuple = Array.isArray(rawRow) ? rawRow : Array.from(rawRow)
+                  const tuple = decodeBackupSafeQueryRow(rawRow, fullPlan).values
                   tableBytes += estimateBackupRowBytes(tuple)
                   if (totalMemoryBytes + tableBytes > effectiveMaxMemoryBytes) {
                     overflow = true
@@ -1567,9 +1601,9 @@ export class ZeroDO extends DurableObject {
             // neutral physical names keep source rowid and cursor names from
             // shadowing the snapshot's paging columns. empty tables skip the
             // physical copy and its sqlite_master writes entirely.
-            const probe = this.sql.exec(`SELECT * FROM "${escaped}" LIMIT 1`)
-            columns[name] = probe.columnNames
-            if (probe.toArray().length === 0) {
+            if (
+              this.sql.exec(`SELECT 1 FROM "${escaped}" LIMIT 1`).toArray().length === 0
+            ) {
               emptyTables.add(name)
               continue
             }
@@ -1593,7 +1627,10 @@ export class ZeroDO extends DurableObject {
             marker,
             tables,
             schema,
-            columns,
+            columns: Object.fromEntries(columns),
+            columnCounts: new Map(
+              [...columns].map(([table, cols]) => [table, cols.length])
+            ),
             inMemory,
             inline:
               inMemory &&
@@ -1607,6 +1644,7 @@ export class ZeroDO extends DurableObject {
         this.backupSnapshotID = id
         if (result.inMemory) {
           this.releaseBackupSnapshotMemory()
+          this.backupSnapshotColumnCounts = null
           this.backupSnapshotMemory = {
             id,
             tables: result.memoryTables,
@@ -1642,6 +1680,10 @@ export class ZeroDO extends DurableObject {
         }
         this.releaseBackupSnapshotMemory()
         this.backupSnapshotEmptyTables = { id, tables: result.emptyTables }
+        this.backupSnapshotColumnCounts = {
+          id,
+          counts: result.columnCounts,
+        }
         return {
           id: result.id,
           marker: result.marker,
@@ -1687,14 +1729,31 @@ export class ZeroDO extends DurableObject {
       return []
     }
     // the committed copy is immutable; live application journal sessions cannot change it.
-    const physicalTable = `_orez_bk_${id}_${table}`.replaceAll('"', '""')
-    return this.sql
-      .exec(
-        `SELECT rowid AS __orez_backup_rowid, * FROM "${physicalTable}" WHERE rowid > ? ORDER BY rowid LIMIT ?`,
-        afterRowid,
-        limit
-      )
-      .toArray()
+    const physicalTable = `_orez_bk_${id}_${table}`
+    const colCount =
+      this.backupSnapshotColumnCounts?.id === id
+        ? this.backupSnapshotColumnCounts.counts.get(table)
+        : undefined
+    const resolvedColumnCount =
+      colCount ??
+      this.sql.exec(`SELECT * FROM "${physicalTable.replaceAll('"', '""')}" LIMIT 0`)
+        .columnNames.length
+    const physicalPlan = buildBackupSafeQuery({
+      mode: 'physical',
+      table: physicalTable,
+      columnCount: resolvedColumnCount,
+    })
+    const cursor = this.sql.exec(physicalPlan.sql, afterRowid, limit)
+    const rows: Record<string, unknown>[] = []
+    for (const rawRow of cursor.raw()) {
+      const decoded = decodeBackupSafeQueryRow(rawRow, physicalPlan)
+      const row: Record<string, unknown> = {
+        __orez_backup_rowid: Number(decoded.rowid),
+      }
+      for (let i = 0; i < decoded.values.length; i++) row[`c${i}`] = decoded.values[i]
+      rows.push(row)
+    }
+    return rows
   }
 
   [BACKUP_SNAPSHOT_DISPOSE](id: string): void {
@@ -1720,6 +1779,9 @@ export class ZeroDO extends DurableObject {
     if (this.backupSnapshotID === id) this.backupSnapshotID = null
     if (this.backupSnapshotEmptyTables?.id === id) {
       this.backupSnapshotEmptyTables = null
+    }
+    if (this.backupSnapshotColumnCounts?.id === id) {
+      this.backupSnapshotColumnCounts = null
     }
     if (this.backupSnapshotMemory?.id === id) {
       this.releaseBackupSnapshotMemory()

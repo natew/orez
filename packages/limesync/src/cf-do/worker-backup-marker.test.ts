@@ -4,6 +4,10 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { RollingRowWriteBudget } from '../do-sql-tracking.js'
 import { TransactionalCdc } from './cdc.js'
+import {
+  createNamespaceBackupManager,
+  type NamespaceBackupBucket,
+} from './namespace-backup.js'
 import { DurableWatermarkState } from './watermark.js'
 
 vi.mock('cloudflare:workers', () => ({
@@ -654,19 +658,332 @@ describe('physical backup snapshots', () => {
     third.nativeDb.close()
   })
 
-  it('preserves all rows across scan pages when 64-bit integer primary keys exceed 2^53', async () => {
-    const core = await createWorkerCore()
-    core.nativeDb.exec(
-      'CREATE TABLE snowflake (id INTEGER PRIMARY KEY, seq INTEGER); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400) INSERT INTO snowflake SELECT 5178153042999999832 + i, i FROM n'
-    )
-    const snapshot = await core.zero.backupSnapshot({
-      markerTable: 'missing',
-      excludedTables: [],
-    })
-    const rows = snapshot.inlineRows?.snowflake ?? []
-    expect(rows).toHaveLength(400)
-    expect(new Set(rows.map((tuple: unknown[]) => tuple[1])).size).toBe(400)
-    await core.zero.backupSnapshotDrop(snapshot.id)
-    core.nativeDb.close()
+  it('round-trips 64-bit integers beyond 2^53 exactly across inline, paged-memory, and physical backup paths', async () => {
+    const createMemoryBucket = (): NamespaceBackupBucket => {
+      const store = new Map<string, Uint8Array>()
+      return {
+        createMultipartUpload: async (key) => {
+          const parts = new Map<number, Uint8Array>()
+          return {
+            uploadPart: async (partNumber, value) => {
+              parts.set(partNumber, new Uint8Array(value))
+              return { partNumber }
+            },
+            complete: async () => {
+              const ordered = [...parts.entries()]
+                .sort((a, b) => a[0] - b[0])
+                .map(([, bytes]) => bytes)
+              const total = ordered.reduce((sum, bytes) => sum + bytes.byteLength, 0)
+              const merged = new Uint8Array(total)
+              let offset = 0
+              for (const bytes of ordered) {
+                merged.set(bytes, offset)
+                offset += bytes.byteLength
+              }
+              store.set(key, merged)
+            },
+            abort: async () => {
+              parts.clear()
+            },
+          }
+        },
+        get: async (key) => {
+          const bytes = store.get(key)
+          if (!bytes) return null
+          return {
+            etag: `etag-${bytes.byteLength}`,
+            body: new ReadableStream({
+              start(controller) {
+                controller.enqueue(bytes)
+                controller.close()
+              },
+            }),
+            json: async () => JSON.parse(new TextDecoder().decode(bytes)),
+          }
+        },
+        put: async (key, value) => {
+          store.set(key, new TextEncoder().encode(value))
+        },
+        list: async ({ prefix }) => ({
+          objects: [...store.keys()]
+            .filter((key) => key.startsWith(prefix))
+            .map((key) => ({ key })),
+        }),
+        delete: async (keys) => {
+          for (const key of keys) store.delete(key)
+        },
+      }
+    }
+
+    for (const mode of ['inline', 'memory-paged', 'physical'] as const) {
+      const core = await createWorkerCore()
+      if (mode === 'memory-paged') {
+        core.zero.backupSnapshotInlineMaxRows = 50
+      } else if (mode === 'physical') {
+        core.zero.backupSnapshotMemoryMaxBytes = 0
+      }
+      core.nativeDb.exec(
+        'CREATE TABLE snowflake (id INTEGER PRIMARY KEY, seq INTEGER, any_val, txt TEXT, flt REAL, raw BLOB, lower_txt TEXT GENERATED ALWAYS AS (lower(txt)) VIRTUAL, upper_txt TEXT GENERATED ALWAYS AS (upper(txt)) STORED); ' +
+          'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400) ' +
+          "INSERT INTO snowflake (id, seq, any_val, txt, flt, raw) SELECT 5178153042999999832 + i, i, CASE WHEN i % 3 = 0 THEN NULL WHEN i % 3 = 1 THEN -9223372036854775808 + i ELSE 9007199254740991 END, 'Row-' || CAST(5178153042999999832 + i AS TEXT), 1.5, CASE WHEN i = 1 THEN X'0102FF00' WHEN i = 2 THEN X'' ELSE NULL END FROM n; " +
+          "INSERT INTO snowflake (id, seq, any_val, txt, flt, raw) VALUES (-9223372036854775808, -1, -9007199254740992, '-9223372036854775808', NULL, X'DEADBEEF'); " +
+          "INSERT INTO snowflake (id, seq, any_val, txt, flt, raw) VALUES (9223372036854775807, -2, 9007199254740992, '9223372036854775807', 0.0, NULL); " +
+          'CREATE TABLE no_rowid (k INTEGER PRIMARY KEY, label TEXT, raw BLOB) WITHOUT ROWID; ' +
+          "INSERT INTO no_rowid VALUES (5178153042999999999, 'a', X'0102FF00'), (5178153043000000000, 'b', X''), (-9223372036854775808, 'min', NULL); " +
+          'CREATE TABLE "constructor" ("constructor" INTEGER PRIMARY KEY, "toString" TEXT); ' +
+          "INSERT INTO \"constructor\" VALUES (5178153042999999833, 'proto-safe'), (2, 'two'); " +
+          "CREATE TABLE typed_blob (id INTEGER PRIMARY KEY, int_in_blob BLOB CHECK(typeof(int_in_blob) = 'integer'), real_in_blob BLOB CHECK(typeof(real_in_blob) = 'real')); " +
+          'INSERT INTO typed_blob VALUES (1, 42, 42.0), (2, -5, 0.0), (3, 9007199254740991, 9e999), (4, 5178153042999999833, -9e999);'
+      )
+
+      const bucket = createMemoryBucket()
+      const target = new BetterSqlite3(':memory:')
+      const manager = createNamespaceBackupManager({
+        format: 'orez-backup-v2',
+        markerTable: 'missing',
+        files: () => bucket,
+        query: async (_env, ns, sql, params) => {
+          const db = ns === 'src' ? core.nativeDb : target
+          return db.prepare(sql).all(...params)
+        },
+        snapshot: (_env, _ns, opts) => core.zero.backupSnapshot(opts),
+        dropSnapshot: (_env, _ns, id) => core.zero.backupSnapshotDrop(id),
+        batch: async (_env, _ns, statements) => {
+          for (const stmt of statements) {
+            target.prepare(stmt.sql).run(...(stmt.params ?? []))
+          }
+        },
+        listNamespaces: async () => ['src'],
+      })
+
+      const exported = await manager.exportNamespace({}, 'src')
+      expect(exported.summary.rows).toBe(411)
+      expect(Object.hasOwn(exported.summary.tableRows, 'constructor')).toBe(true)
+      expect(exported.summary.tableRows.constructor).toBe(2)
+      const restored = await manager.importNamespace({}, 'dst', exported.summary.key)
+      expect(restored.rows).toBe(411)
+      expect(restored.counts.constructor).toBe(2)
+
+      const queryExact = (db: any, sql: string) => db.prepare(sql).all()
+      const snowflakeSql =
+        'SELECT CAST(id AS TEXT) AS id_text, typeof(id) AS id_type, seq, CAST(any_val AS TEXT) AS any_text, typeof(any_val) AS any_type, txt, typeof(txt) AS txt_type, flt, typeof(raw) AS raw_type, hex(raw) AS raw_hex, lower_txt, upper_txt FROM snowflake ORDER BY id'
+      expect(queryExact(target, snowflakeSql)).toEqual(
+        queryExact(core.nativeDb, snowflakeSql)
+      )
+      const noRowidSql =
+        'SELECT CAST(k AS TEXT) AS k_text, typeof(k) AS k_type, label, typeof(raw) AS raw_type, hex(raw) AS raw_hex FROM no_rowid ORDER BY k'
+      expect(queryExact(target, noRowidSql)).toEqual(
+        queryExact(core.nativeDb, noRowidSql)
+      )
+      const constructorSql =
+        'SELECT CAST("constructor" AS TEXT) AS c_text, typeof("constructor") AS c_type, "toString" FROM "constructor" ORDER BY "constructor"'
+      expect(queryExact(target, constructorSql)).toEqual(
+        queryExact(core.nativeDb, constructorSql)
+      )
+      const typedBlobSql =
+        'SELECT id, CAST(int_in_blob AS TEXT) AS ib_text, typeof(int_in_blob) AS ib_type, CAST(real_in_blob AS TEXT) AS rb_text, typeof(real_in_blob) AS rb_type FROM typed_blob ORDER BY id'
+      expect(queryExact(target, typedBlobSql)).toEqual(
+        queryExact(core.nativeDb, typedBlobSql)
+      )
+
+      target.close()
+      core.nativeDb.close()
+    }
+  })
+
+  it('handles 99-column multi-page, 100-column WITHOUT ROWID/rowid, long column names, and >1MB BLOBs across all backup paths', async () => {
+    const { buildBackupSafeQuery } = await import('./namespace-backup.js')
+    const longCols99 = [
+      'primary_identifier_col00',
+      ...Array.from(
+        { length: 98 },
+        (_, i) => `very_long_column_name_${String(i + 1).padStart(2, '0')}`
+      ),
+    ]
+    const longCols100 = [...longCols99, 'very_long_column_name_99']
+    for (const cols of [longCols99, longCols100]) {
+      expect(
+        buildBackupSafeQuery({
+          mode: 'rowid-paged',
+          table: 'wide',
+          columns: cols,
+          afterRowid: true,
+        }).sql.length
+      ).toBeLessThan(100_000)
+      expect(
+        buildBackupSafeQuery({ mode: 'full', table: 'wide', columns: cols }).sql.length
+      ).toBeLessThan(100_000)
+      expect(
+        buildBackupSafeQuery({
+          mode: 'physical',
+          table: '_orez_bk_id_wide',
+          columnCount: cols.length,
+        }).sql.length
+      ).toBeLessThan(100_000)
+    }
+
+    const createMemoryBucket = (): NamespaceBackupBucket => {
+      const store = new Map<string, Uint8Array>()
+      return {
+        createMultipartUpload: async (key) => {
+          const parts = new Map<number, Uint8Array>()
+          return {
+            uploadPart: async (partNumber, value) => {
+              parts.set(partNumber, new Uint8Array(value))
+              return { partNumber }
+            },
+            complete: async () => {
+              const ordered = [...parts.entries()]
+                .sort((a, b) => a[0] - b[0])
+                .map(([, bytes]) => bytes)
+              const merged = new Uint8Array(
+                ordered.reduce((sum, bytes) => sum + bytes.byteLength, 0)
+              )
+              let offset = 0
+              for (const bytes of ordered) {
+                merged.set(bytes, offset)
+                offset += bytes.byteLength
+              }
+              store.set(key, merged)
+            },
+            abort: async () => {
+              parts.clear()
+            },
+          }
+        },
+        get: async (key) => {
+          const bytes = store.get(key)
+          if (!bytes) return null
+          return {
+            etag: `etag-${bytes.byteLength}`,
+            body: new ReadableStream({
+              start(controller) {
+                controller.enqueue(bytes)
+                controller.close()
+              },
+            }),
+            json: async () => JSON.parse(new TextDecoder().decode(bytes)),
+          }
+        },
+        put: async (key, value) => {
+          store.set(key, new TextEncoder().encode(value))
+        },
+        list: async ({ prefix }) => ({
+          objects: [...store.keys()]
+            .filter((key) => key.startsWith(prefix))
+            .map((key) => ({ key })),
+        }),
+        delete: async (keys) => {
+          for (const key of keys) store.delete(key)
+        },
+      }
+    }
+
+    for (const mode of ['inline', 'memory-paged', 'physical'] as const) {
+      const core = await createWorkerCore()
+      if (mode === 'memory-paged') {
+        core.zero.backupSnapshotInlineMaxRows = 50
+      } else if (mode === 'physical') {
+        core.zero.backupSnapshotMemoryMaxBytes = 0
+      }
+      const wide99ColsDdl = longCols99
+        .map((col, i) => (i === 0 ? `"${col}" INTEGER PRIMARY KEY` : `"${col}"`))
+        .join(', ')
+      const wide100WrDdl = longCols100
+        .map((col, i) => (i === 0 ? `"${col}" TEXT PRIMARY KEY` : `"${col}"`))
+        .join(', ')
+      const wide100RowidDdl = longCols100
+        .map((col, i) =>
+          i === 0
+            ? `"${col}" BLOB`
+            : i === 1
+              ? `"${col}" INTEGER PRIMARY KEY`
+              : `"${col}"`
+        )
+        .join(', ')
+      core.nativeDb.exec(
+        `CREATE TABLE wide99 (${wide99ColsDdl}); ` +
+          `CREATE TABLE wide100_wr (${wide100WrDdl}) WITHOUT ROWID; ` +
+          `CREATE TABLE wide100_rowid (${wide100RowidDdl}); ` +
+          'CREATE TABLE big_blob (id INTEGER PRIMARY KEY, payload BLOB);'
+      )
+      const insert99 = core.nativeDb.prepare(
+        `INSERT INTO wide99 VALUES (${longCols99.map(() => '?').join(', ')})`
+      )
+      for (let r = 0; r < 300; r++) {
+        const vals: unknown[] = new Array(99).fill(null)
+        vals[0] = 5178153042999999000n + BigInt(r)
+        vals[1] = r % 2 === 0 ? 1766790000123456.0 : `k:v,i1:${r}`
+        vals[98] = r === 0 ? Buffer.from([1, 2, 255, 0]) : r
+        insert99.run(...vals)
+      }
+      const insert100Wr = core.nativeDb.prepare(
+        `INSERT INTO wide100_wr VALUES (${longCols100.map(() => '?').join(', ')})`
+      )
+      for (const pk of ['alpha:beta,i1', '界a\0b🙂']) {
+        const vals: unknown[] = new Array(100).fill(null)
+        vals[0] = pk
+        vals[1] = 5178153042999999833n
+        vals[99] = Buffer.from([0xde, 0xad, 0xbe, 0xef])
+        insert100Wr.run(...vals)
+      }
+      const insert100Rowid = core.nativeDb.prepare(
+        `INSERT INTO wide100_rowid VALUES (${longCols100.map(() => '?').join(', ')})`
+      )
+      for (let r = 0; r < 270; r++) {
+        const vals: unknown[] = new Array(100).fill(null)
+        vals[0] =
+          r === 0
+            ? '界a\0b🙂'
+            : r === 1
+              ? Buffer.from([0x61, 0x00, 0x62])
+              : 1766790000123456.0
+        vals[1] = -9223372036854775808n + BigInt(r)
+        vals[99] = r
+        insert100Rowid.run(...vals)
+      }
+      const big = Buffer.alloc(1_150_000, 0xab)
+      big[0] = 0x01
+      big[big.length - 1] = 0xff
+      core.nativeDb.prepare('INSERT INTO big_blob VALUES (1, ?)').run(big)
+
+      const bucket = createMemoryBucket()
+      const target = new BetterSqlite3(':memory:')
+      const manager = createNamespaceBackupManager({
+        format: 'orez-backup-v2',
+        markerTable: 'missing',
+        files: () => bucket,
+        query: async (_env, ns, sql, params) => {
+          const db = ns === 'src' ? core.nativeDb : target
+          return db.prepare(sql).all(...params)
+        },
+        snapshot: (_env, _ns, opts) => core.zero.backupSnapshot(opts),
+        dropSnapshot: (_env, _ns, id) => core.zero.backupSnapshotDrop(id),
+        batch: async (_env, _ns, statements) => {
+          for (const stmt of statements) {
+            target.prepare(stmt.sql).run(...(stmt.params ?? []))
+          }
+        },
+        listNamespaces: async () => ['src'],
+      })
+
+      const exported = await manager.exportNamespace({}, 'src')
+      expect(exported.summary.rows).toBe(573)
+      const restored = await manager.importNamespace({}, 'dst', exported.summary.key)
+      expect(restored.rows).toBe(573)
+
+      const q99 = `SELECT CAST("${longCols99[0]}" AS TEXT) AS k, "${longCols99[1]}" AS v1, typeof("${longCols99[1]}") AS t1, typeof("${longCols99[98]}") AS t98, hex("${longCols99[98]}") AS h98 FROM wide99 ORDER BY "${longCols99[0]}"`
+      expect(target.prepare(q99).all()).toEqual(core.nativeDb.prepare(q99).all())
+      const q100Wr = `SELECT hex(CAST("${longCols100[0]}" AS BLOB)) AS k_hex, CAST("${longCols100[1]}" AS TEXT) AS v1, typeof("${longCols100[1]}") AS t1, typeof("${longCols100[99]}") AS t99, hex("${longCols100[99]}") AS h99 FROM wide100_wr ORDER BY "${longCols100[0]}"`
+      expect(target.prepare(q100Wr).all()).toEqual(core.nativeDb.prepare(q100Wr).all())
+      const q100R = `SELECT hex(CAST("${longCols100[0]}" AS BLOB)) AS v0_hex, typeof("${longCols100[0]}") AS t0, CAST("${longCols100[1]}" AS TEXT) AS k, "${longCols100[99]}" AS v99 FROM wide100_rowid ORDER BY "${longCols100[1]}"`
+      expect(target.prepare(q100R).all()).toEqual(core.nativeDb.prepare(q100R).all())
+      const qBlob =
+        'SELECT id, typeof(payload) AS t, length(payload) AS len, hex(substr(payload, 1, 4)) AS head, hex(substr(payload, length(payload) - 3, 4)) AS tail FROM big_blob'
+      expect(target.prepare(qBlob).all()).toEqual(core.nativeDb.prepare(qBlob).all())
+
+      target.close()
+      core.nativeDb.close()
+    }
   })
 })
