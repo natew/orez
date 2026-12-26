@@ -174,7 +174,7 @@ jobs:
   mac-arm64:
     needs: [plan, launcher]
     if: needs.plan.outputs.publish == 'true'
-    runs-on: macos-15
+    runs-on: macos-26
     permissions:
       contents: read
       id-token: write

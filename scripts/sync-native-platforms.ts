@@ -32,7 +32,7 @@ const platform = (
 })
 
 export const SYNC_NATIVE_PLATFORMS: readonly SyncNativePlatform[] = [
-  platform('darwin-arm64', 'aarch64-apple-darwin', 'macos-15', 'darwin', 'arm64'),
+  platform('darwin-arm64', 'aarch64-apple-darwin', 'macos-26', 'darwin', 'arm64'),
   platform('darwin-x64', 'x86_64-apple-darwin', 'macos-15-intel', 'darwin', 'x64'),
   platform(
     'linux-arm64-gnu',
