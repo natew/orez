@@ -1278,3 +1278,266 @@ fn boundary_cache_matches_uncached_with_null_order_by_values() {
         }
     }
 }
+
+#[test]
+fn boundary_cache_tail_handles_streaming_top_inserts_and_multi_client() {
+    let tables = item_tables();
+    let setup = || {
+        let mut h = Meter::new();
+        init_schema(&mut h, &tables).unwrap();
+        init_query_schema(&mut h).unwrap();
+        for i in 0..500 {
+            h.db.exec(
+                "INSERT INTO item_record VALUES (?, ?, ?, 0, NULL)",
+                &[
+                    SqlValue::Text(format!("i{i:03}")),
+                    SqlValue::Text(format!("label{i}")),
+                    SqlValue::Real(i as f64),
+                ],
+            )
+            .unwrap();
+        }
+        h
+    };
+
+    let mut hc = setup();
+    let mut hp = setup();
+    let mut cache = BoundaryCache::new();
+    let ast = json!({
+        "table": "item",
+        "where": { "type": "simple", "op": "=", "left": { "type": "column", "name": "done" },
+                   "right": { "type": "literal", "value": false } },
+        "orderBy": [["rank", "desc"]],
+        "limit": 100,
+    });
+    let init_body = json!({
+        "clientID": "c1", "clientGroupID": "g1", "cookie": Value::Null,
+        "queries": { "version": 1, "patch": [{ "op": "put", "hash": "top100", "ast": ast }] },
+    });
+    let r0c = hc
+        .transaction(|db| handle_query_pull_cached(db, &tables, 4096, &init_body, "u1", &mut cache))
+        .unwrap();
+    let r0p = hp
+        .transaction(|db| handle_query_pull(db, &tables, 4096, &init_body, "u1"))
+        .unwrap();
+    assert_eq!(r0c, r0p);
+
+    let mut cookie_c = r0c["cookie"].clone();
+    let mut cookie_p = r0p["cookie"].clone();
+    let c2_old_cookie_c = cookie_c.clone();
+    let c2_old_cookie_p = cookie_p.clone();
+
+    // 1..=15 consecutive streaming inserts at the top stay O(|changed|) via tail eviction
+    for step in 1..=15 {
+        let sql = format!(
+            "INSERT INTO item_record VALUES ('n{step:02}', 'new{step}', {}.0, 0, NULL)",
+            500 + step
+        );
+        hc.db.exec(&sql, &[]).unwrap();
+        hp.db.exec(&sql, &[]).unwrap();
+        hc.reset();
+        let rc = hc
+            .transaction(|db| {
+                handle_query_pull_cached(
+                    db,
+                    &tables,
+                    4096,
+                    &json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": cookie_c }),
+                    "u1",
+                    &mut cache,
+                )
+            })
+            .unwrap();
+        let rp = hp
+            .transaction(|db| {
+                handle_query_pull(
+                    db,
+                    &tables,
+                    4096,
+                    &json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": cookie_p }),
+                    "u1",
+                )
+            })
+            .unwrap();
+        assert_eq!(rc, rp, "streaming insert step {step} mismatch");
+        assert!(
+            hc.rows < 60,
+            "streaming insert step {step} read {} rows (expected < 60)",
+            hc.rows
+        );
+        cookie_c = rc["cookie"].clone();
+        cookie_p = rp["cookie"].clone();
+    }
+
+    // 16th insert exhausts the 16-entry tail -> falls back cleanly and refills tail
+    let sql16 = "INSERT INTO item_record VALUES ('n16', 'new16', 516.0, 0, NULL)";
+    hc.db.exec(sql16, &[]).unwrap();
+    hp.db.exec(sql16, &[]).unwrap();
+    let r16c = hc
+        .transaction(|db| {
+            handle_query_pull_cached(
+                db,
+                &tables,
+                4096,
+                &json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": cookie_c }),
+                "u1",
+                &mut cache,
+            )
+        })
+        .unwrap();
+    let r16p = hp
+        .transaction(|db| {
+            handle_query_pull(
+                db,
+                &tables,
+                4096,
+                &json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": cookie_p }),
+                "u1",
+            )
+        })
+        .unwrap();
+    assert_eq!(r16c, r16p, "16th insert fallback mismatch");
+    cookie_c = r16c["cookie"].clone();
+    cookie_p = r16p["cookie"].clone();
+
+    // 17th: multi-row batch of 3 top inserts is fast again on the refilled tail
+    for step in 17..=19 {
+        let sql = format!(
+            "INSERT INTO item_record VALUES ('n{step:02}', 'new{step}', {}.0, 0, NULL)",
+            500 + step
+        );
+        hc.db.exec(&sql, &[]).unwrap();
+        hp.db.exec(&sql, &[]).unwrap();
+    }
+    hc.reset();
+    let r19c = hc
+        .transaction(|db| {
+            handle_query_pull_cached(
+                db,
+                &tables,
+                4096,
+                &json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": cookie_c }),
+                "u1",
+                &mut cache,
+            )
+        })
+        .unwrap();
+    let r19p = hp
+        .transaction(|db| {
+            handle_query_pull(
+                db,
+                &tables,
+                4096,
+                &json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": cookie_p }),
+                "u1",
+            )
+        })
+        .unwrap();
+    assert_eq!(r19c, r19p, "batch top insert mismatch");
+    assert!(
+        hc.rows < 70,
+        "batch of 3 top inserts read {} rows (expected < 70)",
+        hc.rows
+    );
+    cookie_c = r19c["cookie"].clone();
+    cookie_p = r19p["cookie"].clone();
+
+    // Existing member drops into the tail band [tail[0], tail.last()): trims tail safely,
+    // and next top insert falls back cleanly instead of evicting the wrong row.
+    let drop_into_band = "UPDATE item_record SET sort_rank = 420.5 WHERE item_id = 'i490'";
+    hc.db.exec(drop_into_band, &[]).unwrap();
+    hp.db.exec(drop_into_band, &[]).unwrap();
+    hc.reset();
+    let r_band_c = hc
+        .transaction(|db| {
+            handle_query_pull_cached(
+                db,
+                &tables,
+                4096,
+                &json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": cookie_c }),
+                "u1",
+                &mut cache,
+            )
+        })
+        .unwrap();
+    let r_band_p = hp
+        .transaction(|db| {
+            handle_query_pull(
+                db,
+                &tables,
+                4096,
+                &json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": cookie_p }),
+                "u1",
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        r_band_c, r_band_p,
+        "member dropping into tail band mismatch"
+    );
+    assert!(
+        hc.rows < 60,
+        "member dropping into tail band read {} rows (expected < 60)",
+        hc.rows
+    );
+    cookie_c = r_band_c["cookie"].clone();
+    cookie_p = r_band_p["cookie"].clone();
+
+    // Next insert after tail trim must fall back and still match uncached exactly
+    let sql20 = "INSERT INTO item_record VALUES ('n20', 'new20', 520.0, 0, NULL)";
+    hc.db.exec(sql20, &[]).unwrap();
+    hp.db.exec(sql20, &[]).unwrap();
+    let r20c = hc
+        .transaction(|db| {
+            handle_query_pull_cached(
+                db,
+                &tables,
+                4096,
+                &json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": cookie_c }),
+                "u1",
+                &mut cache,
+            )
+        })
+        .unwrap();
+    let r20p = hp
+        .transaction(|db| {
+            handle_query_pull(
+                db,
+                &tables,
+                4096,
+                &json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": cookie_p }),
+                "u1",
+            )
+        })
+        .unwrap();
+    assert_eq!(r20c, r20p, "insert after tail trim mismatch");
+
+    // Second client in same group catches up from old cookie after streaming evictions
+    let sql21 = "INSERT INTO item_record VALUES ('n21', 'new21', 521.0, 0, NULL)";
+    hc.db.exec(sql21, &[]).unwrap();
+    hp.db.exec(sql21, &[]).unwrap();
+    let rc2 = hc
+        .transaction(|db| {
+            handle_query_pull_cached(
+                db,
+                &tables,
+                4096,
+                &json!({ "clientID": "c2", "clientGroupID": "g1", "cookie": c2_old_cookie_c }),
+                "u1",
+                &mut cache,
+            )
+        })
+        .unwrap();
+    let rp2 = hp
+        .transaction(|db| {
+            handle_query_pull(
+                db,
+                &tables,
+                4096,
+                &json!({ "clientID": "c2", "clientGroupID": "g1", "cookie": c2_old_cookie_p }),
+                "u1",
+            )
+        })
+        .unwrap();
+    assert_eq!(rc2, rp2, "second client catch-up mismatch");
+}

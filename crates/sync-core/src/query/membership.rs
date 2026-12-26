@@ -918,15 +918,23 @@ struct ActiveQuery {
     inactive_since: Option<i64>,
 }
 
-const MAX_BOUNDARY_CACHE_ENTRIES: usize = 256;
+const MAX_BOUNDARY_CACHE_ENTRIES: usize = 2048;
+const BOUNDARY_TAIL_CAP: usize = 16;
+
+#[derive(Clone, Debug)]
+struct TailEntry {
+    pk: String,
+    vals: Vec<SqlValue>,
+}
 
 #[derive(Clone, Debug)]
 struct CachedBoundary {
     watermark: i64,
     ast_text: String,
     transform_version: i64,
-    pk: String,
-    vals: Vec<SqlValue>,
+    // contiguous suffix of the sorted LIMIT N result in ascending query order;
+    // non-empty, with tail.last() being the exact Nth (boundary) row.
+    tail: Vec<TailEntry>,
 }
 
 /// Per-DO in-memory cache of the Nth (boundary) sort key for full simple LIMIT
@@ -2267,9 +2275,9 @@ pub(crate) fn recompute_group_with_rehydrate(
                             && entry.watermark <= version
                             && entry.ast_text == q.ast_text
                             && entry.transform_version == q.transform_version
-                            && !touched
-                                .get(q.root_table.as_str())
-                                .is_some_and(|keys| keys.iter().any(|k| *k == entry.pk))
+                            && !touched.get(q.root_table.as_str()).is_some_and(|keys| {
+                                keys.iter().any(|k| entry.tail.iter().any(|t| t.pk == *k))
+                            })
                     })
                     .cloned()
             {
@@ -2391,7 +2399,7 @@ pub(crate) fn recompute_group_with_rehydrate(
             && root_count == Some(limit)
             && let Some(c) = cookie
             && let Some(changed_keys) = touched.get(q.root_table.as_str()).filter(|k| !k.is_empty())
-            && let Some(cached) = boundary_cache
+            && let Some(mut cached) = boundary_cache
                 .as_deref()
                 .and_then(|bc| bc.get(group, &q.hash))
                 .filter(|entry| {
@@ -2399,12 +2407,15 @@ pub(crate) fn recompute_group_with_rehydrate(
                         && entry.watermark <= version
                         && entry.ast_text == q.ast_text
                         && entry.transform_version == q.transform_version
-                        && !changed_keys.iter().any(|k| *k == entry.pk)
+                        && !entry.tail.is_empty()
+                        && !changed_keys
+                            .iter()
+                            .any(|k| entry.tail.iter().any(|t| t.pk == *k))
                 })
                 .cloned()
         {
             let order_spec = query_order_spec(ast, spec);
-            if cached.vals.len() == order_spec.len() {
+            if cached.tail.iter().all(|t| t.vals.len() == order_spec.len()) {
                 let mut probe_ast = ast.clone();
                 probe_ast.limit = None;
                 let compiled = super::compile::compile_over(
@@ -2426,34 +2437,88 @@ pub(crate) fn recompute_group_with_rehydrate(
                             let pk = canonical_pk(spec, &raw_pk(spec, &row));
                             matched_by_pk.insert(pk, row);
                         }
-                        let invariant_holds = changed_keys.iter().all(|pk| {
+                        let head_vals = &cached.tail[0].vals;
+                        let bound_vals = &cached.tail[cached.tail.len() - 1].vals;
+                        let mut can_fast_path = true;
+                        let mut member_entered_tail_band = false;
+                        let mut entering: Vec<String> = Vec::new();
+                        for pk in changed_keys {
                             let was_member = durable_subset.contains(*pk);
                             match (was_member, matched_by_pk.get(*pk)) {
                                 (true, Some(row)) => {
-                                    compare_row_to_boundary(row, &cached.vals, &order_spec)
-                                        == Some(Ordering::Less)
+                                    if compare_row_to_boundary(row, bound_vals, &order_spec)
+                                        != Some(Ordering::Less)
+                                    {
+                                        can_fast_path = false;
+                                        break;
+                                    }
+                                    if compare_row_to_boundary(row, head_vals, &order_spec)
+                                        != Some(Ordering::Less)
+                                    {
+                                        member_entered_tail_band = true;
+                                    }
                                 }
-                                (true, None) => false,
-                                (false, None) => true,
+                                (true, None) => {
+                                    can_fast_path = false;
+                                    break;
+                                }
+                                (false, None) => {}
                                 (false, Some(row)) => {
-                                    compare_row_to_boundary(row, &cached.vals, &order_spec)
+                                    if compare_row_to_boundary(row, bound_vals, &order_spec)
                                         == Some(Ordering::Greater)
+                                    {
+                                        // stays strictly outside LIMIT window
+                                    } else if compare_row_to_boundary(row, head_vals, &order_spec)
+                                        == Some(Ordering::Less)
+                                    {
+                                        entering.push((*pk).to_string());
+                                    } else {
+                                        can_fast_path = false;
+                                        break;
+                                    }
                                 }
                             }
-                        });
-                        if invariant_holds {
+                        }
+                        if can_fast_path && entering.is_empty() {
                             for (pk, row) in matched_by_pk {
                                 if durable_subset.contains(&pk) {
                                     values.insert((q.root_table.clone(), pk), row);
                                 }
                             }
-                            boundary_updates.push((
-                                q.hash.clone(),
-                                Some(CachedBoundary {
-                                    watermark: version,
-                                    ..cached
-                                }),
-                            ));
+                            if member_entered_tail_band && cached.tail.len() > 1 {
+                                cached.tail.drain(..cached.tail.len() - 1);
+                            }
+                            cached.watermark = version;
+                            boundary_updates.push((q.hash.clone(), Some(cached)));
+                            continue;
+                        }
+                        if can_fast_path
+                            && !member_entered_tail_band
+                            && entering.len() < cached.tail.len()
+                        {
+                            let entering_set: BTreeSet<String> = entering.iter().cloned().collect();
+                            for (pk, row) in matched_by_pk {
+                                if durable_subset.contains(&pk) || entering_set.contains(&pk) {
+                                    values.insert((q.root_table.clone(), pk), row);
+                                }
+                            }
+                            for pk in entering {
+                                arrivals.push((q.hash.clone(), q.root_table.clone(), pk.clone()));
+                                *ref_delta.entry((q.root_table.clone(), pk)).or_insert(0) += 1;
+                            }
+                            let evicted = cached
+                                .tail
+                                .split_off(cached.tail.len() - entering_set.len());
+                            for ev in evicted {
+                                departures.push((
+                                    q.hash.clone(),
+                                    q.root_table.clone(),
+                                    ev.pk.clone(),
+                                ));
+                                *ref_delta.entry((q.root_table.clone(), ev.pk)).or_insert(0) -= 1;
+                            }
+                            cached.watermark = version;
+                            boundary_updates.push((q.hash.clone(), Some(cached)));
                             continue;
                         }
                     }
@@ -2523,16 +2588,26 @@ pub(crate) fn recompute_group_with_rehydrate(
                 && let Some(limit) = ast.limit
                 && limit > 0
                 && rows.len() as i64 == limit
-                && let Some(last) = rows.last()
-                && let Some(vals) = boundary_values_for_row(ast, spec, last)
             {
-                next_boundary = Some(CachedBoundary {
-                    watermark: version,
-                    ast_text: q.ast_text.clone(),
-                    transform_version: q.transform_version,
-                    pk: canonical_pk(spec, &raw_pk(spec, last)),
-                    vals,
-                });
+                let mut tail_rev: Vec<TailEntry> = Vec::with_capacity(BOUNDARY_TAIL_CAP);
+                for row in rows.iter().rev().take(BOUNDARY_TAIL_CAP) {
+                    let Some(vals) = boundary_values_for_row(ast, spec, row) else {
+                        break;
+                    };
+                    tail_rev.push(TailEntry {
+                        pk: canonical_pk(spec, &raw_pk(spec, row)),
+                        vals,
+                    });
+                }
+                if !tail_rev.is_empty() {
+                    tail_rev.reverse();
+                    next_boundary = Some(CachedBoundary {
+                        watermark: version,
+                        ast_text: q.ast_text.clone(),
+                        transform_version: q.transform_version,
+                        tail: tail_rev,
+                    });
+                }
             }
             // dependent rows (related output + positive-EXISTS filter subqueries),
             // walked recursively. a parent membership change re-runs these joins, so
@@ -2620,6 +2695,7 @@ pub(crate) fn recompute_group_with_rehydrate(
             )?;
         }
         super::wake::forget_query(db, group, Some(hash))?;
+        boundary_updates.push((hash.clone(), None));
     }
 
     // apply the collected membership writes batched: multi-row INSERT OR
