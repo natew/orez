@@ -480,4 +480,61 @@ describe('physical backup snapshots', () => {
     ).toEqual([])
     core.nativeDb.close()
   })
+
+  it('streams medium namespaces from DO memory via readPage with zero SQL writes and emptyTables', async () => {
+    const core = await createWorkerCore()
+    core.zero.backupSnapshotInlineMaxRows = 2
+    core.zero.backupSnapshotMemoryMaxRows = 10
+    core.nativeDb.exec(
+      "CREATE TABLE item (id INTEGER PRIMARY KEY, value TEXT); CREATE TABLE empty_t (id INTEGER PRIMARY KEY, note TEXT); INSERT INTO item VALUES (1, 'a'), (2, 'b'), (3, 'c')"
+    )
+    const setup = await core.zero.applicationSqlSession('setup')
+    await setup.begin()
+    await setup.registerTables([{ table: 'item', publicTable: 'item' }])
+    await setup.commit()
+
+    const execSpy = vi.spyOn(core.zero.sql, 'exec')
+    const snapshot = await core.zero.backupSnapshot({
+      markerTable: 'missing',
+      excludedTables: [],
+    })
+    const writeCalls = execSpy.mock.calls.filter(([sql]: [string]) =>
+      /^\s*(?:CREATE|DROP|INSERT|UPDATE|DELETE)\b/i.test(sql)
+    )
+    expect(writeCalls).toEqual([])
+    execSpy.mockRestore()
+
+    expect(snapshot.inlineRows).toBeUndefined()
+    expect(snapshot.emptyTables).toEqual(['empty_t'])
+    expect(
+      core.nativeDb
+        .prepare("SELECT name FROM sqlite_master WHERE name GLOB '_orez_bk_*'")
+        .all()
+    ).toEqual([])
+
+    const writer = await core.zero.applicationSqlSession('live')
+    await writer.begin()
+    await writer.exec("UPDATE item SET value = 'dirty'")
+    await writer.commit()
+
+    const first = await snapshot.lease.readPage('item', 0, 2)
+    const second = await snapshot.lease.readPage('item', first[1].__orez_backup_rowid, 2)
+    expect([...first, ...second].map((row: Record<string, unknown>) => row.c1)).toEqual([
+      'a',
+      'b',
+      'c',
+    ])
+    expect(await snapshot.lease.readPage('empty_t', 0, 10)).toEqual([])
+
+    const dropExecSpy = vi.spyOn(core.zero.sql, 'exec')
+    await core.zero.backupSnapshotDrop(snapshot.id)
+    expect(dropExecSpy).not.toHaveBeenCalled()
+    dropExecSpy.mockRestore()
+    expect(core.zero.backupSnapshotMemory).toBeNull()
+    expect(core.zero.backupSnapshotEmptyTables).toBeNull()
+    await expect(snapshot.lease.readPage('item', 0, 1)).rejects.toThrow(
+      'no longer active'
+    )
+    core.nativeDb.close()
+  })
 })

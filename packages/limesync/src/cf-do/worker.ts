@@ -489,11 +489,14 @@ const APPLICATION_SQL_DISPOSE = Symbol('applicationSqlDispose')
 
 const BACKUP_SNAPSHOT_DISPOSE = Symbol('backupSnapshotDispose')
 const BACKUP_SNAPSHOT_READ = Symbol('backupSnapshotRead')
-// small namespaces snapshot directly in memory inside the same synchronous
-// transaction, avoiding per-table CREATE/DROP writes in DO SQLite.
-const BACKUP_SNAPSHOT_MEMORY_MAX_BYTES = 1024 * 1024
-const BACKUP_SNAPSHOT_MEMORY_MAX_ROWS = 4096
-const BACKUP_SNAPSHOT_MEMORY_MAX_DB_BYTES = 4 * 1024 * 1024
+// small namespaces return rows inline in one RPC with zero SQLite writes;
+// medium namespaces hold the snapshot in DO memory and stream through
+// lease.readPage, avoiding both oversized RPC payloads and physical copy writes.
+const BACKUP_SNAPSHOT_INLINE_MAX_BYTES = 1024 * 1024
+const BACKUP_SNAPSHOT_INLINE_MAX_ROWS = 4096
+const BACKUP_SNAPSHOT_MEMORY_MAX_BYTES = 24 * 1024 * 1024
+const BACKUP_SNAPSHOT_MEMORY_MAX_ROWS = 65_536
+const BACKUP_SNAPSHOT_MEMORY_MAX_DB_BYTES = 32 * 1024 * 1024
 
 function estimateBackupRowBytes(values: readonly unknown[]): number {
   let bytes = 32
@@ -758,6 +761,9 @@ export class ZeroDO extends DurableObject {
     tables: Set<string>
   } | null = null
   private backupSnapshotMemoryMaxBytes = BACKUP_SNAPSHOT_MEMORY_MAX_BYTES
+  private backupSnapshotMemoryMaxRows = BACKUP_SNAPSHOT_MEMORY_MAX_ROWS
+  private backupSnapshotInlineMaxBytes = BACKUP_SNAPSHOT_INLINE_MAX_BYTES
+  private backupSnapshotInlineMaxRows = BACKUP_SNAPSHOT_INLINE_MAX_ROWS
   private recoveryFailure: { transactionId: string | null; reason: string } | null = null
   private restoringForeignKeys = false
   private diagnosticSql = false
@@ -1329,6 +1335,16 @@ export class ZeroDO extends DurableObject {
       const id = crypto.randomUUID()
       const maxMemoryBytes =
         this.backupSnapshotMemoryMaxBytes ?? BACKUP_SNAPSHOT_MEMORY_MAX_BYTES
+      const maxMemoryRows =
+        this.backupSnapshotMemoryMaxRows ?? BACKUP_SNAPSHOT_MEMORY_MAX_ROWS
+      const maxInlineBytes = Math.min(
+        maxMemoryBytes,
+        this.backupSnapshotInlineMaxBytes ?? BACKUP_SNAPSHOT_INLINE_MAX_BYTES
+      )
+      const maxInlineRows = Math.min(
+        maxMemoryRows,
+        this.backupSnapshotInlineMaxRows ?? BACKUP_SNAPSHOT_INLINE_MAX_ROWS
+      )
       const dbSize = typeof this.sql.databaseSize === 'number' ? this.sql.databaseSize : 0
       this.backupMaintenance = true
       try {
@@ -1362,7 +1378,9 @@ export class ZeroDO extends DurableObject {
           const memoryTables = new Map<string, unknown[][]>()
           const emptyTables = new Set<string>()
           let inMemory =
-            maxMemoryBytes > 0 && dbSize <= BACKUP_SNAPSHOT_MEMORY_MAX_DB_BYTES
+            maxMemoryBytes > 0 &&
+            maxMemoryRows > 0 &&
+            dbSize <= BACKUP_SNAPSHOT_MEMORY_MAX_DB_BYTES
           let totalMemoryRows = 0
           let totalMemoryBytes = 0
 
@@ -1391,7 +1409,7 @@ export class ZeroDO extends DurableObject {
           for (const name of tables) {
             const escaped = name.replaceAll('"', '""')
             if (inMemory) {
-              const remainingRows = BACKUP_SNAPSHOT_MEMORY_MAX_ROWS - totalMemoryRows
+              const remainingRows = maxMemoryRows - totalMemoryRows
               const source = this.sql.exec(
                 `SELECT * FROM "${escaped}" LIMIT ?`,
                 remainingRows + 1
@@ -1459,6 +1477,10 @@ export class ZeroDO extends DurableObject {
             schema,
             columns,
             inMemory,
+            inline:
+              inMemory &&
+              totalMemoryRows <= maxInlineRows &&
+              totalMemoryBytes <= maxInlineBytes,
             memoryTables,
             emptyTables,
           }
@@ -1466,14 +1488,26 @@ export class ZeroDO extends DurableObject {
         this.backupSnapshotID = id
         if (result.inMemory) {
           this.backupSnapshotMemory = { id, tables: result.memoryTables }
-          this.backupSnapshotEmptyTables = null
+          if (result.inline) {
+            this.backupSnapshotEmptyTables = null
+            return {
+              id: result.id,
+              marker: result.marker,
+              tables: result.tables,
+              schema: result.schema,
+              columns: result.columns,
+              inlineRows: Object.fromEntries(result.memoryTables),
+              lease: new BackupSnapshotLease(this, id, result.tables),
+            }
+          }
+          this.backupSnapshotEmptyTables = { id, tables: result.emptyTables }
           return {
             id: result.id,
             marker: result.marker,
             tables: result.tables,
             schema: result.schema,
             columns: result.columns,
-            inlineRows: Object.fromEntries(result.memoryTables),
+            emptyTables: [...result.emptyTables],
             lease: new BackupSnapshotLease(this, id, result.tables),
           }
         }
@@ -1553,12 +1587,12 @@ export class ZeroDO extends DurableObject {
     // release ownership before admission: even a timed-out cleanup must allow
     // the next export to reclaim stale tables. generation names protect new copies.
     if (this.backupSnapshotID === id) this.backupSnapshotID = null
+    if (this.backupSnapshotEmptyTables?.id === id) {
+      this.backupSnapshotEmptyTables = null
+    }
     if (this.backupSnapshotMemory?.id === id) {
       this.backupSnapshotMemory = null
       return
-    }
-    if (this.backupSnapshotEmptyTables?.id === id) {
-      this.backupSnapshotEmptyTables = null
     }
     return this.withLocalApplicationSqlSession(false, () => {
       this.dropBackupSnapshotTables(id)
