@@ -3548,7 +3548,12 @@ export class ZeroDO extends DurableObject {
       if (this.isNoOpCreateTableIfNotExists(sql)) return false
       const targets = schemaChangeTargets(sql)
       beginTxJournal(this.sql, sessionID, 'application')
-      snapshotTxSchema(this.sql, sessionID, 'application', targets)
+      const isDropTable = /^\s*(?:--[^\n]*\n|\/\*[\s\S]*?\*\/\s*)*DROP\s+TABLE\b/i.test(
+        sql
+      )
+      snapshotTxSchema(this.sql, sessionID, 'application', targets, {
+        dropTableSideEffects: isDropTable,
+      })
       return true
     }
     if (track?.physicalTableName) {

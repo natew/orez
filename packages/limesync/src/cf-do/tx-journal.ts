@@ -556,7 +556,8 @@ export function snapshotTxSchema(
   sql: DurableSqlStorage,
   txID: string,
   owner = 'default',
-  affectedTables: string[] = []
+  affectedTables: string[] = [],
+  options: { dropTableSideEffects?: boolean } = {}
 ): void {
   sql.exec(TX_SCHEMA_DDL)
   const exists = sql
@@ -669,6 +670,31 @@ export function snapshotTxSchema(
 
   for (const table of toSnapshot) {
     if (tableExists(sql, table)) upgradeToTableSnapshot(sql, txID, table, owner)
+  }
+
+  // Forward DROP TABLE fires ON DELETE CASCADE / SET NULL on child tables,
+  // which in turn fires AFTER DELETE / AFTER UPDATE triggers into third-party
+  // tables (e.g. audit tables) before rollback runs. Snapshot those reachable
+  // pre-tx trigger targets now so rollback restores them too.
+  if (options.dropTableSideEffects) {
+    for (const table of uniqueAffected) {
+      const original = preTxTables.get(sqliteNoCase(table))
+      if (!original || !tableExists(sql, original.name)) continue
+      snapshotSideEffectWriteTables(
+        sql,
+        txID,
+        original.name,
+        'DELETE',
+        (candidate) =>
+          isInternalObject(candidate) || !preTxTables.has(sqliteNoCase(candidate)),
+        undefined,
+        {
+          rollbackDisablesForeignKeys: true,
+          captureSource: false,
+          preserveUnaddressableWrites: true,
+        }
+      )
+    }
   }
 }
 

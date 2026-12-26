@@ -597,4 +597,46 @@ describe('transactional DDL and snapshot rollback invariants', () => {
         .toArray()
     ).toEqual([{ name: 'record' }])
   })
+
+  it('snapshots and restores trigger targets written by forward DROP TABLE cascades and SET NULL', () => {
+    const { sql } = createSqliteStorage()
+    sql.exec('PRAGMA foreign_keys = ON')
+    sql.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)')
+    sql.exec(
+      'CREATE TABLE orders (id INTEGER PRIMARY KEY, item_id INTEGER REFERENCES items(id) ON DELETE CASCADE)'
+    )
+    sql.exec(
+      'CREATE TABLE notes (id INTEGER PRIMARY KEY, item_id INTEGER REFERENCES items(id) ON DELETE SET NULL)'
+    )
+    sql.exec('CREATE TABLE audit (kind TEXT, val INTEGER)')
+    sql.exec(
+      "CREATE TRIGGER on_ord_del AFTER DELETE ON orders BEGIN INSERT INTO audit VALUES ('del', old.item_id); END"
+    )
+    sql.exec(
+      "CREATE TRIGGER on_note_upd AFTER UPDATE ON notes BEGIN INSERT INTO audit VALUES ('upd', old.item_id); END"
+    )
+    sql.exec(`INSERT INTO items VALUES (1, 'a')`)
+    sql.exec(`INSERT INTO orders VALUES (10, 1)`)
+    sql.exec(`INSERT INTO notes VALUES (100, 1)`)
+
+    snapshotTxSchema(sql, TX, 'default', ['items'], { dropTableSideEffects: true })
+    sql.exec('DROP TABLE items')
+    expect(sql.exec('SELECT kind, val FROM audit ORDER BY kind').toArray()).toEqual([
+      { kind: 'del', val: 1 },
+      { kind: 'upd', val: 1 },
+    ])
+
+    rollbackPendingChanges(sql, TX)
+    rollbackTxJournal(sql, TX)
+    expect(sql.exec('SELECT id, name FROM items').toArray()).toEqual([
+      { id: 1, name: 'a' },
+    ])
+    expect(sql.exec('SELECT id, item_id FROM orders').toArray()).toEqual([
+      { id: 10, item_id: 1 },
+    ])
+    expect(sql.exec('SELECT id, item_id FROM notes').toArray()).toEqual([
+      { id: 100, item_id: 1 },
+    ])
+    expect(sql.exec('SELECT kind, val FROM audit').toArray()).toEqual([])
+  })
 })
