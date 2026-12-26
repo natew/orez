@@ -28,4 +28,6 @@ pub use transaction::{
     CompiledQueryNode, CompiledQueryPlan, CompiledRelationship, QueryBinding, QueryColumn,
     QueryFormat, QuerySchema, compile_transaction_query, parse_query_format, parse_query_schema,
 };
-pub use wake::{WakePlan, WakeTargets, plan_query, wake_targets};
+pub use wake::{
+    WakeGroupTargets, WakePlan, WakeTargets, plan_query, wake_targets, wake_targets_for_groups,
+};

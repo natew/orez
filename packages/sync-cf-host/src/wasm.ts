@@ -90,3 +90,6 @@ export const engine_schema_revision = withWasm(generated.engine_schema_revision)
 export const engine_state = withWasm(generated.engine_state)
 export const engine_version = withWasm(generated.engine_version)
 export const engine_wake_targets = withWasm(generated.engine_wake_targets)
+export const engine_wake_targets_for_groups = withWasm(
+  generated.engine_wake_targets_for_groups
+)

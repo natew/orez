@@ -116,7 +116,11 @@ fn raw_pk(spec: &TableSpec, row: &crate::db::Row) -> Value {
 //
 // v8: _zsync_query_state gained rootCount, added in place, so non-binding
 // simple queries can update membership from only the touched rows.
-pub(crate) const QUERY_SCHEMA_VERSION: i64 = 8;
+//
+// v9: _zsync_wake_keys gained _zsync_wake_keys_group_lookup (clientGroupID,
+// wakeTable, wakeKey) so wake targeting scoped to connected groups seeks only
+// live groups instead of scanning retired ones.
+pub(crate) const QUERY_SCHEMA_VERSION: i64 = 9;
 
 // the per-row membership tables, keyed only by their primary key. the statement
 // head is a parameter so the v5 rebuild can create the new shape beside the old

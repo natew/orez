@@ -57,6 +57,10 @@ const MAX_RECIPE_DEPTH: usize = 4;
 const MAX_CHANGED_ROWS: usize = 512;
 // a correlation fanning out wider than this is not worth bounding row by row
 const MAX_CORRELATED_ROWS: usize = 256;
+// above this many distinct connected groups, fall back to the unscoped table/key index
+const MAX_SCOPED_WAKE_GROUPS: usize = 64;
+// 24 * 4 = 96 binds (under Cloudflare's 100-bind cap) and <= 32 compound terms
+const WAKE_GROUP_EXISTS_CHUNK: usize = 24;
 
 fn text(s: impl Into<String>) -> SqlValue {
     SqlValue::Text(s.into())
@@ -397,6 +401,11 @@ pub(crate) fn init_wake_schema(db: &mut dyn SyncDb) -> Result<(), EngineError> {
          ON _zsync_wake_keys (wakeTable, wakeKey)",
         &[],
     )?;
+    db.exec(
+        "CREATE INDEX IF NOT EXISTS _zsync_wake_keys_group_lookup
+         ON _zsync_wake_keys (clientGroupID, wakeTable, wakeKey)",
+        &[],
+    )?;
     // shape-level and insert-only: a recipe no query uses any more costs one
     // empty evaluation, and there are only as many as there are query shapes
     db.exec(
@@ -564,14 +573,41 @@ pub enum WakeTargets {
     Clients(BTreeSet<String>),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum WakeGroupTargets {
+    // every connected group
+    All,
+    // the groups a change can reach
+    Groups(BTreeSet<String>),
+}
+
 struct Targeting<'a> {
     db: &'a mut dyn SyncDb,
     tables: &'a Tables,
     groups: BTreeSet<String>,
+    scope: Option<&'a BTreeSet<String>>,
     all: bool,
 }
 
 impl Targeting<'_> {
+    fn all_reached(&self) -> bool {
+        self.all
+            || self
+                .scope
+                .is_some_and(|active| self.groups.len() >= active.len())
+    }
+
+    fn remaining_scoped(&self) -> Option<Vec<String>> {
+        let active = self.scope?;
+        Some(
+            active
+                .iter()
+                .filter(|g| !self.groups.contains(g.as_str()))
+                .cloned()
+                .collect(),
+        )
+    }
+
     fn add_groups(&mut self, sql: &str, params: &[SqlValue]) -> Result<(), EngineError> {
         for row in self.db.query(sql, params)? {
             if let Some(SqlValue::Text(group)) = row.get("clientGroupID") {
@@ -582,6 +618,38 @@ impl Targeting<'_> {
     }
 
     fn keyed(&mut self, table: &str, key: &str) -> Result<(), EngineError> {
+        if self.all_reached() {
+            return Ok(());
+        }
+        if let Some(remaining) = self.remaining_scoped() {
+            if remaining.is_empty() {
+                return Ok(());
+            }
+            // one EXISTS per remaining connected group seeks the covering
+            // (clientGroupID, wakeTable, wakeKey) index and stops at the first
+            // matching hash, never reading abandoned groups' wake keys.
+            for chunk in remaining.chunks(WAKE_GROUP_EXISTS_CHUNK) {
+                let mut sql = String::new();
+                let mut params = Vec::with_capacity(chunk.len() * 4);
+                for (i, group) in chunk.iter().enumerate() {
+                    if i > 0 {
+                        sql.push_str(" UNION ALL ");
+                    }
+                    sql.push_str(
+                        "SELECT ? AS clientGroupID WHERE EXISTS (
+                           SELECT 1 FROM _zsync_wake_keys
+                           WHERE clientGroupID = ? AND wakeTable = ? AND wakeKey = ?
+                         )",
+                    );
+                    params.push(text(group.as_str()));
+                    params.push(text(group.as_str()));
+                    params.push(text(table));
+                    params.push(text(key));
+                }
+                self.add_groups(&sql, &params)?;
+            }
+            return Ok(());
+        }
         self.add_groups(
             "SELECT DISTINCT clientGroupID FROM _zsync_wake_keys
              WHERE wakeTable = ? AND wakeKey = ?",
@@ -590,6 +658,32 @@ impl Targeting<'_> {
     }
 
     fn holders(&mut self, table: &str, pk: &str) -> Result<(), EngineError> {
+        if self.all_reached() {
+            return Ok(());
+        }
+        if let Some(remaining) = self.remaining_scoped() {
+            if remaining.is_empty() {
+                return Ok(());
+            }
+            // _zsync_row_refs PK is (clientGroupID, rowTable, rowPk) WITHOUT ROWID,
+            // so bounding by remaining connected groups (<= 64) does one point seek
+            // per group instead of scanning every retired group holding the row.
+            let mut params = Vec::with_capacity(2 + remaining.len());
+            params.push(text(table));
+            params.push(text(pk));
+            for group in &remaining {
+                params.push(text(group.as_str()));
+            }
+            let placeholders = vec!["?"; remaining.len()].join(", ");
+            return self.add_groups(
+                &format!(
+                    "SELECT clientGroupID FROM _zsync_row_refs
+                     WHERE rowTable = ? AND rowPk = ? AND refcount > 0
+                       AND clientGroupID IN ({placeholders})"
+                ),
+                &params,
+            );
+        }
         self.add_groups(
             "SELECT DISTINCT clientGroupID FROM _zsync_row_refs
              WHERE rowTable = ? AND rowPk = ? AND refcount > 0",
@@ -639,7 +733,7 @@ impl Targeting<'_> {
     }
 
     fn evaluate(&mut self, recipe: &Recipe, table: &str, row: &Row) -> Result<(), EngineError> {
-        if self.all {
+        if self.all_reached() {
             return Ok(());
         }
         match recipe {
@@ -747,17 +841,21 @@ impl Targeting<'_> {
     }
 }
 
-// the clients to wake for every change committed after `since`. the host
-// calls this with a transaction open, after an ingest applied its batch.
-pub fn wake_targets(
+fn run_targeting(
     db: &mut dyn SyncDb,
     tables: &Tables,
     since: i64,
-) -> Result<WakeTargets, EngineError> {
+    active_groups: Option<&BTreeSet<String>>,
+) -> Result<WakeGroupTargets, EngineError> {
+    if let Some(active) = active_groups
+        && active.is_empty()
+    {
+        return Ok(WakeGroupTargets::Groups(BTreeSet::new()));
+    }
     ensure_plans(db, tables)?;
     let scanned = crate::ledger::scan_since(db, since)?;
     if scanned.reset || scanned.changes.len() > MAX_CHANGED_ROWS {
-        return Ok(WakeTargets::All);
+        return Ok(WakeGroupTargets::All);
     }
     let mut recipes: BTreeMap<String, Vec<Recipe>> = BTreeMap::new();
     for row in db.query("SELECT wakeTable, recipe FROM _zsync_wake_recipes", &[])? {
@@ -772,10 +870,12 @@ pub fn wake_targets(
             recipes.entry(table.clone()).or_default().push(recipe);
         }
     }
+    let scoped = active_groups.filter(|active| active.len() <= MAX_SCOPED_WAKE_GROUPS);
     let mut targeting = Targeting {
         db,
         tables,
         groups: BTreeSet::new(),
+        scope: scoped,
         all: false,
     };
     for (table, pk_text) in &scanned.changes {
@@ -785,6 +885,9 @@ pub fn wake_targets(
         let canonical = crate::value::canonical_pk_text(spec, pk_text);
         targeting.holders(table, &canonical)?;
         targeting.keyed(table, ALL)?;
+        if targeting.all_reached() {
+            break;
+        }
         let Some(table_recipes) = recipes.get(table) else {
             continue;
         };
@@ -795,12 +898,47 @@ pub fn wake_targets(
         };
         for recipe in table_recipes {
             targeting.evaluate(recipe, table, &row)?;
+            if targeting.all_reached() {
+                break;
+            }
         }
-        if targeting.all {
-            return Ok(WakeTargets::All);
+        if targeting.all_reached() {
+            break;
         }
     }
-    let groups = targeting.groups;
+    if targeting.all {
+        return Ok(WakeGroupTargets::All);
+    }
+    let mut groups = targeting.groups;
+    if let Some(active) = active_groups {
+        groups.retain(|group| active.contains(group));
+    }
+    Ok(WakeGroupTargets::Groups(groups))
+}
+
+// the connected client groups a batch committed after `since` can reach,
+// scoped to `active_groups` so disconnected historical groups are never
+// scanned from _zsync_wake_keys, _zsync_row_refs, or _zsync_clients.
+pub fn wake_targets_for_groups(
+    db: &mut dyn SyncDb,
+    tables: &Tables,
+    since: i64,
+    active_groups: &BTreeSet<String>,
+) -> Result<WakeGroupTargets, EngineError> {
+    run_targeting(db, tables, since, Some(active_groups))
+}
+
+// the clients to wake for every change committed after `since`. the host
+// calls this with a transaction open, after an ingest applied its batch.
+pub fn wake_targets(
+    db: &mut dyn SyncDb,
+    tables: &Tables,
+    since: i64,
+) -> Result<WakeTargets, EngineError> {
+    let groups = match run_targeting(db, tables, since, None)? {
+        WakeGroupTargets::All => return Ok(WakeTargets::All),
+        WakeGroupTargets::Groups(groups) => groups,
+    };
     let mut clients = BTreeSet::new();
     if !groups.is_empty() {
         let list = serde_json::to_string(&groups).unwrap();

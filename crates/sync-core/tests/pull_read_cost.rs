@@ -1511,6 +1511,38 @@ fn boundary_cache_tail_handles_streaming_top_inserts_and_multi_client() {
         })
         .unwrap();
     assert_eq!(r20c, r20p, "insert after tail trim mismatch");
+    cookie_c = r20c["cookie"].clone();
+    cookie_p = r20p["cookie"].clone();
+
+    // A second consecutive top insert after moving a member into the tail band
+    // catches a missing tail trim (the first insert alone evicts the last row either way).
+    let sql20b = "INSERT INTO item_record VALUES ('n20b', 'new20b', 520.5, 0, NULL)";
+    hc.db.exec(sql20b, &[]).unwrap();
+    hp.db.exec(sql20b, &[]).unwrap();
+    let r20bc = hc
+        .transaction(|db| {
+            handle_query_pull_cached(
+                db,
+                &tables,
+                4096,
+                &json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": cookie_c }),
+                "u1",
+                &mut cache,
+            )
+        })
+        .unwrap();
+    let r20bp = hp
+        .transaction(|db| {
+            handle_query_pull(
+                db,
+                &tables,
+                4096,
+                &json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": cookie_p }),
+                "u1",
+            )
+        })
+        .unwrap();
+    assert_eq!(r20bc, r20bp, "second insert after tail trim mismatch");
 
     // Second client in same group catches up from old cookie after streaming evictions
     let sql21 = "INSERT INTO item_record VALUES ('n21', 'new21', 521.0, 0, NULL)";
@@ -1540,4 +1572,74 @@ fn boundary_cache_tail_handles_streaming_top_inserts_and_multi_client() {
         })
         .unwrap();
     assert_eq!(rc2, rp2, "second client catch-up mismatch");
+}
+
+#[test]
+fn claim_client_fast_path_skips_historical_group_clients() {
+    let tables = item_tables();
+    let mut h = Meter::new();
+    init_schema(&mut h, &tables).unwrap();
+    init_query_schema(&mut h).unwrap();
+    let q = json!({
+        "table": "item",
+        "orderBy": [["rank", "desc"]],
+        "limit": 5,
+    });
+    let r0 = h
+        .transaction(|db| {
+            handle_query_pull(
+                db,
+                &tables,
+                4096,
+                &json!({
+                    "clientID": "c-live",
+                    "clientGroupID": "g1",
+                    "cookie": Value::Null,
+                    "queries": { "version": 1, "patch": [{ "op": "put", "hash": "h1", "ast": q }] },
+                }),
+                "u1",
+            )
+        })
+        .unwrap();
+    let cookie = r0["cookie"].clone();
+    // Seed 200 retired clientIDs in the same group (typical long-lived daemon group).
+    for i in 0..200 {
+        h.db.exec(
+            "INSERT INTO _zsync_clients (clientGroupID, clientID, lastMutationID, userID)
+             VALUES ('g1', ?, ?, 'u1')",
+            &[SqlValue::Text(format!("c-old-{i}")), SqlValue::Integer(i)],
+        )
+        .unwrap();
+    }
+    h.reset();
+    let r1 = h
+        .transaction(|db| {
+            handle_query_pull(
+                db,
+                &tables,
+                4096,
+                &json!({ "clientID": "c-live", "clientGroupID": "g1", "cookie": cookie }),
+                "u1",
+            )
+        })
+        .unwrap();
+    assert_eq!(r1["unchanged"], json!(true));
+    assert!(
+        h.rows < 40,
+        "unchanged pull with 200 retired clients in group read {} rows (expected < 40)",
+        h.rows
+    );
+    // Cross-user rejection still fires immediately on the fast path.
+    let err = h
+        .transaction(|db| {
+            handle_query_pull(
+                db,
+                &tables,
+                4096,
+                &json!({ "clientID": "c-live", "clientGroupID": "g1", "cookie": cookie }),
+                "u2",
+            )
+        })
+        .unwrap_err();
+    assert!(err.message.contains("different user"));
 }

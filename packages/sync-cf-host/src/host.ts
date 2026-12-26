@@ -51,6 +51,7 @@ import {
   engine_state,
   engine_version,
   engine_wake_targets,
+  engine_wake_targets_for_groups,
 } from './wasm.js'
 import {
   IngestBreakerError,
@@ -214,6 +215,7 @@ type SnapshotPage = {
 // after an eviction, in the shape it accepts.
 type SocketAttachment = {
   clientID: string
+  clientGroupID?: string
   identity?:
     | RealtimeIdentity
     | { userID: string; clientID: string; clientGroupID?: string }
@@ -2290,11 +2292,62 @@ export function createSyncDurableObject<
       )
     }
 
+    #socketClientGroupID(
+      socket: WebSocket,
+      attachment: SocketAttachment | null
+    ): string | undefined {
+      const fromAttachment =
+        attachment?.clientGroupID ?? attachment?.identity?.clientGroupID
+      if (fromAttachment) return fromAttachment
+      for (const tag of this.ctx.getTags(socket)) {
+        if (tag.startsWith('group:') && tag.length > 6) return tag.slice(6)
+      }
+      return undefined
+    }
+
     // the clients a batch committed after `since` can reach, or null for every
     // socket. a wake is advisory, so a targeting failure wakes everyone rather
     // than failing the ingest that serves the pull waiting on it.
     #wakeTargets(since: string): ReadonlySet<string> | null {
       try {
+        const sockets = this.ctx.getWebSockets(WAKE_SUBSCRIBER_TAG)
+        if (sockets.length === 0) return new Set()
+        const clientsByGroup = new Map<string, string[]>()
+        let allHaveGroup = true
+        for (const socket of sockets) {
+          const attachment = socketAttachment(socket)
+          if (!attachment) continue
+          const group = this.#socketClientGroupID(socket, attachment)
+          if (!group) {
+            allHaveGroup = false
+            break
+          }
+          const list = clientsByGroup.get(group)
+          if (list) list.push(attachment.clientID)
+          else clientsByGroup.set(group, [attachment.clientID])
+        }
+        if (allHaveGroup && clientsByGroup.size > 0) {
+          const activeGroups = [...clientsByGroup.keys()]
+          const targets = this.ctx.storage.transactionSync(() =>
+            this.#wasm(() =>
+              engine_wake_targets_for_groups(
+                this.#engineDb,
+                config.schema,
+                since,
+                activeGroups
+              )
+            )
+          ) as { all: true } | { all: false; groups: string[] }
+          if (targets.all) return null
+          const clientIDs = new Set<string>()
+          for (const group of targets.groups) {
+            const groupClients = clientsByGroup.get(group)
+            if (groupClients) {
+              for (const id of groupClients) clientIDs.add(id)
+            }
+          }
+          return clientIDs
+        }
         const targets = this.ctx.storage.transactionSync(() =>
           this.#wasm(() => engine_wake_targets(this.#engineDb, config.schema, since))
         ) as { all: true } | { all: false; clientIDs: string[] }
@@ -3001,6 +3054,7 @@ export function createSyncDurableObject<
         : undefined
       server.serializeAttachment({
         clientID,
+        ...(clientGroupID ? { clientGroupID } : {}),
         identity,
       } satisfies SocketAttachment)
       this.ctx.acceptWebSocket(server, [

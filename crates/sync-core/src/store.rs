@@ -114,6 +114,24 @@ pub(crate) fn claim_client(
     client_id: &str,
     user_id: &str,
 ) -> Result<(), EngineError> {
+    // steady-state fast path: one primary-key lookup avoids scanning every
+    // retired clientID row in the group twice when this client is already
+    // claimed by user_id (no write path puts two owners in one group).
+    let existing = db.query(
+        "SELECT userID FROM _zsync_clients WHERE clientGroupID = ? AND clientID = ?",
+        &[text(client_group_id), text(client_id)],
+    )?;
+    if let Some(row) = existing.first() {
+        match row.values.first() {
+            Some(SqlValue::Text(owner)) if owner == user_id => return Ok(()),
+            Some(SqlValue::Text(_)) => {
+                return Err(EngineError::forbidden(
+                    "client group belongs to a different user",
+                ));
+            }
+            _ => {}
+        }
+    }
     db.exec(
         "INSERT INTO _zsync_clients (clientGroupID, clientID, lastMutationID, userID)
          SELECT ?, ?, 0, ?

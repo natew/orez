@@ -11,7 +11,10 @@ use std::collections::BTreeSet;
 use common::TestDb;
 use serde_json::{Value, json};
 
-use sync_core::query::{WakeTargets, handle_query_pull, init_query_schema, wake_targets};
+use sync_core::query::{
+    WakeGroupTargets, WakeTargets, handle_query_pull, init_query_schema, wake_targets,
+    wake_targets_for_groups,
+};
 use sync_core::schema::TableSpec;
 use sync_core::value::ZeroColumnType;
 use sync_core::{SyncDb, Tables, Transactor, init_schema, watermark};
@@ -514,4 +517,117 @@ fn targeting_cost_does_not_grow_with_connected_groups() {
         counting.statements
     };
     assert_eq!(statements(5), statements(60));
+}
+
+#[test]
+fn wake_targets_for_groups_skips_abandoned_groups_and_clients() {
+    struct RowCounting<'a> {
+        db: &'a mut TestDb,
+        rows_read: usize,
+    }
+    impl SyncDb for RowCounting<'_> {
+        fn exec(
+            &mut self,
+            sql: &str,
+            params: &[sync_core::SqlValue],
+        ) -> Result<(), sync_core::DbError> {
+            self.db.exec(sql, params)
+        }
+        fn query(
+            &mut self,
+            sql: &str,
+            params: &[sync_core::SqlValue],
+        ) -> Result<Vec<sync_core::Row>, sync_core::DbError> {
+            let rows = self.db.query(sql, params)?;
+            self.rows_read += rows.len();
+            Ok(rows)
+        }
+    }
+
+    let mut fixture = Fixture::new(2);
+    let tables = fixture.tables.clone();
+    // Warm plans for the 2 live groups (g1, g2).
+    let warm = fixture.watermark();
+    fixture.targets(warm);
+    // Seed 150 abandoned historical groups that subscribed to global `flag`
+    // (`all` wake key) and accumulated 4 retired clientIDs each (600 client rows).
+    for i in 0..150 {
+        let g = format!("g-dead-{i}");
+        fixture
+            .db
+            .exec(
+                "INSERT INTO _zsync_wake_keys (clientGroupID, hash, wakeTable, wakeKey)
+                 VALUES (?, 'h-flag', 'flag', 'all')",
+                &[sync_core::SqlValue::Text(g.clone())],
+            )
+            .unwrap();
+        for c in 0..4 {
+            fixture
+                .db
+                .exec(
+                    "INSERT INTO _zsync_clients (clientGroupID, clientID, lastMutationID, userID)
+                     VALUES (?, ?, 1, 'u-dead')",
+                    &[
+                        sync_core::SqlValue::Text(g.clone()),
+                        sync_core::SqlValue::Text(format!("{g}-c{c}")),
+                    ],
+                )
+                .unwrap();
+        }
+    }
+    let since = fixture.watermark();
+    fixture
+        .db
+        .exec("INSERT INTO flag VALUES ('f-scoped', 1)", &[])
+        .unwrap();
+
+    // Unscoped wake_targets reads all 150+ dead groups and 600+ dead clients.
+    let mut unscoped = RowCounting {
+        db: &mut fixture.db,
+        rows_read: 0,
+    };
+    let all_targets = wake_targets(&mut unscoped, &tables, since).unwrap();
+    let unscoped_rows = unscoped.rows_read;
+    assert!(
+        unscoped_rows > 700,
+        "expected > 700 unscoped rows, got {unscoped_rows}"
+    );
+
+    // Scoped wake_targets_for_groups checks only the connected groups and
+    // skips _zsync_clients altogether. Include an unrelated connected group
+    // ("g-other") to verify it is not woken.
+    let active = BTreeSet::from([
+        "g-u0".to_string(),
+        "g-u1".to_string(),
+        "g-other".to_string(),
+    ]);
+    let expected = BTreeSet::from(["g-u0".to_string(), "g-u1".to_string()]);
+    let mut scoped = RowCounting {
+        db: &mut fixture.db,
+        rows_read: 0,
+    };
+    let group_targets = wake_targets_for_groups(&mut scoped, &tables, since, &active).unwrap();
+    assert_eq!(group_targets, WakeGroupTargets::Groups(expected));
+    assert!(
+        scoped.rows_read < 30,
+        "scoped wake_targets_for_groups read {} rows (expected < 30; unscoped={})",
+        scoped.rows_read,
+        unscoped_rows
+    );
+    // Verify agreement with unscoped wake_targets for active clients.
+    let WakeTargets::Clients(unscoped_clients) = all_targets else {
+        panic!("expected targeted clients");
+    };
+    assert!(unscoped_clients.contains("c0"));
+    assert!(unscoped_clients.contains("c1"));
+
+    // Empty active set does zero work.
+    let mut empty_count = RowCounting {
+        db: &mut fixture.db,
+        rows_read: 0,
+    };
+    let empty_res =
+        wake_targets_for_groups(&mut empty_count, &tables, since, &BTreeSet::new()).unwrap();
+    assert_eq!(empty_res, WakeGroupTargets::Groups(BTreeSet::new()));
+    assert_eq!(empty_count.rows_read, 0);
 }

@@ -650,7 +650,7 @@ fn v5_membership_is_rebuilt_without_rowid_keeping_every_row() {
         .unwrap();
     assert_eq!(
         v.first().and_then(|r| r.get("v")),
-        Some(&SqlValue::Text("8".to_string()))
+        Some(&SqlValue::Text("9".to_string()))
     );
 
     // the delivered membership still drives the diff: nothing resends, and a

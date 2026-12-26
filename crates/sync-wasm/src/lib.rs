@@ -828,6 +828,33 @@ pub fn engine_wake_targets(
     to_js(&wire)
 }
 
+/// Connected client groups a wake after an ingest should reach, scoped to
+/// `active_groups` so disconnected historical groups are never scanned.
+/// `{ all: true }` means wake every connected socket; otherwise `groups` lists
+/// the reached clientGroupIDs.
+#[wasm_bindgen]
+pub fn engine_wake_targets_for_groups(
+    db: &JsSyncDb,
+    schema: JsValue,
+    since: &str,
+    active_groups: JsValue,
+) -> Result<JsValue, JsValue> {
+    let tables = tables_from_js(schema)?;
+    let since = parse_counter(since, "wake watermark")?;
+    let active_list: Vec<String> = from_js(active_groups)?;
+    let active: std::collections::BTreeSet<String> = active_list.into_iter().collect();
+    let targets =
+        sync_core::query::wake_targets_for_groups(&mut WasmDb(db), &tables, since, &active)
+            .map_err(engine_error)?;
+    let wire = match targets {
+        sync_core::query::WakeGroupTargets::All => serde_json::json!({ "all": true }),
+        sync_core::query::WakeGroupTargets::Groups(groups) => {
+            serde_json::json!({ "all": false, "groups": groups })
+        }
+    };
+    to_js(&wire)
+}
+
 /// Authorize a realtime field subscription.
 ///
 /// Answers the one question a host needs before it will stream a row's field to
