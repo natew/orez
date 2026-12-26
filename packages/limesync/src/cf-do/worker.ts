@@ -28,6 +28,7 @@ import {
 import {
   TransactionalCdc,
   pendingWireImage,
+  schemaChangePlan,
   schemaChangeTargets,
   rowMutationTargets,
   type CapturedRowChange,
@@ -3608,13 +3609,10 @@ export class ZeroDO extends DurableObject {
     if (!isSqlMutation(sql)) return false
     if (!isSqlRowMutation(sql)) {
       if (this.isNoOpCreateTableIfNotExists(sql)) return false
-      const targets = schemaChangeTargets(sql)
+      const { targets, droppedTables } = schemaChangePlan(sql)
       beginTxJournal(this.sql, sessionID, 'application')
-      const isDropTable = /^\s*(?:--[^\n]*\n|\/\*[\s\S]*?\*\/\s*)*DROP\s+TABLE\b/i.test(
-        sql
-      )
       snapshotTxSchema(this.sql, sessionID, 'application', targets, {
-        dropTableSideEffects: isDropTable,
+        droppedTables,
       })
       return true
     }

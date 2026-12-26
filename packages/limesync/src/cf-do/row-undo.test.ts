@@ -9,7 +9,12 @@
 import BedrockSqlite from 'bedrock-sqlite'
 import { describe, expect, it } from 'vitest'
 
-import { pendingWireImage, suspendTriggers, TransactionalCdc } from './cdc.js'
+import {
+  pendingWireImage,
+  schemaChangePlan,
+  suspendTriggers,
+  TransactionalCdc,
+} from './cdc.js'
 import {
   appendPendingChange,
   ensurePendingChangesTable,
@@ -619,8 +624,26 @@ describe('transactional DDL and snapshot rollback invariants', () => {
     sql.exec(`INSERT INTO orders VALUES (10, 1)`)
     sql.exec(`INSERT INTO notes VALUES (100, 1)`)
 
-    snapshotTxSchema(sql, TX, 'default', ['items'], { dropTableSideEffects: true })
-    sql.exec('DROP TABLE items')
+    const dropSql = '-- clear data\n  DROP /* parent */ TABLE items'
+    const plan = schemaChangePlan(dropSql)
+    expect(plan).toEqual({ targets: ['items'], droppedTables: ['items'] })
+    expect(schemaChangePlan('-- clear data\n  DROP TABLE items')).toEqual({
+      targets: ['items'],
+      droppedTables: ['items'],
+    })
+    expect(schemaChangePlan('DROP /* parent */ TABLE items')).toEqual({
+      targets: ['items'],
+      droppedTables: ['items'],
+    })
+    expect(schemaChangePlan('CREATE TABLE scratch (id INT); DROP TABLE items')).toEqual({
+      targets: ['scratch', 'items'],
+      droppedTables: ['items'],
+    })
+
+    snapshotTxSchema(sql, TX, 'default', plan.targets, {
+      droppedTables: plan.droppedTables,
+    })
+    sql.exec(dropSql)
     expect(sql.exec('SELECT kind, val FROM audit ORDER BY kind').toArray()).toEqual([
       { kind: 'del', val: 1 },
       { kind: 'upd', val: 1 },

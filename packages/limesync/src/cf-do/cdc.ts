@@ -538,11 +538,27 @@ const SQL_IDENTIFIER = '(?:"(?:[^"]|"")*"|`(?:[^`]|``)*`|\\[[^\\]]+\\]|[^\\s;(.]
 const SQL_TABLE_IDENTIFIER = `(?:'(?:[^']|'')*'|${SQL_IDENTIFIER})`
 const SQL_TABLE_NAME = `(${SQL_TABLE_IDENTIFIER})(?:\\s*\\.\\s*(${SQL_TABLE_IDENTIFIER}))?`
 const SCHEMA_CHANGE_PATTERNS = [
-  new RegExp(`^\\s*ALTER\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?${SQL_TABLE_NAME}`, 'i'),
-  new RegExp(
-    `^\\s*(?:CREATE|DROP)\\s+TABLE\\s+(?:IF\\s+(?:NOT\\s+)?EXISTS\\s+)?${SQL_TABLE_NAME}`,
-    'i'
-  ),
+  {
+    pattern: new RegExp(
+      `^\\s*ALTER\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?${SQL_TABLE_NAME}`,
+      'i'
+    ),
+    drops: false,
+  },
+  {
+    pattern: new RegExp(
+      `^\\s*CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?${SQL_TABLE_NAME}`,
+      'i'
+    ),
+    drops: false,
+  },
+  {
+    pattern: new RegExp(
+      `^\\s*DROP\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?${SQL_TABLE_NAME}`,
+      'i'
+    ),
+    drops: true,
+  },
 ] as const
 
 /** read the top-level DML target of each statement, skipping CTE bodies. */
@@ -588,8 +604,11 @@ export function rowMutationTargets(
  * names, but accepting every SQLite identifier form also covers direct /exec
  * callers and keeps CDC independent of the compiler.
  */
-export function schemaChangeTargets(sql: string): string[] {
-  if (!SCHEMA_CHANGE_GATE_RE.test(sql)) return []
+export function schemaChangePlan(sql: string): {
+  targets: string[]
+  droppedTables: string[]
+} {
+  if (!SCHEMA_CHANGE_GATE_RE.test(sql)) return { targets: [], droppedTables: [] }
   // split only outside quoted values/identifiers and strip comments. a value
   // containing DDL is application data, never a schema target or schema error.
   const statements: string[] = []
@@ -608,8 +627,9 @@ export function schemaChangeTargets(sql: string): string[] {
   }
   statements.push(statement + sql.slice(offset))
   const targets = new Set<string>()
+  const droppedTables = new Set<string>()
   for (const statement of statements) {
-    for (const pattern of SCHEMA_CHANGE_PATTERNS) {
+    for (const { pattern, drops } of SCHEMA_CHANGE_PATTERNS) {
       const match = pattern.exec(statement)
       if (!match) continue
       // DO SQLite has one application schema. never snapshot a main-schema
@@ -618,10 +638,18 @@ export function schemaChangeTargets(sql: string): string[] {
         throw new Error('unsupported SQLite schema in table mutation: ' + match[1])
       }
       const name = match[2] ?? match[1]
-      if (name) targets.add(unquoteSqlIdentifier(name))
+      if (name) {
+        const table = unquoteSqlIdentifier(name)
+        targets.add(table)
+        if (drops) droppedTables.add(table)
+      }
     }
   }
-  return [...targets]
+  return { targets: [...targets], droppedTables: [...droppedTables] }
+}
+
+export function schemaChangeTargets(sql: string): string[] {
+  return schemaChangePlan(sql).targets
 }
 
 export function ensurePendingChangesTable(sql: DurableSqlStorage): void {

@@ -557,7 +557,7 @@ export function snapshotTxSchema(
   txID: string,
   owner = 'default',
   affectedTables: string[] = [],
-  options: { dropTableSideEffects?: boolean } = {}
+  options: { droppedTables?: readonly string[] } = {}
 ): void {
   sql.exec(TX_SCHEMA_DDL)
   const exists = sql
@@ -676,8 +676,11 @@ export function snapshotTxSchema(
   // which in turn fires AFTER DELETE / AFTER UPDATE triggers into third-party
   // tables (e.g. audit tables) before rollback runs. Snapshot those reachable
   // pre-tx trigger targets now so rollback restores them too.
-  if (options.dropTableSideEffects) {
-    for (const table of uniqueAffected) {
+  if (options.droppedTables?.length) {
+    const uniqueDropped = [
+      ...new Set(options.droppedTables.filter((t) => t && !isInternalObject(t))),
+    ]
+    for (const table of uniqueDropped) {
       const original = preTxTables.get(sqliteNoCase(table))
       if (!original || !tableExists(sql, original.name)) continue
       snapshotSideEffectWriteTables(
