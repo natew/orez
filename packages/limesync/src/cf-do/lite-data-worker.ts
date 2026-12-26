@@ -1667,8 +1667,7 @@ export function createOrezDataWorker<
               })
               // return the schema and write-budget verdict with the restore so
               // callers observe the state produced by this operation.
-              const schemaStatus =
-                await stub.orezApplicationSchemaStatus(restoredVersion)
+              const schemaStatus = await stub.orezApplicationSchemaStatus(restoredVersion)
               const writeBudgetResponse = await stub.fetch(
                 new Request(new URL('/_orez/write-budget', request.url))
               )

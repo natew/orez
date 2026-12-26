@@ -1182,13 +1182,13 @@ describe('createOrezDataWorker', () => {
   })
 
   it('keeps untouched boot sets ready across deploys that only change another boot set', async () => {
-    const versionForInstance = (
-      projVersion: string
-    ): ((instance: string) => string) => (instance) => {
-      if (instance.startsWith('ns:usr-')) return 'boot:usr:u1'
-      if (instance.startsWith('ns:proj-')) return projVersion
-      return 'global'
-    }
+    const versionForInstance =
+      (projVersion: string): ((instance: string) => string) =>
+      (instance) => {
+        if (instance.startsWith('ns:usr-')) return 'boot:usr:u1'
+        if (instance.startsWith('ns:proj-')) return projVersion
+        return 'global'
+      }
 
     const createMockDo = (
       runtime: ReturnType<typeof createOrezDataWorker>,
@@ -1214,7 +1214,9 @@ describe('createOrezDataWorker', () => {
                     : [],
               }
             }
-            if (sql.startsWith('SELECT version FROM _orez_application_schema_previous ')) {
+            if (
+              sql.startsWith('SELECT version FROM _orez_application_schema_previous ')
+            ) {
               return {
                 toArray: () =>
                   state.previousVersion ? [{ version: state.previousVersion }] : [],
@@ -1261,9 +1263,18 @@ describe('createOrezDataWorker', () => {
       return zero
     }
 
-    const usrState = { readyVersion: 'global-v0' as string | null, previousVersion: null as string | null }
-    const usrAlreadyGlobalState = { readyVersion: 'global-v1' as string | null, previousVersion: null as string | null }
-    const projState = { readyVersion: 'boot:proj:p1' as string | null, previousVersion: null as string | null }
+    const usrState = {
+      readyVersion: 'global-v0' as string | null,
+      previousVersion: null as string | null,
+    }
+    const usrAlreadyGlobalState = {
+      readyVersion: 'global-v1' as string | null,
+      previousVersion: null as string | null,
+    }
+    const projState = {
+      readyVersion: 'boot:proj:p1' as string | null,
+      previousVersion: null as string | null,
+    }
     const migrated: string[] = []
 
     const runtimeV1 = createOrezDataWorker({
@@ -1282,7 +1293,9 @@ describe('createOrezDataWorker', () => {
     // First deploy adopting boot-set markers: a DO already at the identical
     // global-v1 promotes its marker in place without re-running migrate().
     const usrAlreadyV1 = createMockDo(runtimeV1, 'ns:usr-99', usrAlreadyGlobalState)
-    await expect(usrAlreadyV1.applicationSqlQuery('SELECT 1')).resolves.toEqual([{ ok: 1 }])
+    await expect(usrAlreadyV1.applicationSqlQuery('SELECT 1')).resolves.toEqual([
+      { ok: 1 },
+    ])
     expect(migrated).toEqual([])
     expect(usrAlreadyGlobalState).toEqual({
       readyVersion: 'boot:usr:u1',
@@ -1293,7 +1306,10 @@ describe('createOrezDataWorker', () => {
     const usrV1 = createMockDo(runtimeV1, 'ns:usr-42', usrState)
     await expect(usrV1.applicationSqlQuery('SELECT 1')).resolves.toEqual([{ ok: 1 }])
     expect(migrated).toEqual(['v1:ns:usr-42'])
-    expect(usrState).toEqual({ readyVersion: 'boot:usr:u1', previousVersion: 'global-v0' })
+    expect(usrState).toEqual({
+      readyVersion: 'boot:usr:u1',
+      previousVersion: 'global-v0',
+    })
     // Rolling-deploy compatibility: pre-boot-set caller (global-v0), boot caller (boot:usr:u1), and global-v1 all accepted.
     expect(usrV1.orezApplicationSchemaStatus('global-v0')).toMatchObject({
       schemaVersion: 'global-v1',
@@ -1334,7 +1350,10 @@ describe('createOrezDataWorker', () => {
     const projV2 = createMockDo(runtimeV2, 'ns:proj-7', projState)
     await expect(projV2.applicationSqlQuery('SELECT 1')).resolves.toEqual([{ ok: 1 }])
     expect(migrated).toEqual(['v1:ns:usr-42', 'v2:ns:proj-7'])
-    expect(projState).toEqual({ readyVersion: 'boot:proj:p2', previousVersion: 'boot:proj:p1' })
+    expect(projState).toEqual({
+      readyVersion: 'boot:proj:p2',
+      previousVersion: 'boot:proj:p1',
+    })
     expect(projV2.orezApplicationSchemaStatus('boot:proj:p1')).toMatchObject({
       schemaVersion: 'global-v2',
       ready: true,
