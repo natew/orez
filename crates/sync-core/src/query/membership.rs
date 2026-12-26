@@ -939,6 +939,8 @@ struct CachedBoundary {
 
 const MAX_VALIDATED_GROUPS: usize = 256;
 
+const MAX_VALIDATED_GROUPS_PER_GEN: usize = MAX_VALIDATED_GROUPS / 2;
+
 /// Per-DO in-memory cache of the Nth (boundary) sort key for full simple LIMIT
 /// queries, plus groups whose desired queries are already computed and validated
 /// against the current schema. Keeps steady pulls O(|changed|) and unchanged
@@ -949,6 +951,7 @@ pub struct BoundaryCache {
     entries: BTreeMap<(String, String), CachedBoundary>,
     validated_schema: Option<u128>,
     validated_groups: BTreeSet<String>,
+    validated_previous: BTreeSet<String>,
 }
 
 impl BoundaryCache {
@@ -960,33 +963,52 @@ impl BoundaryCache {
         self.entries.clear();
         self.validated_schema = None;
         self.validated_groups.clear();
+        self.validated_previous.clear();
     }
 
     pub fn clear_group(&mut self, group: &str) {
         self.entries.retain(|(g, _), _| g != group);
         self.validated_groups.remove(group);
+        self.validated_previous.remove(group);
     }
 
-    pub(crate) fn is_group_validated(&self, group: &str, schema_fp: u128) -> bool {
-        self.validated_schema == Some(schema_fp) && self.validated_groups.contains(group)
+    fn insert_validated_current(&mut self, group: &str) {
+        if self.validated_groups.len() >= MAX_VALIDATED_GROUPS_PER_GEN {
+            self.validated_previous = std::mem::take(&mut self.validated_groups);
+        }
+        self.validated_groups.insert(group.to_string());
+    }
+
+    pub(crate) fn is_group_validated(&mut self, group: &str, schema_fp: u128) -> bool {
+        if self.validated_schema != Some(schema_fp) {
+            return false;
+        }
+        if self.validated_groups.contains(group) {
+            return true;
+        }
+        if self.validated_previous.remove(group) {
+            self.insert_validated_current(group);
+            return true;
+        }
+        false
     }
 
     pub(crate) fn mark_group_validated(&mut self, group: &str, schema_fp: u128) {
         if self.validated_schema != Some(schema_fp) {
             self.validated_groups.clear();
+            self.validated_previous.clear();
             self.validated_schema = Some(schema_fp);
         }
-        if !self.validated_groups.contains(group)
-            && self.validated_groups.len() >= MAX_VALIDATED_GROUPS
-            && let Some(first) = self.validated_groups.first().cloned()
-        {
-            self.validated_groups.remove(&first);
+        if self.validated_groups.contains(group) {
+            return;
         }
-        self.validated_groups.insert(group.to_string());
+        self.validated_previous.remove(group);
+        self.insert_validated_current(group);
     }
 
     pub(crate) fn invalidate_group_validation(&mut self, group: &str) {
         self.validated_groups.remove(group);
+        self.validated_previous.remove(group);
     }
 
     fn get(&self, group: &str, hash: &str) -> Option<&CachedBoundary> {

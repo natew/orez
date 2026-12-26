@@ -386,7 +386,7 @@ fn handle_query_pull_inner(
         && active_clients.is_none()
     {
         if boundary_cache
-            .as_deref()
+            .as_deref_mut()
             .is_some_and(|bc| bc.is_group_validated(group, schema_fp))
         {
             return Ok(json!({ "cookie": wire::counter_to_json(current)?, "unchanged": true }));
