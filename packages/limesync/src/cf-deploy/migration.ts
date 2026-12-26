@@ -982,7 +982,7 @@ async function applyNativeSchema(tx, instance, {
   if (prepare) {
     await tx.exec(
       'CREATE TABLE IF NOT EXISTS ' + quoteIdentifier(migrationTable) +
-        ' (id TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)',
+        ' (id TEXT PRIMARY KEY, applied_at INTEGER NOT NULL) WITHOUT ROWID',
     )
   }
   // re-read inside every file transaction. the applied set from the previous
@@ -1013,7 +1013,7 @@ async function applyNativeSchema(tx, instance, {
       })
       await tx.execMany(rows)
       await assertExpectedSchema(tx)
-      await tx.exec('CREATE TABLE IF NOT EXISTS _zero_schema_tables (name TEXT PRIMARY KEY, schema_json TEXT NOT NULL)')
+      await tx.exec('CREATE TABLE IF NOT EXISTS _zero_schema_tables (name TEXT PRIMARY KEY, schema_json TEXT NOT NULL) WITHOUT ROWID')
       await tx.execMany(schemaMetadataStatements())
       await tx.registerTables(publicTables())
       return { applied: new Set(rows.map((row) => row.params[0])), pendingMigrationFiles: [], path: 'snapshot' }
@@ -1218,7 +1218,7 @@ async function applyNativeSchema(tx, instance, {
     if (finalize && remainingMigrationFiles.length === 0) {
       await assertExpectedSchema(tx)
       await tx.exec(
-        'CREATE TABLE IF NOT EXISTS _zero_schema_tables (name TEXT PRIMARY KEY, schema_json TEXT NOT NULL)',
+        'CREATE TABLE IF NOT EXISTS _zero_schema_tables (name TEXT PRIMARY KEY, schema_json TEXT NOT NULL) WITHOUT ROWID',
       )
       try {
         // every row here is rewritten on every schema-version change across the

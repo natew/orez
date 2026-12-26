@@ -4662,7 +4662,7 @@ export class ZeroDO extends DurableObject {
 
   private ensureSchemaMetadataTable() {
     this.sql.exec(
-      'CREATE TABLE IF NOT EXISTS _zero_schema_tables (name TEXT PRIMARY KEY, schema_json TEXT NOT NULL)'
+      'CREATE TABLE IF NOT EXISTS _zero_schema_tables (name TEXT PRIMARY KEY, schema_json TEXT NOT NULL) WITHOUT ROWID'
     )
   }
 

@@ -1416,14 +1416,20 @@ describe('versioned table snapshot identity and allocator restoration', () => {
           const tables = objects.filter((o) => o.type === 'table')
           return {
             objects,
-            rows: tables.map((table) => ({
-              table: table.name,
-              rows: sql
-                .exec(
-                  `SELECT rowid AS __saved_rowid,* FROM "${String(table.name).replaceAll('"', '""')}" ORDER BY rowid`
-                )
-                .toArray(),
-            })),
+            rows: tables.map((table) => {
+              const quoted = `"${String(table.name).replaceAll('"', '""')}"`
+              const withoutRowid = /\bWITHOUT\s+ROWID\b/i.test(String(table.sql ?? ''))
+              return {
+                table: table.name,
+                rows: sql
+                  .exec(
+                    withoutRowid
+                      ? `SELECT * FROM ${quoted}`
+                      : `SELECT rowid AS __saved_rowid,* FROM ${quoted} ORDER BY rowid`
+                  )
+                  .toArray(),
+              }
+            }),
           }
         }
         const before = dump()

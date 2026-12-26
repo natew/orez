@@ -971,7 +971,7 @@ export class TransactionalCdc {
         'columns_json TEXT NOT NULL, ' +
         'publish INTEGER NOT NULL DEFAULT 1, ' +
         `schema_version INTEGER NOT NULL DEFAULT ${CDC_SCHEMA_VERSION}, ` +
-        'automatic INTEGER NOT NULL DEFAULT 0)'
+        'automatic INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID'
     )
     const tableColumns = this.sql
       .exec(`PRAGMA table_info(${quoteIdent(CDC_TABLES)})`)
