@@ -631,7 +631,9 @@ export function createNamespaceBackupManager<Env>(
               })
             )
             tableRows[table.name] = 0
-            const tuples = snapshot.inlineRows[table.name]
+            const tuples = Object.hasOwn(snapshot.inlineRows, table.name)
+              ? snapshot.inlineRows[table.name]
+              : undefined
             if (!tuples || tuples.length === 0) continue
             let offset = 0
             let limit = 200
