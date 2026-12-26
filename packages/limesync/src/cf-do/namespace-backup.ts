@@ -106,6 +106,19 @@ export function isNamespaceBackupTableExcluded(
   )
 }
 
+export function isNamespaceBackupTriggerExcluded(
+  name: string,
+  tableName: string,
+  excludedTables: ReadonlySet<string>
+): boolean {
+  return (
+    name.startsWith('_zsync_') ||
+    name.startsWith('_orez_cdc_') ||
+    name.startsWith('_orez_number_guard_') ||
+    isNamespaceBackupTableExcluded(tableName, excludedTables)
+  )
+}
+
 export interface NamespaceBackupOptions<Env> {
   format: string
   /** Older on-disk formats accepted for restore but never emitted. */
@@ -392,6 +405,7 @@ export function createNamespaceBackupManager<Env>(
     name: string
     sql: string
     indexes: string[]
+    triggers: string[]
     columns: string[]
   }
 
@@ -440,6 +454,16 @@ export function createNamespaceBackupManager<Env>(
     const indexes = master.filter(
       (row) => row.type === 'index' && !isExcluded(row.name) && !isExcluded(row.tbl_name)
     )
+    const triggers = master.filter(
+      (row) =>
+        row.type === 'trigger' &&
+        row.sql != null &&
+        !isNamespaceBackupTriggerExcluded(
+          String(row.name),
+          String(row.tbl_name),
+          excludedTables
+        )
+    )
     const tables: ExportTable[] = []
     for (const name of orderedNames) {
       const row = tableByName.get(name)!
@@ -451,6 +475,9 @@ export function createNamespaceBackupManager<Env>(
         indexes: indexes
           .filter((index) => index.tbl_name === name)
           .map((index) => String(index.sql)),
+        triggers: triggers
+          .filter((trigger) => trigger.tbl_name === name)
+          .map((trigger) => String(trigger.sql)),
       })
     }
     return { marker, tables }
@@ -483,6 +510,7 @@ export function createNamespaceBackupManager<Env>(
             name: table.name,
             sql: table.sql,
             indexes: table.indexes,
+            ...(table.triggers.length > 0 ? { triggers: table.triggers } : {}),
           })
           lines.push(line)
           produced += line.bytes.byteLength
@@ -628,6 +656,7 @@ export function createNamespaceBackupManager<Env>(
                 name: table.name,
                 sql: table.sql,
                 indexes: table.indexes,
+                ...(table.triggers.length > 0 ? { triggers: table.triggers } : {}),
               })
             )
             tableRows[table.name] = 0
@@ -813,6 +842,7 @@ export function createNamespaceBackupManager<Env>(
       name: string
       sql: string
       indexes: string[]
+      triggers: string[]
     }
     let validatedHeader:
       | {
@@ -846,6 +876,9 @@ export function createNamespaceBackupManager<Env>(
           sql: String(entry.sql ?? ''),
           indexes: Array.isArray(entry.indexes)
             ? entry.indexes.map((sql: unknown) => String(sql))
+            : [],
+          triggers: Array.isArray(entry.triggers)
+            ? entry.triggers.map((sql: unknown) => String(sql))
             : [],
         })
       } else if (entry.kind === 'rows') {
@@ -1071,6 +1104,15 @@ export function createNamespaceBackupManager<Env>(
     )
     for (let offset = 0; offset < indexStatements.length; offset += 400) {
       await options.batch(env, namespace, indexStatements.slice(offset, offset + 400))
+    }
+
+    // create application triggers after rows and indexes land so restored rows
+    // do not fire triggers during import.
+    const triggerStatements = includedEntries.flatMap((entry) =>
+      entry.triggers.map((sql) => ({ sql }))
+    )
+    for (let offset = 0; offset < triggerStatements.length; offset += 400) {
+      await options.batch(env, namespace, triggerStatements.slice(offset, offset + 400))
     }
 
     if (Number(footer.rows) !== rowTotal + skippedRows) {

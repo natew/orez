@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   createNamespaceBackupManager,
   isNamespaceBackupTableExcluded,
+  isNamespaceBackupTriggerExcluded,
   type NamespaceBackupBucket,
   type NamespaceBackupStatement,
 } from './namespace-backup.js'
@@ -141,22 +142,25 @@ function sqliteSnapshotCallbacks(
     ) => {
       db.exec('BEGIN')
       try {
+        const excluded = new Set(options.excludedTables)
         const schema = db
           .prepare(
-            "SELECT name, sql, type, tbl_name FROM sqlite_master WHERE type IN ('table', 'index') AND sql IS NOT NULL ORDER BY name"
+            "SELECT name, sql, type, tbl_name FROM sqlite_master WHERE type IN ('table', 'index', 'trigger') AND sql IS NOT NULL ORDER BY name"
           )
           .all()
-          .filter(
-            (row: any) =>
-              !isNamespaceBackupTableExcluded(
-                row.name,
-                new Set(options.excludedTables)
-              ) &&
-              !isNamespaceBackupTableExcluded(
-                row.tbl_name,
-                new Set(options.excludedTables)
+          .filter((row: any) => {
+            if (row.type === 'trigger') {
+              return !isNamespaceBackupTriggerExcluded(
+                String(row.name),
+                String(row.tbl_name),
+                excluded
               )
-          )
+            }
+            return (
+              !isNamespaceBackupTableExcluded(row.name, excluded) &&
+              !isNamespaceBackupTableExcluded(row.tbl_name, excluded)
+            )
+          })
         const tables = schema
           .filter((row: any) => row.type === 'table')
           .map((row: any) => row.name)
@@ -1410,5 +1414,131 @@ describe('namespace backup restore', () => {
     })
     expect(readPage).toHaveBeenCalledTimes(1)
     expect(readPage).toHaveBeenCalledWith('populated', 0, 200)
+  })
+
+  it('exports and restores application triggers after row load while skipping internal triggers', async () => {
+    const source = new BetterSqlite3(':memory:')
+    source.exec(`
+      CREATE TABLE rev (key TEXT PRIMARY KEY, seq INTEGER NOT NULL);
+      CREATE TABLE item (id INTEGER PRIMARY KEY, label TEXT);
+      INSERT INTO rev VALUES ('item', 1);
+      CREATE TRIGGER item_rev_insert AFTER INSERT ON item BEGIN
+        UPDATE rev SET seq = seq + 1 WHERE key = 'item';
+      END;
+      CREATE TRIGGER _zsync_tr_item_i AFTER INSERT ON item BEGIN
+        UPDATE rev SET seq = seq + 100 WHERE key = 'item';
+      END;
+      CREATE TRIGGER _orez_cdc_item_insert AFTER INSERT ON item BEGIN
+        UPDATE rev SET seq = seq + 100 WHERE key = 'item';
+      END;
+      CREATE TRIGGER _orez_number_guard_item_insert AFTER INSERT ON item BEGIN
+        UPDATE rev SET seq = seq + 100 WHERE key = 'item';
+      END;
+      INSERT INTO item VALUES (1, 'first');
+      CREATE TABLE _test_backup_meta (id INTEGER PRIMARY KEY, write_seq INTEGER);
+      INSERT INTO _test_backup_meta VALUES (1, 5);
+    `)
+    // normalize rev.seq to 2 (as if only the application trigger fired)
+    source.exec("UPDATE rev SET seq = 2 WHERE key = 'item'")
+
+    const bucket = writableBucket()
+    const exportManager = createNamespaceBackupManager({
+      format: 'test-v3',
+      markerTable: '_test_backup_meta',
+      files: () => bucket.bucket,
+      query: async (_env, _ns, sql, params) => source.prepare(sql).all(...params),
+      ...sqliteSnapshotCallbacks(source),
+      batch: async () => {},
+      listNamespaces: async () => ['singleton'],
+    })
+    const exported = await exportedSummary(exportManager.exportNamespace({}, 'singleton'))
+    const rawDump = bucket.pointers.get(exported.key)!
+    expect(rawDump).toContain('item_rev_insert')
+    expect(rawDump).not.toContain('_zsync_tr_item_i')
+    expect(rawDump).not.toContain('_orez_cdc_item_insert')
+    expect(rawDump).not.toContain('_orez_number_guard_item_insert')
+    source.close()
+
+    const target = new BetterSqlite3(':memory:')
+    const restoreManager = createNamespaceBackupManager({
+      format: 'test-v3',
+      markerTable: '_test_backup_meta',
+      files: () => bucket.bucket,
+      query: async (_env, _ns, sql, params) => target.prepare(sql).all(...params),
+      snapshot: async () => {
+        throw new Error('unexpected snapshot during restore')
+      },
+      dropSnapshot: async () => {},
+      batch: async (_env, _ns, statements) => {
+        for (const stmt of statements) {
+          target.prepare(stmt.sql).run(...(stmt.params ?? []))
+        }
+      },
+      listNamespaces: async () => ['singleton'],
+    })
+    await restoreManager.importNamespace({}, 'singleton', exported.key)
+    // restored rows must not fire triggers during import
+    expect(target.prepare("SELECT seq FROM rev WHERE key = 'item'").get()).toEqual({
+      seq: 2,
+    })
+    const restoredTriggers = target
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
+      .all()
+    expect(restoredTriggers).toEqual([{ name: 'item_rev_insert' }])
+    target.exec("INSERT INTO item VALUES (2, 'second')")
+    expect(target.prepare("SELECT seq FROM rev WHERE key = 'item'").get()).toEqual({
+      seq: 3,
+    })
+    target.close()
+  })
+
+  it('restores older dumps that omit the triggers field', async () => {
+    const target = new BetterSqlite3(':memory:')
+    const legacy = dump([
+      {
+        kind: 'header',
+        format: 'orez-backup-v2',
+        integrity: 'sha256',
+        ns: 'singleton',
+        exportedAt: '2026-01-01T00:00:00.000Z',
+        marker: 1,
+        orderedTables: true,
+      },
+      {
+        kind: 'table',
+        name: 'item',
+        sql: 'CREATE TABLE item (id INTEGER PRIMARY KEY, label TEXT)',
+        indexes: [],
+      },
+      { kind: 'rows', table: 'item', rows: [{ id: 1, label: 'legacy' }] },
+      { kind: 'footer', tables: 1, rows: 1 },
+    ])
+    const { bucket } = bucketWith('backups/singleton/1.ndjson', legacy)
+    const manager = createNamespaceBackupManager({
+      format: 'orez-backup-v2',
+      markerTable: '_test_backup_meta',
+      files: () => bucket,
+      query: async (_env, _ns, sql, params) => target.prepare(sql).all(...params),
+      snapshot: async () => {
+        throw new Error('unexpected snapshot during restore')
+      },
+      dropSnapshot: async () => {},
+      batch: async (_env, _ns, statements) => {
+        for (const stmt of statements) {
+          target.prepare(stmt.sql).run(...(stmt.params ?? []))
+        }
+      },
+      listNamespaces: async () => ['singleton'],
+    })
+    const summary = await manager.importNamespace(
+      {},
+      'singleton',
+      'backups/singleton/1.ndjson'
+    )
+    expect(summary.rows).toBe(1)
+    expect(target.prepare('SELECT * FROM item').all()).toEqual([
+      { id: 1, label: 'legacy' },
+    ])
+    target.close()
   })
 })

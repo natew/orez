@@ -35,6 +35,7 @@ import {
 } from './cdc.js'
 import {
   isNamespaceBackupTableExcluded,
+  isNamespaceBackupTriggerExcluded,
   type NamespaceBackupSnapshot,
   type NamespaceBackupSnapshotOptions,
   type NamespaceBackupStatement,
@@ -1378,7 +1379,7 @@ export class ZeroDO extends DurableObject {
           const excluded = new Set(options.excludedTables)
           const masterRows = this.sql
             .exec(
-              "SELECT name, sql, type, tbl_name FROM sqlite_master WHERE type IN ('table', 'index') ORDER BY name"
+              "SELECT name, sql, type, tbl_name FROM sqlite_master WHERE type IN ('table', 'index', 'trigger') ORDER BY name"
             )
             .toArray()
           // previous failed cleanup cannot wedge later exports or accumulate copies.
@@ -1391,12 +1392,20 @@ export class ZeroDO extends DurableObject {
               this.sql.exec(`DROP TABLE "${row.name.replaceAll('"', '""')}"`).toArray()
             }
           }
-          const schema = masterRows.filter(
-            (row) =>
-              row.sql != null &&
+          const schema = masterRows.filter((row) => {
+            if (row.sql == null) return false
+            if (row.type === 'trigger') {
+              return !isNamespaceBackupTriggerExcluded(
+                String(row.name),
+                String(row.tbl_name),
+                excluded
+              )
+            }
+            return (
               !isNamespaceBackupTableExcluded(row.name, excluded) &&
               !isNamespaceBackupTableExcluded(row.tbl_name, excluded)
-          )
+            )
+          })
           const tableSchemas = new Map(
             schema
               .filter((row) => row.type === 'table')

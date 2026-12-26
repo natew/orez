@@ -81,6 +81,10 @@ const notificationAttempts = new Map<string, number>()
 const dataWorker = createOrezDataWorker({
   name: 'contrast',
   schema: orezAppSchema,
+  backup: {
+    bucket: (env) => env.BACKUP_FILES,
+    inventory: async () => [],
+  },
   applicationSqlDidCommit({ instance }) {
     notificationAttempts.set(instance, (notificationAttempts.get(instance) ?? 0) + 1)
   },
@@ -277,6 +281,37 @@ export default {
       snapshot.lease[Symbol.dispose]()
       return Response.json({ count: rows.length, distinctSeq })
     }
+    if (action === 'backup-trigger-restore-proof') {
+      const sourceNs = namespace
+      const targetNs = namespace + '-restored'
+      const sourceClient = dataWorker.applicationSqlClient(env, sourceNs)
+      await sourceClient.exec('CREATE TABLE rev (key TEXT PRIMARY KEY, seq INTEGER NOT NULL)')
+      await sourceClient.exec("INSERT INTO rev (key, seq) VALUES ('alpha', 1)")
+      await sourceClient.exec(
+        "CREATE TRIGGER rev_alpha_insert AFTER INSERT ON alpha BEGIN UPDATE rev SET seq = seq + 1 WHERE key = 'alpha'; END"
+      )
+      await sourceClient.exec("INSERT INTO alpha (id) VALUES ('a1')")
+      const beforeSeq = await sourceClient.query("SELECT seq FROM rev WHERE key = 'alpha'")
+      const exported = await dataWorker.backupManager.exportNamespace(env, 'ns:' + sourceNs)
+      const targetInstance = 'ns:' + targetNs
+      await dataWorker.backupManager.importNamespace(env, targetInstance, exported.summary.key, { allowNonEmpty: true })
+      // mirror lite-data-worker's restore handler: re-run application schema after import.
+      const targetStub = env.ZERO_SQL_DO.get(env.ZERO_SQL_DO.idFromName(targetInstance))
+      await targetStub.orezRunApplicationSchema(orezAppSchema.version, targetInstance, { force: true })
+      const targetClient = dataWorker.applicationSqlClient(env, targetNs)
+      const seqAfterRestore = await targetClient.query("SELECT seq FROM rev WHERE key = 'alpha'")
+      const triggersAfterRestore = await targetClient.query(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'rev_alpha_insert'"
+      )
+      await targetClient.exec("INSERT INTO alpha (id) VALUES ('a2')")
+      const seqAfterInsert = await targetClient.query("SELECT seq FROM rev WHERE key = 'alpha'")
+      return Response.json({
+        beforeSeq: Number(beforeSeq[0]?.seq ?? 0),
+        seqAfterRestore: Number(seqAfterRestore[0]?.seq ?? 0),
+        triggersAfterRestore: triggersAfterRestore.map((r) => r.name),
+        seqAfterInsert: Number(seqAfterInsert[0]?.seq ?? 0),
+      })
+    }
     if (action === 'seed') {
       // a namespace with ledger history but no reconciled schema. application
       // sql over rpc would converge the schema first, so the history lands the
@@ -373,6 +408,10 @@ OREZ_DO_WRITE_BUDGET_ADMIN_TOKEN = "migration-cost-admin"
 [[durable_objects.bindings]]
 name = "ZERO_SQL_DO"
 class_name = "ZeroDO"
+
+[[r2_buckets]]
+binding = "BACKUP_FILES"
+bucket_name = "migration-backup-fixture"
 
 [[migrations]]
 tag = "v1"
@@ -611,6 +650,21 @@ try {
   const largeRowid = await largeRowidResponse.json()
   assert.equal(largeRowid.count, 400)
   assert.equal(largeRowid.distinctSeq, 400)
+
+  const triggerRestoreResponse = await fetch(
+    `${base}/backup-trigger-restore-proof/proj-trigger-${crypto.randomUUID()}`,
+    { method: 'POST' }
+  )
+  assert.equal(
+    triggerRestoreResponse.status,
+    200,
+    await triggerRestoreResponse.clone().text()
+  )
+  const triggerRestore = await triggerRestoreResponse.json()
+  assert.equal(triggerRestore.beforeSeq, 2)
+  assert.equal(triggerRestore.seqAfterRestore, 2)
+  assert.deepEqual(triggerRestore.triggersAfterRestore, ['rev_alpha_insert'])
+  assert.equal(triggerRestore.seqAfterInsert, 3)
 } finally {
   server.kill()
   await server.exited
