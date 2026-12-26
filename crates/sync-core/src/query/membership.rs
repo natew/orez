@@ -706,7 +706,7 @@ pub(crate) fn collect_abandoned_client_groups(
     db: &mut dyn SyncDb,
     floor: i64,
     retain_changes: i64,
-) -> Result<(), EngineError> {
+) -> Result<bool, EngineError> {
     let bound = floor - retain_changes;
     // orphaned membership goes with the next group that expires.
     let expired = db.query(
@@ -714,7 +714,7 @@ pub(crate) fn collect_abandoned_client_groups(
         &[crate::store::counter(bound)],
     )?;
     if expired.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     // one predicate, applied to each table: a group is live iff it was seen
     // within one retention window of the floor. A group with no seen row at
@@ -747,7 +747,7 @@ pub(crate) fn collect_abandoned_client_groups(
         "DELETE FROM _zsync_client_group_seen WHERE watermark < ?",
         &[crate::store::counter(bound)],
     )?;
-    Ok(())
+    Ok(true)
 }
 
 // drop a group's entire durable membership + reference counts after a server
@@ -937,13 +937,18 @@ struct CachedBoundary {
     tail: Vec<TailEntry>,
 }
 
+const MAX_VALIDATED_GROUPS: usize = 256;
+
 /// Per-DO in-memory cache of the Nth (boundary) sort key for full simple LIMIT
-/// queries. Keeps binding LIMIT steady updates O(|changed|) with zero extra
-/// SQLite writes. Hosts must clear it on transaction rollback, snapshot
-/// cutover, invalidation, or user erasure.
+/// queries, plus groups whose desired queries are already computed and validated
+/// against the current schema. Keeps steady pulls O(|changed|) and unchanged
+/// pulls O(1) with zero extra SQLite writes. Hosts must clear it on transaction
+/// rollback, snapshot cutover, invalidation, or user erasure.
 #[derive(Clone, Debug, Default)]
 pub struct BoundaryCache {
     entries: BTreeMap<(String, String), CachedBoundary>,
+    validated_schema: Option<u128>,
+    validated_groups: BTreeSet<String>,
 }
 
 impl BoundaryCache {
@@ -953,10 +958,35 @@ impl BoundaryCache {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.validated_schema = None;
+        self.validated_groups.clear();
     }
 
     pub fn clear_group(&mut self, group: &str) {
         self.entries.retain(|(g, _), _| g != group);
+        self.validated_groups.remove(group);
+    }
+
+    pub(crate) fn is_group_validated(&self, group: &str, schema_fp: u128) -> bool {
+        self.validated_schema == Some(schema_fp) && self.validated_groups.contains(group)
+    }
+
+    pub(crate) fn mark_group_validated(&mut self, group: &str, schema_fp: u128) {
+        if self.validated_schema != Some(schema_fp) {
+            self.validated_groups.clear();
+            self.validated_schema = Some(schema_fp);
+        }
+        if !self.validated_groups.contains(group)
+            && self.validated_groups.len() >= MAX_VALIDATED_GROUPS
+            && let Some(first) = self.validated_groups.first().cloned()
+        {
+            self.validated_groups.remove(&first);
+        }
+        self.validated_groups.insert(group.to_string());
+    }
+
+    pub(crate) fn invalidate_group_validation(&mut self, group: &str) {
+        self.validated_groups.remove(group);
     }
 
     fn get(&self, group: &str, hash: &str) -> Option<&CachedBoundary> {

@@ -277,8 +277,16 @@ fn handle_query_pull_inner(
     let floor_before = store::floor(db)?;
     // after the ownership check, so a rejected claim never marks a group live.
     store::touch_client_group(db, group, watermark, floor_before, retain_changes)?;
-    delete_clients(db, group, &deleted_client_ids)?;
+    if !deleted_client_ids.is_empty() {
+        if let Some(bc) = boundary_cache.as_deref_mut() {
+            bc.invalidate_group_validation(group);
+        }
+        delete_clients(db, group, &deleted_client_ids)?;
+    }
     if let Some(active) = &active_clients {
+        if let Some(bc) = boundary_cache.as_deref_mut() {
+            bc.invalidate_group_validation(group);
+        }
         retain_active_clients(db, group, active)?;
     }
 
@@ -323,14 +331,19 @@ fn handle_query_pull_inner(
     // apply the desired-query lifecycle before recomputing
     let applied_queries = match body.get("queries") {
         None | Some(Value::Null) => None,
-        Some(queries) => Some(apply_desired_patch(
-            db,
-            tables,
-            group,
-            client_id,
-            queries,
-            &prior_hashes,
-        )?),
+        Some(queries) => {
+            if let Some(bc) = boundary_cache.as_deref_mut() {
+                bc.invalidate_group_validation(group);
+            }
+            Some(apply_desired_patch(
+                db,
+                tables,
+                group,
+                client_id,
+                queries,
+                &prior_hashes,
+            )?)
+        }
     };
 
     // Pruning raises the floor, which is the moment a client group that stopped
@@ -339,8 +352,11 @@ fn handle_query_pull_inner(
     // query layer is where those tables exist, and this is the only path that
     // creates them.
     let floor = store::prune_known(db, watermark, floor_before, retain_changes)?;
-    if floor != floor_before {
-        super::membership::collect_abandoned_client_groups(db, floor, retain_changes)?;
+    if floor != floor_before
+        && super::membership::collect_abandoned_client_groups(db, floor, retain_changes)?
+        && let Some(bc) = boundary_cache.as_deref_mut()
+    {
+        bc.clear();
     }
     let current = watermark;
     if let Some(c) = cookie
@@ -360,6 +376,7 @@ fn handle_query_pull_inner(
         None => true,
     };
     let full_response = cookie.is_none() || below_floor || transform_client_reset;
+    let schema_fp = tables.validation_fingerprint();
 
     // fast path: caught up and no desired-query change -> unchanged
     if !full_response
@@ -367,10 +384,20 @@ fn handle_query_pull_inner(
         && applied_queries.is_none()
         && deleted_client_ids.is_empty()
         && active_clients.is_none()
-        && !has_uncomputed_queries(db, group)?
     {
-        validate_active_queries(db, tables, group)?;
-        return Ok(json!({ "cookie": wire::counter_to_json(current)?, "unchanged": true }));
+        if boundary_cache
+            .as_deref()
+            .is_some_and(|bc| bc.is_group_validated(group, schema_fp))
+        {
+            return Ok(json!({ "cookie": wire::counter_to_json(current)?, "unchanged": true }));
+        }
+        if !has_uncomputed_queries(db, group)? {
+            validate_active_queries(db, tables, group)?;
+            if let Some(bc) = boundary_cache.as_deref_mut() {
+                bc.mark_group_validated(group, schema_fp);
+            }
+            return Ok(json!({ "cookie": wire::counter_to_json(current)?, "unchanged": true }));
+        }
     }
 
     let changed = if full_response {
@@ -395,9 +422,14 @@ fn handle_query_pull_inner(
             floor,
             isolate_errors,
             cookie: if full_response { None } else { cookie },
-            boundary_cache,
+            boundary_cache: boundary_cache.as_deref_mut(),
         },
     )?;
+    if !errors.is_empty()
+        && let Some(bc) = boundary_cache
+    {
+        bc.invalidate_group_validation(group);
+    }
     if !full_response {
         // replay membership transitions another client of this group already
         // consumed: the recompute only emits a transition to the pull that

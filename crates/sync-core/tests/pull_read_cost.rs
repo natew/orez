@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use sync_core::query::{
     BoundaryCache, handle_query_pull, handle_query_pull_cached, init_query_schema,
 };
-use sync_core::{DbError, Row, SqlValue, SyncDb, Transactor, init_schema};
+use sync_core::{DbError, Row, SqlValue, SyncDb, Tables, Transactor, init_schema};
 
 struct Meter {
     db: TestDb,
@@ -1642,4 +1642,224 @@ fn claim_client_fast_path_skips_historical_group_clients() {
         })
         .unwrap_err();
     assert!(err.message.contains("different user"));
+}
+
+#[test]
+fn unchanged_pull_caches_group_validation_and_invalidates_on_schema_change() {
+    let tables = item_tables();
+    let mut h = Meter::new();
+    init_schema(&mut h, &tables).unwrap();
+    init_query_schema(&mut h).unwrap();
+
+    // Register 60 queries in one group (typical multi-screen / daemon client group).
+    let patch: Vec<Value> = (0..60)
+        .map(|i| {
+            json!({
+                "op": "put",
+                "hash": format!("q{i:02}"),
+                "ast": {
+                    "table": "item",
+                    "where": {
+                        "type": "simple",
+                        "op": "=",
+                        "left": { "type": "column", "name": "label" },
+                        "right": { "type": "literal", "value": format!("tag-{i}") },
+                    },
+                    "orderBy": [["rank", "desc"]],
+                    "limit": 5,
+                }
+            })
+        })
+        .collect();
+    let mut cache = BoundaryCache::new();
+    let r0 = h
+        .transaction(|db| {
+            handle_query_pull_cached(
+                db,
+                &tables,
+                4096,
+                &json!({
+                    "clientID": "c1",
+                    "clientGroupID": "g1",
+                    "cookie": Value::Null,
+                    "queries": { "version": 1, "patch": patch },
+                }),
+                "u1",
+                &mut cache,
+            )
+        })
+        .unwrap();
+    let cookie = r0["cookie"].clone();
+
+    // First unchanged pull runs has_uncomputed_queries + validate_active_queries and warms cache.
+    h.reset();
+    let r1 = h
+        .transaction(|db| {
+            handle_query_pull_cached(
+                db,
+                &tables,
+                4096,
+                &json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": cookie }),
+                "u1",
+                &mut cache,
+            )
+        })
+        .unwrap();
+    assert_eq!(r1["unchanged"], json!(true));
+    let cold_rows = h.rows;
+    let cold_steps = h.steps;
+    assert!(
+        cold_rows >= 60,
+        "expected cold unchanged pull across 60 queries to return >= 60 rows, got {cold_rows}"
+    );
+
+    // Second unchanged pull hits validated_groups cache: O(1) rows read and VM steps.
+    h.reset();
+    let r2 = h
+        .transaction(|db| {
+            handle_query_pull_cached(
+                db,
+                &tables,
+                4096,
+                &json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": cookie }),
+                "u1",
+                &mut cache,
+            )
+        })
+        .unwrap();
+    assert_eq!(r2["unchanged"], json!(true));
+    assert!(
+        h.rows <= 6,
+        "warm unchanged pull returned {} rows (expected <= 6, cold was {cold_rows})",
+        h.rows
+    );
+    assert!(
+        h.steps * 10 < cold_steps,
+        "warm unchanged pull used {} VM steps (expected < 1/10th of cold {cold_steps})",
+        h.steps
+    );
+
+    // Normal diff pull preserves validation cache for subsequent unchanged pulls.
+    h.db.exec(
+        "INSERT INTO item_record VALUES ('x1', 'tag-0', 10.0, 0, NULL)",
+        &[],
+    )
+    .unwrap();
+    let r3 = h
+        .transaction(|db| {
+            handle_query_pull_cached(
+                db,
+                &tables,
+                4096,
+                &json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": cookie }),
+                "u1",
+                &mut cache,
+            )
+        })
+        .unwrap();
+    let cookie3 = r3["cookie"].clone();
+    h.reset();
+    let r4 = h
+        .transaction(|db| {
+            handle_query_pull_cached(
+                db,
+                &tables,
+                4096,
+                &json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": cookie3 }),
+                "u1",
+                &mut cache,
+            )
+        })
+        .unwrap();
+    assert_eq!(r4["unchanged"], json!(true));
+    assert!(
+        h.rows <= 12,
+        "unchanged pull after normal diff read {} rows (expected <= 12)",
+        h.rows
+    );
+
+    // Schema change (marking 'label' encrypted) invalidates the cache immediately
+    // and rejects the stored query predicate on the next unchanged pull.
+    let encrypted_tables = Tables::from_zero_schema(&json!({
+        "schemaID": "test-enc",
+        "tables": {
+            "item": {
+                "serverName": "item_record",
+                "columns": {
+                    "id": { "type": "string", "serverName": "item_id" },
+                    "label": { "type": "string", "serverName": "item_label", "encrypted": true },
+                    "rank": { "type": "number", "serverName": "sort_rank" },
+                    "done": { "type": "boolean", "serverName": "is_done" },
+                    "meta": { "type": "json", "serverName": "metadata_json" },
+                },
+                "primaryKey": ["id"],
+            }
+        }
+    }))
+    .unwrap();
+    let err = h
+        .transaction(|db| {
+            handle_query_pull_cached(
+                db,
+                &encrypted_tables,
+                4096,
+                &json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": cookie3 }),
+                "u1",
+                &mut cache,
+            )
+        })
+        .unwrap_err();
+    assert!(
+        err.message.contains("encrypted column"),
+        "expected encrypted column error after schema change, got: {}",
+        err.message
+    );
+
+    // Re-warm under original schema, then drop 'label' without changing schemaID:
+    // structural fingerprint still invalidates and rejects the stored query.
+    let r5 = h
+        .transaction(|db| {
+            handle_query_pull_cached(
+                db,
+                &tables,
+                4096,
+                &json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": cookie3 }),
+                "u1",
+                &mut cache,
+            )
+        })
+        .unwrap();
+    assert_eq!(r5["unchanged"], json!(true));
+    let dropped_col_tables = Tables::from_zero_schema(&json!({
+        "tables": {
+            "item": {
+                "serverName": "item_record",
+                "columns": {
+                    "id": { "type": "string", "serverName": "item_id" },
+                    "rank": { "type": "number", "serverName": "sort_rank" },
+                    "done": { "type": "boolean", "serverName": "is_done" },
+                    "meta": { "type": "json", "serverName": "metadata_json" },
+                },
+                "primaryKey": ["id"],
+            }
+        }
+    }))
+    .unwrap();
+    let err2 = h
+        .transaction(|db| {
+            handle_query_pull_cached(
+                db,
+                &dropped_col_tables,
+                4096,
+                &json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": cookie3 }),
+                "u1",
+                &mut cache,
+            )
+        })
+        .unwrap_err();
+    assert!(
+        err2.message.contains("unknown column"),
+        "expected unknown column error after column drop, got: {}",
+        err2.message
+    );
 }

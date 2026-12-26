@@ -258,6 +258,37 @@ impl Tables {
             .any(|(_, spec, _)| !spec.encrypted_columns.is_empty())
     }
 
+    /// Deterministic structural fingerprint of everything `validate_column_usage`
+    /// reads (schema id, table names, column mappings, and encrypted-column sets).
+    pub fn validation_fingerprint(&self) -> u128 {
+        const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+        const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+        let mut h = OFFSET;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= b as u128;
+                h = h.wrapping_mul(PRIME);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(PRIME);
+        };
+        mix(self.1.as_bytes());
+        for (logical, spec, mapping) in &self.0 {
+            mix(logical.as_bytes());
+            mix(mapping.physical_name.as_bytes());
+            for (lcol, pcol) in &mapping.physical_columns {
+                mix(lcol.as_bytes());
+                mix(pcol.as_bytes());
+            }
+            mix(&[1]);
+            for enc in &spec.encrypted_columns {
+                mix(enc.as_bytes());
+            }
+            mix(&[2]);
+        }
+        h
+    }
+
     pub(crate) fn projected_columns(
         &self,
         logical_table: &str,
