@@ -180,6 +180,7 @@ describe('backup marker', () => {
 describe('physical backup snapshots', () => {
   it('pages the committed copy during live writes and rejects stale or invalid lease reads', async () => {
     const core = await createWorkerCore()
+    core.zero.backupSnapshotMemoryMaxBytes = 0
     core.nativeDb.exec(
       "CREATE TABLE item (id INTEGER PRIMARY KEY, value TEXT); INSERT INTO item VALUES (1, 'a'), (2, 'b'), (3, 'c')"
     )
@@ -253,6 +254,7 @@ describe('physical backup snapshots', () => {
 
   it('throws when a physical copy disappears while the lease generation remains active', async () => {
     const core = await createWorkerCore()
+    core.zero.backupSnapshotMemoryMaxBytes = 0
     core.nativeDb.exec(
       "CREATE TABLE item (id INTEGER PRIMARY KEY, value TEXT); INSERT INTO item VALUES (1, 'a')"
     )
@@ -268,6 +270,7 @@ describe('physical backup snapshots', () => {
 
   it('copies the rolled-back state and recovers after failed cleanup admission', async () => {
     const core = await createWorkerCore()
+    core.zero.backupSnapshotMemoryMaxBytes = 0
     core.nativeDb.exec(
       "CREATE TABLE item (id INTEGER PRIMARY KEY, value TEXT); INSERT INTO item VALUES (1, 'before')"
     )
@@ -313,6 +316,7 @@ describe('physical backup snapshots', () => {
 
   it('waits for writer commit, preserves copied rows, and does not advance the marker', async () => {
     const core = await createWorkerCore()
+    core.zero.backupSnapshotMemoryMaxBytes = 0
     core.nativeDb.exec(
       "CREATE TABLE item (id INTEGER PRIMARY KEY, value TEXT); INSERT INTO item VALUES (1, 'before'); CREATE TABLE marker (id INTEGER, write_seq INTEGER); INSERT INTO marker VALUES (1, 7)"
     )
@@ -371,6 +375,104 @@ describe('physical backup snapshots', () => {
     })
     await core.zero.backupSnapshotDrop(snapshot.id)
     expect(core.changedData.filter(Boolean)).toHaveLength(commitsBefore)
+    expect(
+      core.nativeDb
+        .prepare("SELECT name FROM sqlite_master WHERE name GLOB '_orez_bk_*'")
+        .all()
+    ).toEqual([])
+    core.nativeDb.close()
+  })
+
+  it('snapshots small namespaces in memory with zero SQL writes and isolates live mutations', async () => {
+    const core = await createWorkerCore()
+    core.nativeDb.exec(
+      "CREATE TABLE item (id INTEGER PRIMARY KEY, value TEXT); CREATE TABLE empty_t (id INTEGER PRIMARY KEY, note TEXT); INSERT INTO item VALUES (1, 'a'), (2, 'b'), (3, 'c')"
+    )
+    const setup = await core.zero.applicationSqlSession('setup')
+    await setup.begin()
+    await setup.registerTables([{ table: 'item', publicTable: 'item' }])
+    await setup.commit()
+
+    const execSpy = vi.spyOn(core.zero.sql, 'exec')
+    const snapshot = await core.zero.backupSnapshot({
+      markerTable: 'missing',
+      excludedTables: [],
+    })
+    const writeCalls = execSpy.mock.calls.filter(([sql]: [string]) =>
+      /^\s*(?:CREATE|DROP|INSERT|UPDATE|DELETE)\b/i.test(sql)
+    )
+    expect(writeCalls).toEqual([])
+    execSpy.mockRestore()
+
+    expect(
+      core.nativeDb
+        .prepare("SELECT name FROM sqlite_master WHERE name GLOB '_orez_bk_*'")
+        .all()
+    ).toEqual([])
+    expect(snapshot.inlineRows?.item).toEqual([
+      [1, 'a'],
+      [2, 'b'],
+      [3, 'c'],
+    ])
+    expect(snapshot.inlineRows?.empty_t).toBeUndefined()
+    expect(snapshot.tables).toEqual(expect.arrayContaining(['empty_t', 'item']))
+
+    const writer = await core.zero.applicationSqlSession('live')
+    await writer.begin()
+    await writer.exec("UPDATE item SET value = 'dirty'")
+    await writer.commit()
+
+    const first = await snapshot.lease.readPage('item', 0, 2)
+    const second = await snapshot.lease.readPage('item', first[1].__orez_backup_rowid, 2)
+    expect([...first, ...second].map((row: Record<string, unknown>) => row.c1)).toEqual([
+      'a',
+      'b',
+      'c',
+    ])
+    expect(await snapshot.lease.readPage('empty_t', 0, 10)).toEqual([])
+    await expect(
+      core.zero.backupSnapshot({ markerTable: 'missing', excludedTables: [] })
+    ).rejects.toThrow('already active')
+
+    const dropExecSpy = vi.spyOn(core.zero.sql, 'exec')
+    await core.zero.backupSnapshotDrop(snapshot.id)
+    expect(dropExecSpy).not.toHaveBeenCalled()
+    dropExecSpy.mockRestore()
+
+    await expect(snapshot.lease.readPage('item', 0, 1)).rejects.toThrow(
+      'no longer active'
+    )
+    core.nativeDb.close()
+  })
+
+  it('spills mid-snapshot when exceeding the memory budget and skips empty tables physically', async () => {
+    const core = await createWorkerCore()
+    core.zero.backupSnapshotMemoryMaxBytes = 200
+    core.nativeDb.exec(
+      "CREATE TABLE a_small (id INTEGER PRIMARY KEY, body TEXT); CREATE TABLE b_empty (id INTEGER PRIMARY KEY); CREATE TABLE c_big (id INTEGER PRIMARY KEY, body TEXT); CREATE TABLE d_empty (id INTEGER PRIMARY KEY); INSERT INTO a_small VALUES (1, 'ok'); INSERT INTO c_big VALUES (1, printf('%500s', 'x'))"
+    )
+    const snapshot = await core.zero.backupSnapshot({
+      markerTable: 'missing',
+      excludedTables: [],
+    })
+    expect(snapshot.inlineRows).toBeUndefined()
+    expect(snapshot.emptyTables).toEqual(['b_empty', 'd_empty'])
+    const physicalTables = core.nativeDb
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB '_orez_bk_*' ORDER BY name"
+      )
+      .all()
+      .map((row: any) => row.name)
+    expect(physicalTables).toEqual([
+      `_orez_bk_${snapshot.id}_a_small`,
+      `_orez_bk_${snapshot.id}_c_big`,
+    ])
+    expect(await snapshot.lease.readPage('a_small', 0, 10)).toEqual([
+      { __orez_backup_rowid: 1, c0: 1, c1: 'ok' },
+    ])
+    expect(await snapshot.lease.readPage('b_empty', 0, 10)).toEqual([])
+    expect(await snapshot.lease.readPage('d_empty', 0, 10)).toEqual([])
+    await core.zero.backupSnapshotDrop(snapshot.id)
     expect(
       core.nativeDb
         .prepare("SELECT name FROM sqlite_master WHERE name GLOB '_orez_bk_*'")

@@ -123,6 +123,7 @@ export default {
       const client = dataWorker.applicationSqlClient(env, namespace)
       const stub = env.ZERO_SQL_DO.get(env.ZERO_SQL_DO.idFromName(instance))
       await client.exec('CREATE TABLE payload (id INTEGER PRIMARY KEY, body TEXT)')
+      await client.exec('CREATE TABLE empty_payload (id INTEGER PRIMARY KEY, body TEXT)')
       await client.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 8192) INSERT INTO payload SELECT i, printf('%4096s', 'x') FROM n")
       const markerQuery = 'SELECT write_seq FROM _orez_backup_meta WHERE id = 1'
       const beforeMarker = await client.query(markerQuery)
@@ -135,6 +136,11 @@ export default {
       const afterMarker = await client.query(markerQuery)
       await client.exec("UPDATE payload SET body = 'changed' WHERE id = 1")
       const copied = await client.query('SELECT count(*) AS rows, sum(length(c1)) AS bytes FROM "_orez_bk_' + snapshot.id + '_payload"')
+      const emptyBk = await client.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_orez_bk_" + snapshot.id + "_empty_payload'")
+      if (emptyBk.length !== 0) throw new Error('physical backup snapshot created a copy table for an empty table')
+      if (!Array.isArray(snapshot.emptyTables) || !snapshot.emptyTables.includes('empty_payload')) {
+        throw new Error('physical backup snapshot did not report empty_payload in emptyTables')
+      }
       const triggers = await client.query("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name GLOB '_orez_bk_*_payload'")
       await stub.backupSnapshotDrop(snapshot.id)
       snapshot.lease[Symbol.dispose]()

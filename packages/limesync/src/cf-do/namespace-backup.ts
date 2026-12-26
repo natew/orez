@@ -84,6 +84,10 @@ export interface NamespaceBackupSnapshot {
   tables: string[]
   columns: Record<string, string[]>
   schema: NamespaceBackupSchemaRow[]
+  /** non-empty tables' column-ordered row tuples when the whole snapshot fit in memory. */
+  inlineRows?: Record<string, unknown[][]>
+  /** tables confirmed empty in a physical snapshot, so export skips empty readPage RPCs. */
+  emptyTables?: string[]
 }
 
 export function isNamespaceBackupTableExcluded(
@@ -454,7 +458,12 @@ export function createNamespaceBackupManager<Env>(
 
   /** page immutable snapshot rows through their generation-bound lease. */
   const readScanChunk =
-    (tables: readonly ExportTable[], cursor: ScanCursor, scanChunkBytes: number) =>
+    (
+      tables: readonly ExportTable[],
+      cursor: ScanCursor,
+      scanChunkBytes: number,
+      emptyTables: ReadonlySet<string>
+    ) =>
     async (lease: NamespaceBackupSnapshot['lease']) => {
       const lines: ScanLine[] = []
       const tableRows: Record<string, number> = {}
@@ -479,6 +488,10 @@ export function createNamespaceBackupManager<Env>(
           produced += line.bytes.byteLength
           next.tableOpened = true
           tableRows[table.name] = tableRows[table.name] ?? 0
+          if (emptyTables.has(table.name)) {
+            openNextTable()
+            continue
+          }
         }
         const usedLimit = next.limit
         const rows = await lease.readPage(table.name, next.rowidCursor, usedLimit)
@@ -607,25 +620,65 @@ export function createNamespaceBackupManager<Env>(
             orderedTables: true,
           })
         )
-        let cursor: ScanCursor = {
-          tableIndex: 0,
-          tableOpened: false,
-          rowidCursor: 0,
-          limit: 200,
-        }
-        while (cursor.tableIndex < tables.length) {
-          const chunk = await readScanChunk(
-            tables,
-            cursor,
-            scanChunkBytes
-          )(snapshot.lease)
-          for (const line of chunk.lines) appendLine(line)
-          for (const [table, count] of Object.entries(chunk.tableRows)) {
-            tableRows[table] = (tableRows[table] ?? 0) + count
-            rowTotal += count
+        if (snapshot.inlineRows !== undefined) {
+          for (const table of tables) {
+            appendLine(
+              encodeLine({
+                kind: 'table',
+                name: table.name,
+                sql: table.sql,
+                indexes: table.indexes,
+              })
+            )
+            tableRows[table.name] = 0
+            const tuples = snapshot.inlineRows[table.name]
+            if (!tuples || tuples.length === 0) continue
+            let offset = 0
+            let limit = 200
+            while (offset < tuples.length) {
+              const slice = tuples.slice(offset, offset + limit)
+              const sourceRows = slice.map((tuple) =>
+                Object.fromEntries(
+                  table.columns.map((column, index) => [column, tuple[index]])
+                )
+              )
+              const line = encodeLine({
+                kind: 'rows',
+                table: table.name,
+                rows: sourceRows,
+              })
+              appendLine(line)
+              tableRows[table.name] = (tableRows[table.name] ?? 0) + slice.length
+              rowTotal += slice.length
+              offset += slice.length
+              const perRow = Math.max(1, Math.ceil(line.bytes.byteLength / slice.length))
+              limit = Math.max(20, Math.min(1000, Math.floor(chunkTargetBytes / perRow)))
+              await flushParts(false)
+            }
           }
-          cursor = chunk.next
-          await flushParts(false)
+        } else {
+          const emptyTables = new Set(snapshot.emptyTables ?? [])
+          let cursor: ScanCursor = {
+            tableIndex: 0,
+            tableOpened: false,
+            rowidCursor: 0,
+            limit: 200,
+          }
+          while (cursor.tableIndex < tables.length) {
+            const chunk = await readScanChunk(
+              tables,
+              cursor,
+              scanChunkBytes,
+              emptyTables
+            )(snapshot.lease)
+            for (const line of chunk.lines) appendLine(line)
+            for (const [table, count] of Object.entries(chunk.tableRows)) {
+              tableRows[table] = (tableRows[table] ?? 0) + count
+              rowTotal += count
+            }
+            cursor = chunk.next
+            await flushParts(false)
+          }
         }
         appendLine(
           encodeLine(

@@ -489,6 +489,27 @@ const APPLICATION_SQL_DISPOSE = Symbol('applicationSqlDispose')
 
 const BACKUP_SNAPSHOT_DISPOSE = Symbol('backupSnapshotDispose')
 const BACKUP_SNAPSHOT_READ = Symbol('backupSnapshotRead')
+// small namespaces snapshot directly in memory inside the same synchronous
+// transaction, avoiding per-table CREATE/DROP writes in DO SQLite.
+const BACKUP_SNAPSHOT_MEMORY_MAX_BYTES = 1024 * 1024
+const BACKUP_SNAPSHOT_MEMORY_MAX_ROWS = 4096
+const BACKUP_SNAPSHOT_MEMORY_MAX_DB_BYTES = 4 * 1024 * 1024
+
+function estimateBackupRowBytes(values: readonly unknown[]): number {
+  let bytes = 32
+  for (const value of values) {
+    if (typeof value === 'string') {
+      bytes += value.length * 2 + 16
+    } else if (value instanceof ArrayBuffer) {
+      bytes += value.byteLength + 16
+    } else if (ArrayBuffer.isView(value)) {
+      bytes += value.byteLength + 16
+    } else {
+      bytes += 16
+    }
+  }
+  return bytes
+}
 
 class BackupSnapshotLease extends RpcTarget {
   #owner: ZeroDO
@@ -728,6 +749,15 @@ export class ZeroDO extends DurableObject {
   private applicationSqlWriter: ApplicationSqlSessionTarget | null = null
   private applicationSqlReaders = new Set<ApplicationSqlSessionTarget>()
   private backupSnapshotID: string | null = null
+  private backupSnapshotMemory: {
+    id: string
+    tables: Map<string, unknown[][]>
+  } | null = null
+  private backupSnapshotEmptyTables: {
+    id: string
+    tables: Set<string>
+  } | null = null
+  private backupSnapshotMemoryMaxBytes = BACKUP_SNAPSHOT_MEMORY_MAX_BYTES
   private recoveryFailure: { transactionId: string | null; reason: string } | null = null
   private restoringForeignKeys = false
   private diagnosticSql = false
@@ -1296,38 +1326,50 @@ export class ZeroDO extends DurableObject {
       // a second exporter must never replace tables an earlier exporter is reading.
       if (this.backupSnapshotID != null)
         throw new Error('namespace backup snapshot already active')
-      // previous failed cleanup cannot wedge later exports or accumulate copies.
-      this.dropBackupSnapshotTables()
       const id = crypto.randomUUID()
+      const maxMemoryBytes =
+        this.backupSnapshotMemoryMaxBytes ?? BACKUP_SNAPSHOT_MEMORY_MAX_BYTES
+      const dbSize = typeof this.sql.databaseSize === 'number' ? this.sql.databaseSize : 0
       this.backupMaintenance = true
       try {
         const result = this.atomicallySync(() => {
           const excluded = new Set(options.excludedTables)
-          const schema = this.sql
+          const masterRows = this.sql
             .exec(
-              "SELECT name, sql, type, tbl_name FROM sqlite_master WHERE type IN ('table', 'index') AND sql IS NOT NULL ORDER BY name"
+              "SELECT name, sql, type, tbl_name FROM sqlite_master WHERE type IN ('table', 'index') ORDER BY name"
             )
             .toArray()
-            .filter(
-              (row) =>
-                !isNamespaceBackupTableExcluded(row.name, excluded) &&
-                !isNamespaceBackupTableExcluded(row.tbl_name, excluded)
-            )
+          // previous failed cleanup cannot wedge later exports or accumulate copies.
+          for (const row of masterRows) {
+            if (
+              row.type === 'table' &&
+              typeof row.name === 'string' &&
+              row.name.startsWith('_orez_bk_')
+            ) {
+              this.sql.exec(`DROP TABLE "${row.name.replaceAll('"', '""')}"`).toArray()
+            }
+          }
+          const schema = masterRows.filter(
+            (row) =>
+              row.sql != null &&
+              !isNamespaceBackupTableExcluded(row.name, excluded) &&
+              !isNamespaceBackupTableExcluded(row.tbl_name, excluded)
+          )
           const tables = schema
             .filter((row) => row.type === 'table')
             .map((row) => row.name)
           const columns: Record<string, string[]> = {}
-          for (const name of tables) {
-            // neutral physical names keep source rowid and cursor names from
-            // shadowing the snapshot's paging columns. the dump restores names.
-            const source = this.sql.exec(
-              `SELECT * FROM "${name.replaceAll('"', '""')}" LIMIT 0`
-            )
-            columns[name] = source.columnNames
-            source.toArray()
-            const projection = columns[name]
-              .map((column, index) => `"${column.replaceAll('"', '""')}" AS c${index}`)
-              .join(', ')
+          const memoryTables = new Map<string, unknown[][]>()
+          const emptyTables = new Set<string>()
+          let inMemory =
+            maxMemoryBytes > 0 && dbSize <= BACKUP_SNAPSHOT_MEMORY_MAX_DB_BYTES
+          let totalMemoryRows = 0
+          let totalMemoryBytes = 0
+
+          const materializePhysicalTable = (name: string) => {
+            const projection = columns[name]!.map(
+              (column, index) => `"${column.replaceAll('"', '""')}" AS c${index}`
+            ).join(', ')
             const target = `_orez_bk_${id}_${name}`.replaceAll('"', '""')
             this.sql.exec(`DROP TABLE IF EXISTS "${target}"`).toArray()
             this.sql
@@ -1335,6 +1377,67 @@ export class ZeroDO extends DurableObject {
                 `CREATE TABLE "${target}" AS SELECT ${projection} FROM "${name.replaceAll('"', '""')}"`
               )
               .toArray()
+          }
+
+          const spillToPhysical = (currentTable: string) => {
+            inMemory = false
+            for (const prevName of memoryTables.keys()) {
+              materializePhysicalTable(prevName)
+            }
+            memoryTables.clear()
+            materializePhysicalTable(currentTable)
+          }
+
+          for (const name of tables) {
+            const escaped = name.replaceAll('"', '""')
+            if (inMemory) {
+              const remainingRows = BACKUP_SNAPSHOT_MEMORY_MAX_ROWS - totalMemoryRows
+              const source = this.sql.exec(
+                `SELECT * FROM "${escaped}" LIMIT ?`,
+                remainingRows + 1
+              )
+              const cols = source.columnNames
+              columns[name] = cols
+              const rows = source.toArray()
+              if (rows.length === 0) {
+                emptyTables.add(name)
+                continue
+              }
+              if (rows.length > remainingRows) {
+                spillToPhysical(name)
+                continue
+              }
+              const tuples: unknown[][] = []
+              let tableBytes = 0
+              let overflow = false
+              for (const row of rows) {
+                const tuple = cols.map((col) => row[col])
+                tableBytes += estimateBackupRowBytes(tuple)
+                if (totalMemoryBytes + tableBytes > maxMemoryBytes) {
+                  overflow = true
+                  break
+                }
+                tuples.push(tuple)
+              }
+              if (overflow) {
+                spillToPhysical(name)
+                continue
+              }
+              memoryTables.set(name, tuples)
+              totalMemoryRows += tuples.length
+              totalMemoryBytes += tableBytes
+              continue
+            }
+            // neutral physical names keep source rowid and cursor names from
+            // shadowing the snapshot's paging columns. empty tables skip the
+            // physical copy and its sqlite_master writes entirely.
+            const probe = this.sql.exec(`SELECT * FROM "${escaped}" LIMIT 1`)
+            columns[name] = probe.columnNames
+            if (probe.toArray().length === 0) {
+              emptyTables.add(name)
+              continue
+            }
+            materializePhysicalTable(name)
           }
           let marker = 0
           try {
@@ -1349,10 +1452,42 @@ export class ZeroDO extends DurableObject {
           } catch (error) {
             if (!/no such table/i.test(String(error))) throw error
           }
-          return { id, marker, tables, schema, columns }
+          return {
+            id,
+            marker,
+            tables,
+            schema,
+            columns,
+            inMemory,
+            memoryTables,
+            emptyTables,
+          }
         })
         this.backupSnapshotID = id
-        return { ...result, lease: new BackupSnapshotLease(this, id, result.tables) }
+        if (result.inMemory) {
+          this.backupSnapshotMemory = { id, tables: result.memoryTables }
+          this.backupSnapshotEmptyTables = null
+          return {
+            id: result.id,
+            marker: result.marker,
+            tables: result.tables,
+            schema: result.schema,
+            columns: result.columns,
+            inlineRows: Object.fromEntries(result.memoryTables),
+            lease: new BackupSnapshotLease(this, id, result.tables),
+          }
+        }
+        this.backupSnapshotMemory = null
+        this.backupSnapshotEmptyTables = { id, tables: result.emptyTables }
+        return {
+          id: result.id,
+          marker: result.marker,
+          tables: result.tables,
+          schema: result.schema,
+          columns: result.columns,
+          emptyTables: [...result.emptyTables],
+          lease: new BackupSnapshotLease(this, id, result.tables),
+        }
       } finally {
         this.backupMaintenance = false
       }
@@ -1367,6 +1502,24 @@ export class ZeroDO extends DurableObject {
     }
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
       throw new TypeError('backup page limit must be an integer from 1 through 1000')
+    }
+    if (this.backupSnapshotMemory?.id === id) {
+      const tuples = this.backupSnapshotMemory.tables.get(table)
+      if (!tuples || afterRowid >= tuples.length) return []
+      const slice = tuples.slice(afterRowid, afterRowid + limit)
+      return slice.map((tuple, offset) => {
+        const row: Record<string, unknown> = {
+          __orez_backup_rowid: afterRowid + offset + 1,
+        }
+        for (let i = 0; i < tuple.length; i++) row[`c${i}`] = tuple[i]
+        return row
+      })
+    }
+    if (
+      this.backupSnapshotEmptyTables?.id === id &&
+      this.backupSnapshotEmptyTables.tables.has(table)
+    ) {
+      return []
     }
     // the committed copy is immutable; live application journal sessions cannot change it.
     const physicalTable = `_orez_bk_${id}_${table}`.replaceAll('"', '""')
@@ -1400,6 +1553,13 @@ export class ZeroDO extends DurableObject {
     // release ownership before admission: even a timed-out cleanup must allow
     // the next export to reclaim stale tables. generation names protect new copies.
     if (this.backupSnapshotID === id) this.backupSnapshotID = null
+    if (this.backupSnapshotMemory?.id === id) {
+      this.backupSnapshotMemory = null
+      return
+    }
+    if (this.backupSnapshotEmptyTables?.id === id) {
+      this.backupSnapshotEmptyTables = null
+    }
     return this.withLocalApplicationSqlSession(false, () => {
       this.dropBackupSnapshotTables(id)
     })

@@ -131,8 +131,6 @@ const dataWorker = createOrezDataWorker({
       await sql.transaction(unusedCompiler, async (tx) => {
         await tx.exec("INSERT INTO item (id, name) VALUES ('a', 'a'), ('b', 'b'), ('c', 'c')")
       })
-      const snapshot = await owner.backupSnapshot({ markerTable: 'missing', excludedTables: [] })
-      const writer = await owner.applicationSqlSession('snapshot-open-writer')
       const status = async () => {
         const response = await owner.fetch(new Request('https://fixture/_orez/status', {
           headers: { 'x-orez-admin-token': env.OREZ_DO_WRITE_BUDGET_ADMIN_TOKEN },
@@ -140,6 +138,10 @@ const dataWorker = createOrezDataWorker({
         if (!response.ok) throw new Error('snapshot status failed: ' + response.status)
         return response.json()
       }
+      const beforeSnapshot = await status()
+      const snapshot = await owner.backupSnapshot({ markerTable: 'missing', excludedTables: [] })
+      const afterSnapshot = await status()
+      const writer = await owner.applicationSqlSession('snapshot-open-writer')
       const chunks = []
       const states = []
       try {
@@ -166,10 +168,21 @@ const dataWorker = createOrezDataWorker({
         const after = await status()
         await writer.rollback()
         await owner.backupSnapshotDrop(snapshot.id)
+        const afterDrop = await status()
         let stale = false
         try { await snapshot.lease.readPage('item', 0, 1) }
         catch (error) { stale = String(error).includes('no longer active') }
-        return Response.json({ chunks, states, before, after, stale })
+        return Response.json({
+          chunks,
+          states,
+          beforeSnapshot,
+          afterSnapshot,
+          afterDrop,
+          inlineItemRows: snapshot.inlineRows?.item ?? null,
+          before,
+          after,
+          stale,
+        })
       } finally {
         await writer.rollback()
         writer[Symbol.dispose]()
@@ -480,6 +493,16 @@ new_sqlite_classes = ["ZeroDO"]
       Array.from({ length: 4 }, () => ['a', 'b', 'c'])
     )
     assert.equal(snapshot.stale, true)
+    assert.equal(
+      snapshot.afterSnapshot.sqlBillingSinceBoot.rowsWritten,
+      snapshot.beforeSnapshot.sqlBillingSinceBoot.rowsWritten,
+      'small-namespace backupSnapshot must write zero SQL rows'
+    )
+    assert.deepEqual(snapshot.inlineItemRows, [
+      ['a', 'a'],
+      ['b', 'b'],
+      ['c', 'c'],
+    ])
     assert.equal(
       snapshot.after.sqlBillingSinceBoot.rowsWritten,
       snapshot.before.sqlBillingSinceBoot.rowsWritten

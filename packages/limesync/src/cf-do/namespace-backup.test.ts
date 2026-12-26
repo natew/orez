@@ -1260,4 +1260,155 @@ describe('namespace backup restore', () => {
     )
     expect(query).not.toHaveBeenCalled()
   })
+
+  it('exports inlineRows and emptyTables without issuing readPage RPCs and restores identically', async () => {
+    const bucket = writableBucket()
+    const readPage = vi.fn(async () => [])
+    const dispose = vi.fn()
+    const dropSnapshot = vi.fn(async () => {})
+    const manager = createNamespaceBackupManager({
+      format: 'test-v3',
+      markerTable: '_test_backup_meta',
+      files: () => bucket.bucket,
+      query: async () => [],
+      snapshot: async () => ({
+        id: 'snap-inline',
+        marker: 4,
+        tables: ['empty_t', 'shadow'],
+        columns: {
+          empty_t: ['id'],
+          shadow: ['rowid', '_rowid_', 'oid', '__orez_backup_rowid'],
+        },
+        schema: [
+          {
+            name: 'empty_t',
+            tbl_name: 'empty_t',
+            type: 'table',
+            sql: 'CREATE TABLE empty_t (id INTEGER PRIMARY KEY)',
+          },
+          {
+            name: 'shadow',
+            tbl_name: 'shadow',
+            type: 'table',
+            sql: 'CREATE TABLE shadow (rowid INTEGER PRIMARY KEY, _rowid_ TEXT, oid TEXT, __orez_backup_rowid TEXT)',
+          },
+        ],
+        inlineRows: {
+          shadow: [
+            [10, 'r1', 'o1', 'b1'],
+            [20, 'r2', 'o2', 'b2'],
+          ],
+        },
+        lease: {
+          readPage,
+          [Symbol.dispose]: dispose,
+        },
+      }),
+      dropSnapshot,
+      batch: async () => {},
+      listNamespaces: async () => ['singleton'],
+    })
+
+    const exported = await manager.exportNamespace({}, 'singleton')
+    expect(readPage).not.toHaveBeenCalled()
+    expect(dropSnapshot).toHaveBeenCalledWith({}, 'singleton', 'snap-inline')
+    expect(dispose).toHaveBeenCalledOnce()
+    expect(exported.summary.tables).toBe(2)
+    expect(exported.summary.rows).toBe(2)
+    expect(exported.summary.tableRows).toEqual({ empty_t: 0, shadow: 2 })
+
+    const target = new BetterSqlite3(':memory:')
+    const restoreManager = createNamespaceBackupManager({
+      format: 'test-v3',
+      markerTable: '_test_backup_meta',
+      files: () => bucket.bucket,
+      query: async (_env, _ns, sql, params) => target.prepare(sql).all(...params),
+      snapshot: async () => {
+        throw new Error('unexpected snapshot during restore')
+      },
+      dropSnapshot: async () => {},
+      batch: async (_env, _ns, statements) => {
+        for (const stmt of statements) {
+          target.prepare(stmt.sql).run(...(stmt.params ?? []))
+        }
+      },
+      listNamespaces: async () => ['singleton'],
+    })
+
+    const restored = await restoreManager.importNamespace(
+      {},
+      'singleton',
+      exported.summary.key
+    )
+    expect(restored.rows).toBe(2)
+    expect(target.prepare('SELECT * FROM shadow ORDER BY rowid').all()).toEqual([
+      { rowid: 10, _rowid_: 'r1', oid: 'o1', __orez_backup_rowid: 'b1' },
+      { rowid: 20, _rowid_: 'r2', oid: 'o2', __orez_backup_rowid: 'b2' },
+    ])
+    expect(target.prepare('SELECT * FROM empty_t').all()).toEqual([])
+    target.close()
+  })
+
+  it('skips readPage RPCs for emptyTables on physical snapshots', async () => {
+    const bucket = writableBucket()
+    const readPage = vi.fn(async (table: string, afterRowid: number) => {
+      if (table === 'populated' && afterRowid === 0) {
+        return [{ __orez_backup_rowid: 1, c0: 1, c1: 'hi' }]
+      }
+      return []
+    })
+    const manager = createNamespaceBackupManager({
+      format: 'test-v3',
+      markerTable: '_test_backup_meta',
+      files: () => bucket.bucket,
+      query: async () => [],
+      snapshot: async () => ({
+        id: 'snap-phys',
+        marker: 2,
+        tables: ['empty_a', 'populated', 'empty_b'],
+        columns: {
+          empty_a: ['id'],
+          populated: ['id', 'label'],
+          empty_b: ['id'],
+        },
+        schema: [
+          {
+            name: 'empty_a',
+            tbl_name: 'empty_a',
+            type: 'table',
+            sql: 'CREATE TABLE empty_a (id INTEGER PRIMARY KEY)',
+          },
+          {
+            name: 'populated',
+            tbl_name: 'populated',
+            type: 'table',
+            sql: 'CREATE TABLE populated (id INTEGER PRIMARY KEY, label TEXT)',
+          },
+          {
+            name: 'empty_b',
+            tbl_name: 'empty_b',
+            type: 'table',
+            sql: 'CREATE TABLE empty_b (id INTEGER PRIMARY KEY)',
+          },
+        ],
+        emptyTables: ['empty_a', 'empty_b'],
+        lease: {
+          readPage,
+          [Symbol.dispose]() {},
+        },
+      }),
+      dropSnapshot: async () => {},
+      batch: async () => {},
+      listNamespaces: async () => ['singleton'],
+    })
+
+    const exported = await manager.exportNamespace({}, 'singleton')
+    expect(exported.summary.tableRows).toEqual({
+      empty_a: 0,
+      populated: 1,
+      empty_b: 0,
+    })
+    expect(readPage).toHaveBeenCalledTimes(1)
+    expect(readPage).toHaveBeenCalledWith('populated', 0, 200)
+  })
 })
