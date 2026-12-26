@@ -1447,23 +1447,25 @@ export class ZeroDO extends DurableObject {
               let tableBytes = 0
               let overflow = false
               if (canPageByRowid) {
-                let hasLastRowid = false
-                let lastRowid: unknown = 0
+                let lastRowid: string | null = null
                 while (!overflow) {
                   const pageLimit = Math.min(
                     BACKUP_SNAPSHOT_SCAN_PAGE_ROWS,
                     remainingRows - tuples.length + 1
                   )
-                  const page = hasLastRowid
-                    ? this.sql.exec(
-                        `SELECT _rowid_, * FROM "${escaped}" WHERE _rowid_ > ? ORDER BY _rowid_ LIMIT ?`,
-                        lastRowid,
-                        pageLimit
-                      )
-                    : this.sql.exec(
-                        `SELECT _rowid_, * FROM "${escaped}" ORDER BY _rowid_ LIMIT ?`,
-                        pageLimit
-                      )
+                  // read _rowid_ as text and compare as integer so 64-bit integer
+                  // primary keys above 2^53 never round and skip rows across pages.
+                  const page =
+                    lastRowid !== null
+                      ? this.sql.exec(
+                          `SELECT CAST(_rowid_ AS TEXT), * FROM "${escaped}" WHERE _rowid_ > CAST(? AS INTEGER) ORDER BY _rowid_ LIMIT ?`,
+                          lastRowid,
+                          pageLimit
+                        )
+                      : this.sql.exec(
+                          `SELECT CAST(_rowid_ AS TEXT), * FROM "${escaped}" ORDER BY _rowid_ LIMIT ?`,
+                          pageLimit
+                        )
                   if (!columns[name]) columns[name] = page.columnNames.slice(1)
                   let pageRows = 0
                   // always drain the small page to EOF so workerd finalizes the
@@ -1472,8 +1474,7 @@ export class ZeroDO extends DurableObject {
                     pageRows++
                     if (overflow) continue
                     const values = Array.isArray(rawRow) ? rawRow : Array.from(rawRow)
-                    lastRowid = values[0]
-                    hasLastRowid = true
+                    lastRowid = String(values[0])
                     if (tuples.length >= remainingRows) {
                       overflow = true
                       tuples.length = 0

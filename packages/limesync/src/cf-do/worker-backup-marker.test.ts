@@ -653,4 +653,20 @@ describe('physical backup snapshots', () => {
     second.nativeDb.close()
     third.nativeDb.close()
   })
+
+  it('preserves all rows across scan pages when 64-bit integer primary keys exceed 2^53', async () => {
+    const core = await createWorkerCore()
+    core.nativeDb.exec(
+      'CREATE TABLE snowflake (id INTEGER PRIMARY KEY, seq INTEGER); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400) INSERT INTO snowflake SELECT 5178153042999999832 + i, i FROM n'
+    )
+    const snapshot = await core.zero.backupSnapshot({
+      markerTable: 'missing',
+      excludedTables: [],
+    })
+    const rows = snapshot.inlineRows?.snowflake ?? []
+    expect(rows).toHaveLength(400)
+    expect(new Set(rows.map((tuple: unknown[]) => tuple[1])).size).toBe(400)
+    await core.zero.backupSnapshotDrop(snapshot.id)
+    core.nativeDb.close()
+  })
 })

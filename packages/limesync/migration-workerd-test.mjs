@@ -258,6 +258,25 @@ export default {
         dropRowsWritten: afterDrop.sqlBillingSinceBoot.rowsWritten - afterSnapshot.sqlBillingSinceBoot.rowsWritten,
       })
     }
+    if (action === 'backup-large-rowid-proof') {
+      // 400 consecutive 64-bit integer primary keys above 2^53: spans two 256-row
+      // scan pages where numeric _rowid_ cursors would round and drop rows.
+      const client = dataWorker.applicationSqlClient(env, namespace)
+      const stub = env.ZERO_SQL_DO.get(env.ZERO_SQL_DO.idFromName(instance))
+      await client.exec('CREATE TABLE snowflake (id INTEGER PRIMARY KEY, seq INTEGER)')
+      await client.exec(
+        'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400) INSERT INTO snowflake SELECT 5178153042999999832 + i, i FROM n'
+      )
+      const snapshot = await stub.backupSnapshot({
+        markerTable: '_orez_backup_meta',
+        excludedTables: ['_orez_backup_meta'],
+      })
+      const rows = snapshot.inlineRows?.snowflake ?? []
+      const distinctSeq = new Set(rows.map((tuple) => tuple[1])).size
+      await stub.backupSnapshotDrop(snapshot.id)
+      snapshot.lease[Symbol.dispose]()
+      return Response.json({ count: rows.length, distinctSeq })
+    }
     if (action === 'seed') {
       // a namespace with ledger history but no reconciled schema. application
       // sql over rpc would converge the schema first, so the history lands the
@@ -583,6 +602,15 @@ try {
   assert.equal(paged.page2Len, 500)
   assert.equal(paged.snapshotRowsWritten, 0)
   assert.equal(paged.dropRowsWritten, 0)
+
+  const largeRowidResponse = await fetch(
+    `${base}/backup-large-rowid-proof/proj-snowflake-${crypto.randomUUID()}`,
+    { method: 'POST' }
+  )
+  assert.equal(largeRowidResponse.status, 200, await largeRowidResponse.clone().text())
+  const largeRowid = await largeRowidResponse.json()
+  assert.equal(largeRowid.count, 400)
+  assert.equal(largeRowid.distinctSeq, 400)
 } finally {
   server.kill()
   await server.exited
