@@ -113,7 +113,6 @@ export const orezAppSchema = {
               .update(
                 JSON.stringify([
                   name,
-                  CDC_SCHEMA_VERSION,
                   bootSets.runtimeRevision ?? null,
                   set.tables,
                   set.nativeSqlStatements,
