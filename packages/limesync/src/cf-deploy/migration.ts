@@ -910,7 +910,7 @@ async function reconcilePhantomLedger(tx, applied, { inspectOnly = false, schema
 // writer path and re-reads its ledger after acquiring the exclusive turn.
 async function nativeSchemaIsCurrent(tx) {
   const schemaRows = await tx.query(
-    "SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'index', 'trigger') AND name NOT GLOB '_orez_bk_*'",
+    "SELECT name, type, CASE WHEN type = 'trigger' THEN NULL ELSE sql END AS sql FROM sqlite_master WHERE type IN ('table', 'index', 'trigger') AND name NOT GLOB '_orez_bk_*'",
   )
   const tables = new Set(schemaRows.filter((row) => row.type === 'table').map((row) => row.name))
   const triggers = new Set(schemaRows.filter((row) => row.type === 'trigger').map((row) => row.name))
