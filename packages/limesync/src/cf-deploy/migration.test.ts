@@ -1142,7 +1142,9 @@ describe('buildMigrationModuleSource', () => {
           widget: { name: 'widget', primaryKey: ['id'], columns: { id: { type: 'string' } } },
           gadget: { name: 'gadget', primaryKey: ['id'], columns: { id: { type: 'string' }, tag: { type: 'string', optional: true } } },
         },
-        relationships: {},
+        relationships: {
+          gadget: { owner: [{ sourceField: ['id'], destField: ['id'], destSchema: 'widget' }] },
+        },
       }\n`
     )
     writeFileSync(
@@ -1154,7 +1156,12 @@ describe('buildMigrationModuleSource', () => {
       }\n`
     )
 
-    const buildMod = (schemaSpec: string, schemaVersion: string, gadgetSql: string[]) =>
+    const buildMod = (
+      schemaSpec: string,
+      schemaVersion: string,
+      gadgetSql: string[],
+      runtimeRevision?: number
+    ) =>
       importJavascriptModule(
         buildMigrationModuleSource(defineCloudflareConfig('contrast'), {
           mode: 'native',
@@ -1170,6 +1177,7 @@ describe('buildMigrationModuleSource', () => {
           ],
           bootSets: {
             selectorImportSpecifier: selectorPath,
+            runtimeRevision,
             sets: {
               widget: {
                 tables: ['widget'],
@@ -1193,29 +1201,39 @@ describe('buildMigrationModuleSource', () => {
 
     const modV1 = await buildMod(schemaV1Path, 'global-v1', [
       'CREATE TABLE gadget (id text PRIMARY KEY)',
-    ])
+    ], 1)
     const modV2 = await buildMod(schemaV1Path, 'global-v2', [
       'CREATE TABLE gadget (id text PRIMARY KEY)',
       'CREATE INDEX gadget_id_idx ON gadget (id)',
-    ])
+    ], 1)
     const modV3 = await buildMod(schemaV2Path, 'global-v3', [
       'CREATE TABLE gadget (id text PRIMARY KEY)',
       'CREATE INDEX gadget_id_idx ON gadget (id)',
-    ])
+    ], 1)
+    const modRev2 = await buildMod(schemaV2Path, 'global-v4', [
+      'CREATE TABLE gadget (id text PRIMARY KEY)',
+      'CREATE INDEX gadget_id_idx ON gadget (id)',
+    ], 2)
 
     const w1 = modV1.orezAppSchema.versionForInstance('ns:widget-1')
     const w2 = modV2.orezAppSchema.versionForInstance('ns:widget-1')
     const w3 = modV3.orezAppSchema.versionForInstance('ns:widget-1')
+    const wRev2 = modRev2.orezAppSchema.versionForInstance('ns:widget-1')
     const g1 = modV1.orezAppSchema.versionForInstance('ns:gadget-1')
     const g2 = modV2.orezAppSchema.versionForInstance('ns:gadget-1')
     const g3 = modV3.orezAppSchema.versionForInstance('ns:gadget-1')
+    const gRev2 = modRev2.orezAppSchema.versionForInstance('ns:gadget-1')
 
     expect(w1).toMatch(/^boot:widget:[0-9a-f]{16}:[0-9a-f]{16}$/)
     expect(w2).toBe(w1)
+    // relationship and gadget table changes do not invalidate widget
     expect(w3).toBe(w1)
     expect(g1).toMatch(/^boot:gadget:[0-9a-f]{16}:[0-9a-f]{16}$/)
     expect(g2).not.toBe(g1)
     expect(g3).not.toBe(g2)
+    // bumping runtimeRevision invalidates every boot set
+    expect(wRev2).not.toBe(w3)
+    expect(gRev2).not.toBe(g3)
     expect(modV1.orezAppSchema.versionForInstance('singleton')).toBe('global-v1')
     expect(modV2.orezAppSchema.versionForInstance('singleton')).toBe('global-v2')
     } finally {

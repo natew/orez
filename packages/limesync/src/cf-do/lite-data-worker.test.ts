@@ -1221,7 +1221,9 @@ describe('createOrezDataWorker', () => {
               }
             }
             if (sql.startsWith('INSERT INTO _orez_application_schema_previous ')) {
-              if (state.readyVersion && state.readyVersion !== String(params[0])) {
+              if (sql.includes('VALUES (1, ?)')) {
+                state.previousVersion = String(params[0])
+              } else if (state.readyVersion && state.readyVersion !== String(params[0])) {
                 state.previousVersion = state.readyVersion
               }
               return { toArray: () => [] }
@@ -1260,6 +1262,7 @@ describe('createOrezDataWorker', () => {
     }
 
     const usrState = { readyVersion: 'global-v0' as string | null, previousVersion: null as string | null }
+    const usrAlreadyGlobalState = { readyVersion: 'global-v1' as string | null, previousVersion: null as string | null }
     const projState = { readyVersion: 'boot:proj:p1' as string | null, previousVersion: null as string | null }
     const migrated: string[] = []
 
@@ -1276,7 +1279,17 @@ describe('createOrezDataWorker', () => {
       },
     })
 
-    // First deploy moves usr from pre-boot-set global-v0 to boot:usr:u1, keeping global-v0 in previous.
+    // First deploy adopting boot-set markers: a DO already at the identical
+    // global-v1 promotes its marker in place without re-running migrate().
+    const usrAlreadyV1 = createMockDo(runtimeV1, 'ns:usr-99', usrAlreadyGlobalState)
+    await expect(usrAlreadyV1.applicationSqlQuery('SELECT 1')).resolves.toEqual([{ ok: 1 }])
+    expect(migrated).toEqual([])
+    expect(usrAlreadyGlobalState).toEqual({
+      readyVersion: 'boot:usr:u1',
+      previousVersion: 'global-v1',
+    })
+
+    // A DO still on an older global-v0 reconciles to boot:usr:u1, keeping global-v0 in previous.
     const usrV1 = createMockDo(runtimeV1, 'ns:usr-42', usrState)
     await expect(usrV1.applicationSqlQuery('SELECT 1')).resolves.toEqual([{ ok: 1 }])
     expect(migrated).toEqual(['v1:ns:usr-42'])

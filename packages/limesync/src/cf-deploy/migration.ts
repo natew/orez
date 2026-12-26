@@ -48,6 +48,8 @@ export type CloudflareNativePublicTable = {
  */
 export type CloudflareNativeBootSets = {
   selectorImportSpecifier: string
+  /** bumped by consumers (e.g. migration runner revision) to force every boot set to reconcile once. */
+  runtimeRevision?: string | number
   sets: Record<
     string,
     {
@@ -112,6 +114,7 @@ export const orezAppSchema = {
                 JSON.stringify([
                   name,
                   CDC_SCHEMA_VERSION,
+                  bootSets.runtimeRevision ?? null,
                   set.tables,
                   set.nativeSqlStatements,
                   set.freshSchemaStatements ?? null,
@@ -1483,7 +1486,7 @@ function versionForInstance(instance) {
     if (!set || !base) {
       throw new Error('instance ' + instance + ' selects unknown boot set ' + JSON.stringify(name))
     }
-    version = 'boot:' + name + ':' + base + ':' + hashBootSchema(JSON.stringify(schemaForTables(set.tables)))
+    version = 'boot:' + name + ':' + base + ':' + hashBootSchema(JSON.stringify(schemaForTables(set.tables).tables))
     bootSetVersions.set(name, version)
   }
   return version

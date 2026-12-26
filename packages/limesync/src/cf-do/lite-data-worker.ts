@@ -1149,9 +1149,27 @@ export function createOrezDataWorker<
       )
       if (rows === null) return false
       this.orezStateTables = true
-      if (rows[0]?.version !== targetVersion) return false
-      this.orezReadyVersion = targetVersion
-      return true
+      const stored = rows[0]?.version
+      if (stored === targetVersion) {
+        this.orezReadyVersion = targetVersion
+        return true
+      }
+      // first deploy adopting boot-set markers: a DO already converged to the
+      // identical global schemaVersion needs no reconcile, just a marker upgrade.
+      if (targetVersion !== schemaVersion && stored === schemaVersion) {
+        if (acceptPreviousVersion) {
+          this.orezStorage.sql.exec(
+            `CREATE TABLE IF NOT EXISTS ${previousTable} (id INTEGER PRIMARY KEY CHECK (id = 1), version TEXT NOT NULL)`
+          )
+          this.orezStorage.sql.exec(
+            `INSERT INTO ${previousTable} (id, version) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET version = excluded.version`,
+            schemaVersion
+          )
+        }
+        this.orezMarkApplicationSchemaReady(targetVersion)
+        return true
+      }
+      return false
     }
 
     orezBeginApplicationSchemaReconcile(
