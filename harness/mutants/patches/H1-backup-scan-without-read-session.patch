@@ -1,9 +1,7 @@
 diff --git a/packages/limesync/src/cf-do/namespace-backup.ts b/packages/limesync/src/cf-do/namespace-backup.ts
 --- a/packages/limesync/src/cf-do/namespace-backup.ts
 +++ b/packages/limesync/src/cf-do/namespace-backup.ts
-@@ -672,7 +672,21 @@
-               cursor,
-               scanChunkBytes,
+@@ -1066,3 +1066,17 @@
                emptyTables
 -            )(snapshot.lease)
 +            )({
@@ -22,5 +20,3 @@ diff --git a/packages/limesync/src/cf-do/namespace-backup.ts b/packages/limesync
 +              [Symbol.dispose]() {},
 +            })
              for (const line of chunk.lines) appendLine(line)
-             for (const [table, count] of Object.entries(chunk.tableRows)) {
-               tableRows[table] = (tableRows[table] ?? 0) + count
