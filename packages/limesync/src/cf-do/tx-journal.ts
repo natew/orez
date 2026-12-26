@@ -499,6 +499,52 @@ export function schemaRestoreOwnsTable(
 }
 
 /**
+ * Tables whose pre-transaction state will be restored wholesale by schema
+ * restore or a full-table manifest snapshot (or dropped on rollback). Row-level
+ * undo reads this once per rollback to skip those tables without reparsing the
+ * schema JSON per table or fighting a full-table snapshot on hybrid transactions.
+ */
+export function rollbackSnapshotOwnedTables(
+  sql: DurableSqlStorage,
+  txID: string,
+  tables: Iterable<string>
+): Set<string> {
+  const owned = new Set<string>()
+  const snapshot = readSchemaSnapshot(sql, txID)
+  if (snapshot.present) {
+    const originalSql = new Map<string, string>()
+    for (const object of snapshot.objects) {
+      if (object.type === 'table') originalSql.set(object.name, object.sql)
+    }
+    const currentSql = new Map<string, string>()
+    for (const row of sql
+      .exec("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL")
+      .toArray()) {
+      currentSql.set(String(row.name ?? ''), String(row.sql ?? ''))
+    }
+    for (const table of tables) {
+      const before = originalSql.get(table)
+      const after = currentSql.get(table)
+      if (before === undefined || after === undefined || before !== after) {
+        owned.add(table)
+      }
+    }
+  }
+  if (manifestTableExists(sql)) {
+    for (const row of sql
+      .exec(
+        `SELECT original FROM "${TX_MANIFEST_TABLE}" WHERE tx_id = ? AND (snapshot IS NULL OR snapshot != '')`,
+        txID
+      )
+      .toArray()) {
+      const original = String(row.original ?? '')
+      if (original) owned.add(original)
+    }
+  }
+  return owned
+}
+
+/**
  * Capture the application schema before the first DDL statement and the data
  * of each table that a later DDL statement can destructively change. SQLite
  * can transact DDL, but the DO protocol spans requests, so rollback needs an
@@ -517,6 +563,7 @@ export function snapshotTxSchema(
       txID
     )
     .toArray()
+  let preTxTables: Set<string> | null = null
   if (exists.length === 0) {
     const objects = sql
       .exec(
@@ -532,6 +579,9 @@ export function snapshotTxSchema(
         sql: String(row.sql ?? ''),
       }))
       .filter((row) => row.name && !isInternalObject(row.name))
+    preTxTables = new Set(
+      objects.filter((row) => row.type === 'table').map((row) => row.name)
+    )
 
     // One JSON row per ~1MB of schema (see readSchemaSnapshot). The first
     // chunk exists even for an empty schema, so a kill between CREATE TABLE
@@ -565,8 +615,23 @@ export function snapshotTxSchema(
     }
   }
 
-  for (const table of new Set(affectedTables)) {
-    if (!table || isInternalObject(table)) continue
+  const uniqueAffected = [...new Set(affectedTables)].filter(
+    (table) => table && !isInternalObject(table)
+  )
+  if (uniqueAffected.length === 0) return
+  if (!preTxTables) {
+    preTxTables = new Set(
+      readSchemaSnapshot(sql, txID)
+        .objects.filter((row) => row.type === 'table')
+        .map((row) => row.name)
+    )
+  }
+
+  for (const table of uniqueAffected) {
+    // tables created inside this transaction are dropped by restoreSchemaSnapshot
+    // on rollback and must not be snapshotted (e.g. 12-step rebuild temp tables
+    // that already hold row-undo images from INSERT INTO __new_T SELECT ...).
+    if (!preTxTables.has(table)) continue
     const tableExists = sql
       .exec(
         "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
@@ -908,22 +973,23 @@ export function upgradeToTableSnapshot(
     .toArray()
   if (existing.length > 1)
     throw new Error(`cannot snapshot duplicate manifest table: ${table}`)
-  // A snapshot is only a pre-transaction image if this transaction has not
-  // already written the table. Row-undo images prove it has: the copy would
-  // contain those writes, and `rollbackTxJournal` restores it AFTER row undo
-  // has removed them, so they would come back. Nothing here can reconstruct
-  // the pre-transaction contents, so refuse rather than corrupt the rollback.
-  if (existing.length === 0 && hasRowUndoImages(sql, txID, table)) {
-    throw new Error(
-      `cannot snapshot ${table} for transaction ${txID}: it already holds row-undo images from an earlier statement, so a first-touch snapshot would capture them`
-    )
-  }
   // A null snapshot means the table did not exist at first write, so rollback
   // drops it and no copy is needed. A non-empty one is already a real snapshot.
   const snapshotted = existing.some(
     (row) => row.snapshot === null || String(row.snapshot ?? '') !== ''
   )
   if (snapshotted) return
+  // A snapshot is only a pre-transaction image if this transaction has not
+  // already written the table. Row-undo images prove it has (even when a
+  // snapshot='' row-journal marker already exists): the copy would contain
+  // those writes, and `rollbackTxJournal` restores it AFTER row undo has
+  // removed them, so they would come back. Nothing here can reconstruct the
+  // pre-transaction contents, so refuse rather than corrupt the rollback.
+  if (hasRowUndoImages(sql, txID, table)) {
+    throw new Error(
+      `cannot snapshot ${table} for transaction ${txID}: it already holds row-undo images from an earlier statement, so a first-touch snapshot would capture them`
+    )
+  }
 
   const identity = tableIdentity(sql, table)
   if (

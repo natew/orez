@@ -15,6 +15,13 @@ import {
   ensurePendingChangesTable,
   rollbackPendingChanges,
 } from './row-undo.js'
+import {
+  rollbackTxJournal,
+  snapshotTxSchema,
+  TX_MANIFEST_DDL,
+  TX_MANIFEST_TABLE,
+  upgradeToTableSnapshot,
+} from './tx-journal.js'
 
 import type { DurableSqlStorage } from './watermark.js'
 
@@ -443,5 +450,87 @@ describe('row undo: INTEGER PRIMARY KEY DESC', () => {
     expect(sql.exec('SELECT rowid, id, body FROM t ORDER BY rowid').toArray()).toEqual(
       before
     )
+  })
+})
+
+describe('transactional DDL and snapshot rollback invariants', () => {
+  it('rolls back a 12-step table rebuild without snapshotting newly created temp tables', () => {
+    const { sql } = createSqliteStorage()
+    sql.exec('CREATE TABLE item (id INTEGER PRIMARY KEY, body TEXT)')
+    sql.exec(`INSERT INTO item VALUES (1, 'orig')`)
+
+    snapshotTxSchema(sql, TX, 'default', ['__new_item'])
+    sql.exec('CREATE TABLE __new_item (id INTEGER PRIMARY KEY, body TEXT NOT NULL)')
+    const cdc = new TransactionalCdc(sql)
+    trackedWrite(
+      sql,
+      cdc,
+      '__new_item',
+      `INSERT INTO __new_item SELECT id, body FROM item`
+    )
+    snapshotTxSchema(sql, TX, 'default', ['item'])
+    sql.exec('DROP TABLE item')
+    snapshotTxSchema(sql, TX, 'default', ['__new_item', 'item'])
+    sql.exec('ALTER TABLE __new_item RENAME TO item')
+
+    rollbackPendingChanges(sql, TX)
+    rollbackTxJournal(sql, TX)
+    expect(sql.exec('SELECT id, body FROM item').toArray()).toEqual([
+      { id: 1, body: 'orig' },
+    ])
+    expect(
+      sql
+        .exec(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '__new_item'"
+        )
+        .toArray()
+    ).toEqual([])
+  })
+
+  it('refuses a late table snapshot when a row-journal marker and row-undo images exist', () => {
+    const { sql } = createSqliteStorage()
+    sql.exec('CREATE TABLE item (id INTEGER PRIMARY KEY, body TEXT)')
+    sql.exec(`INSERT INTO item VALUES (1, 'before')`)
+
+    sql.exec(TX_MANIFEST_DDL)
+    sql.exec(
+      `INSERT INTO "${TX_MANIFEST_TABLE}" (tx_id, owner, original, snapshot) VALUES (?, 'default', 'item', '')`,
+      TX
+    )
+    const cdc = new TransactionalCdc(sql)
+    trackedWrite(sql, cdc, 'item', `UPDATE item SET body = 'dirty' WHERE id = 1`)
+
+    expect(() => upgradeToTableSnapshot(sql, TX, 'item')).toThrow(
+      /already holds row-undo images/
+    )
+  })
+
+  it('skips row-undo for tables owned by a full-table manifest snapshot', () => {
+    const { sql } = createSqliteStorage()
+    sql.exec('CREATE TABLE item (id INTEGER PRIMARY KEY, body TEXT)')
+    sql.exec(`INSERT INTO item VALUES (1, 'before')`)
+
+    upgradeToTableSnapshot(sql, TX, 'item')
+    ensurePendingChangesTable(sql)
+    appendPendingChange(sql, {
+      transactionID: TX,
+      physicalTableName: 'item',
+      tableName: 'public.item',
+      op: 'UPDATE',
+      rowData: { id: 1, body: 'after' },
+      oldData: { id: 1, body: 'before' },
+      rowJournal: { id: 'i1', body: 'safter' },
+      oldJournal: { id: 'i1', body: 'sbefore' },
+      newRowid: '1',
+      oldRowid: '1',
+      undoable: true,
+    })
+    sql.exec(`DELETE FROM item WHERE id = 1`)
+
+    expect(() => rollbackPendingChanges(sql, TX)).not.toThrow()
+    rollbackTxJournal(sql, TX)
+    expect(sql.exec('SELECT id, body FROM item').toArray()).toEqual([
+      { id: 1, body: 'before' },
+    ])
   })
 })
