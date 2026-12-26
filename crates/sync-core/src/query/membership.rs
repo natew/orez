@@ -1038,7 +1038,7 @@ fn compare_row_to_boundary(
     order_spec: &[(&str, bool)],
 ) -> Option<Ordering> {
     for ((col, desc), bval) in order_spec.iter().zip(boundary_vals.iter()) {
-        let rval = row.get(*col).unwrap_or(&SqlValue::Null);
+        let rval = row.get(col).unwrap_or(&SqlValue::Null);
         let ord = compare_sqlite_value(rval, bval)?;
         let directed = if *desc { ord.reverse() } else { ord };
         if directed != Ordering::Equal {
@@ -2189,7 +2189,7 @@ pub(crate) fn recompute_group_with_rehydrate(
         floor,
         isolate_errors,
         cookie,
-        mut boundary_cache,
+        boundary_cache,
     } = options;
     // staged cache mutations: applied only right before returning Ok so an
     // erroring recompute never publishes partial boundary state.
@@ -2776,7 +2776,7 @@ pub(crate) fn recompute_group_with_rehydrate(
         emitted.insert(key);
     }
 
-    if let Some(bc) = boundary_cache.as_deref_mut() {
+    if let Some(bc) = boundary_cache {
         for hash in &expired {
             bc.remove(group, hash);
         }

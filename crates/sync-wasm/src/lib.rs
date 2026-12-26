@@ -778,10 +778,11 @@ pub fn engine_handle_query_pull_cached(
     let retain = parse_counter(retain_changes, "retention count")?;
     let value = BOUNDARY_CACHES.with(|cell| {
         let mut map = cell.borrow_mut();
-        if !map.contains_key(cache_key) && map.len() >= MAX_BOUNDARY_CACHE_INSTANCES {
-            if let Some(first) = map.keys().next().cloned() {
-                map.remove(&first);
-            }
+        if !map.contains_key(cache_key)
+            && map.len() >= MAX_BOUNDARY_CACHE_INSTANCES
+            && let Some(first) = map.keys().next().cloned()
+        {
+            map.remove(&first);
         }
         let cache = map.entry(cache_key.to_string()).or_default();
         sync_core::query::handle_query_pull_cached(
