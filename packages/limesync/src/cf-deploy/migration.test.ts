@@ -1118,4 +1118,108 @@ describe('buildMigrationModuleSource', () => {
     expect(tables.size).toBe(0)
     expect(ledger.size).toBe(6)
   })
+
+  it('scopes versionForInstance to each boot set so unrelated migrations do not invalidate other classes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'orez-boot-version-'))
+    try {
+    const schemaV1Path = join(dir, 'schema-v1.mjs')
+    const schemaV2Path = join(dir, 'schema-v2.mjs')
+    const selectorPath = join(dir, 'selector.mjs')
+    writeFileSync(
+      schemaV1Path,
+      `export const schema = {
+        tables: {
+          widget: { name: 'widget', primaryKey: ['id'], columns: { id: { type: 'string' } } },
+          gadget: { name: 'gadget', primaryKey: ['id'], columns: { id: { type: 'string' } } },
+        },
+        relationships: {},
+      }\n`
+    )
+    writeFileSync(
+      schemaV2Path,
+      `export const schema = {
+        tables: {
+          widget: { name: 'widget', primaryKey: ['id'], columns: { id: { type: 'string' } } },
+          gadget: { name: 'gadget', primaryKey: ['id'], columns: { id: { type: 'string' }, tag: { type: 'string', optional: true } } },
+        },
+        relationships: {},
+      }\n`
+    )
+    writeFileSync(
+      selectorPath,
+      `export function bootSetForInstance(instance) {
+        if (instance.startsWith('ns:widget-')) return 'widget'
+        if (instance.startsWith('ns:gadget-')) return 'gadget'
+        return null
+      }\n`
+    )
+
+    const buildMod = (schemaSpec: string, schemaVersion: string, gadgetSql: string[]) =>
+      importJavascriptModule(
+        buildMigrationModuleSource(defineCloudflareConfig('contrast'), {
+          mode: 'native',
+          schemaVersion,
+          schemaImportSpecifier: schemaSpec,
+          nativeSqlStatements: [
+            { id: '0001:0', sql: 'CREATE TABLE widget (id text PRIMARY KEY)' },
+            ...gadgetSql.map((sql, i) => ({ id: `0002:${i}`, sql })),
+          ],
+          publicTables: [
+            { table: 'widget', publicTable: 'public.widget' },
+            { table: 'gadget', publicTable: 'public.gadget' },
+          ],
+          bootSets: {
+            selectorImportSpecifier: selectorPath,
+            sets: {
+              widget: {
+                tables: ['widget'],
+                nativeSqlStatements: [
+                  { id: '0001:0', sql: 'CREATE TABLE widget (id text PRIMARY KEY)' },
+                ],
+                publicTables: [{ table: 'widget', publicTable: 'public.widget' }],
+              },
+              gadget: {
+                tables: ['gadget'],
+                nativeSqlStatements: gadgetSql.map((sql, i) => ({
+                  id: `0002:${i}`,
+                  sql,
+                })),
+                publicTables: [{ table: 'gadget', publicTable: 'public.gadget' }],
+              },
+            },
+          },
+        })
+      )
+
+    const modV1 = await buildMod(schemaV1Path, 'global-v1', [
+      'CREATE TABLE gadget (id text PRIMARY KEY)',
+    ])
+    const modV2 = await buildMod(schemaV1Path, 'global-v2', [
+      'CREATE TABLE gadget (id text PRIMARY KEY)',
+      'CREATE INDEX gadget_id_idx ON gadget (id)',
+    ])
+    const modV3 = await buildMod(schemaV2Path, 'global-v3', [
+      'CREATE TABLE gadget (id text PRIMARY KEY)',
+      'CREATE INDEX gadget_id_idx ON gadget (id)',
+    ])
+
+    const w1 = modV1.orezAppSchema.versionForInstance('ns:widget-1')
+    const w2 = modV2.orezAppSchema.versionForInstance('ns:widget-1')
+    const w3 = modV3.orezAppSchema.versionForInstance('ns:widget-1')
+    const g1 = modV1.orezAppSchema.versionForInstance('ns:gadget-1')
+    const g2 = modV2.orezAppSchema.versionForInstance('ns:gadget-1')
+    const g3 = modV3.orezAppSchema.versionForInstance('ns:gadget-1')
+
+    expect(w1).toMatch(/^boot:widget:[0-9a-f]{16}:[0-9a-f]{16}$/)
+    expect(w2).toBe(w1)
+    expect(w3).toBe(w1)
+    expect(g1).toMatch(/^boot:gadget:[0-9a-f]{16}:[0-9a-f]{16}$/)
+    expect(g2).not.toBe(g1)
+    expect(g3).not.toBe(g2)
+    expect(modV1.orezAppSchema.versionForInstance('singleton')).toBe('global-v1')
+    expect(modV2.orezAppSchema.versionForInstance('singleton')).toBe('global-v2')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

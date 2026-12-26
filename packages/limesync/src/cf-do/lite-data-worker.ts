@@ -46,6 +46,8 @@ export interface OrezSchemaMigrationOptions {
  */
 export interface OrezAppSchemaDescriptor<S extends Schema = Schema> {
   version: string
+  /** optional narrower schema version scoped to one namespace boot set. */
+  versionForInstance?: (instance: string) => string
   schema: S
   publicTables: readonly {
     /** Physical SQLite table registered with the Orez DO. */
@@ -700,6 +702,10 @@ export function createOrezDataWorker<
 
   const requestSignals = new AsyncLocalStorage<AbortSignal>()
   const schemaVersion = options.schema.version
+  const schemaVersionFor = (instance?: string): string =>
+    instance && options.schema.versionForInstance
+      ? options.schema.versionForInstance(instance)
+      : schemaVersion
   const readyTable = `${tablePrefix}_application_schema`
   const previousTable = `${tablePrefix}_application_schema_previous`
   const acceptPreviousVersion = options.migrations?.acceptPreviousVersion === true
@@ -872,6 +878,11 @@ export function createOrezDataWorker<
       await this.importBackupBatch(statements)
     }
 
+    private orezInstanceSchemaVersion(instance?: string): string {
+      const name = instance || (typeof this.orezName === 'string' ? this.orezName : '')
+      return schemaVersionFor(name)
+    }
+
     // application sql used to reach a namespace whose schema had never been
     // reconciled: only the sync feeds asked for the schema first, so a
     // namespace nobody synced stayed on its creation-time tables after a deploy
@@ -880,8 +891,10 @@ export function createOrezDataWorker<
     // the marker has been read, and the run itself is shared with any feed
     // that asked at the same time.
     protected override async admitApplicationSql(): Promise<void> {
-      if (this.orezApplicationSchemaReady() || this.orezRestoreInProgress()) return
-      await this.orezRunApplicationSchema(schemaVersion, this.orezInstance)
+      const targetVersion = this.orezInstanceSchemaVersion()
+      if (this.orezApplicationSchemaReady(targetVersion) || this.orezRestoreInProgress())
+        return
+      await this.orezRunApplicationSchema(targetVersion, this.orezInstance)
     }
 
     // the schema state tables are created on the first write so a read-only open
@@ -909,8 +922,11 @@ export function createOrezDataWorker<
       return this.orezStateTables
     }
 
-    private orezAcceptsVersion(requested: string): boolean {
-      if (requested === schemaVersion) return true
+    private orezAcceptsVersion(
+      requested: string,
+      targetVersion = this.orezInstanceSchemaVersion()
+    ): boolean {
+      if (requested === targetVersion || requested === schemaVersion) return true
       if (!acceptPreviousVersion) return false
       if (!this.orezStateTablesExist()) return false
       const sql = this.orezStorage.sql
@@ -964,9 +980,11 @@ export function createOrezDataWorker<
       instance: string,
       runOptions: OrezSchemaRunOptions = {}
     ): Promise<unknown> {
+      const targetVersion = this.orezInstanceSchemaVersion(instance)
       this.orezAssertApplicationSchemaVersion(
         requestedSchemaVersion,
-        runOptions.callerDeployedAt
+        runOptions.callerDeployedAt,
+        targetVersion
       )
       // a migration is trusted one-shot work sized by the data it moves
       const client = this.applicationSqlLocalClient(instance, { maintenance: true })
@@ -978,15 +996,15 @@ export function createOrezDataWorker<
           )
         }
       }
-      if (this.orezSchemaRunVersion === schemaVersion && this.orezSchemaRun) {
+      if (this.orezSchemaRunVersion === targetVersion && this.orezSchemaRun) {
         return this.orezSchemaRun
       }
-      if (!runOptions.force && this.orezApplicationSchemaReady()) {
+      if (!runOptions.force && this.orezApplicationSchemaReady(targetVersion)) {
         return
       }
       this.orezEnsureStateTables()
       if (!runOptions.force) {
-        const attemptKey = this.orezSchemaAttemptKey()
+        const attemptKey = this.orezSchemaAttemptKey(targetVersion)
         const attempt = this.orezStorage.sql
           .exec(
             `SELECT attempt_count, last_error FROM ${attemptTable} WHERE id = 1 AND version = ?`,
@@ -998,21 +1016,21 @@ export function createOrezDataWorker<
           Number(attempt.attempt_count) >= suspendAfterFailures
         ) {
           throw new Error(
-            `schema reconcile suspended after ${attempt.attempt_count} failed attempts for schema ${schemaVersion}; last error: ${attempt.last_error} — deploy a new worker or force a retry`
+            `schema reconcile suspended after ${attempt.attempt_count} failed attempts for schema ${targetVersion}; last error: ${attempt.last_error} — deploy a new worker or force a retry`
           )
         }
       }
-      const attemptKey = this.orezSchemaAttemptKey()
+      const attemptKey = this.orezSchemaAttemptKey(targetVersion)
       // an earlier attempt with no recorded outcome was killed mid-run (cpu,
       // memory, eviction); it counts as failed so repeated kills still suspend
       this.orezStorage.sql.exec(
         `INSERT INTO ${attemptTable} (id, version, attempt_count, last_error) VALUES (1, ?, 1, NULL) ON CONFLICT (id) DO UPDATE SET version = excluded.version, attempt_count = CASE WHEN version = excluded.version THEN attempt_count + 1 ELSE 1 END, last_error = CASE WHEN version = excluded.version THEN COALESCE(last_error, 'the previous schema run stopped before it finished') ELSE NULL END`,
         attemptKey
       )
-      this.orezSchemaRunVersion = schemaVersion
+      this.orezSchemaRunVersion = targetVersion
       this.orezSchemaRun = (async () => {
         try {
-          this.orezBeginApplicationSchemaReconcile()
+          this.orezBeginApplicationSchemaReconcile(targetVersion)
           let result: Awaited<ReturnType<typeof options.schema.migrate>>
           try {
             result = await options.schema.migrate({
@@ -1035,7 +1053,7 @@ export function createOrezDataWorker<
           if (finishingRestore) {
             this.orezStorage.sql.exec(`DELETE FROM ${restoreTable} WHERE id = 1`)
           }
-          this.orezMarkApplicationSchemaReady()
+          this.orezMarkApplicationSchemaReady(targetVersion)
           this.orezStorage.sql.exec(
             `UPDATE ${attemptTable} SET last_error = NULL WHERE id = 1 AND version = ?`,
             attemptKey
@@ -1064,29 +1082,43 @@ export function createOrezDataWorker<
       requestedSchemaVersion: string,
       instance: string
     ): OrezSchemaStatus {
-      const status = this.orezApplicationSchemaStatus(requestedSchemaVersion)
+      const targetVersion = this.orezInstanceSchemaVersion(instance)
+      const status = this.orezApplicationSchemaStatus(
+        requestedSchemaVersion,
+        undefined,
+        targetVersion
+      )
       if (status.ready || status.running) return status
-      if (!this.orezAcceptsVersion(requestedSchemaVersion)) return status
+      if (!this.orezAcceptsVersion(requestedSchemaVersion, targetVersion)) return status
       this.orezRunApplicationSchema(requestedSchemaVersion, instance).catch(() => {})
-      return this.orezApplicationSchemaStatus(requestedSchemaVersion)
+      return this.orezApplicationSchemaStatus(
+        requestedSchemaVersion,
+        undefined,
+        targetVersion
+      )
     }
 
     orezApplicationSchemaStatus(
       requestedSchemaVersion: string,
-      callerDeployedAt?: string
+      callerDeployedAt?: string,
+      targetVersion = this.orezInstanceSchemaVersion()
     ): OrezSchemaStatus {
-      if (!this.orezAcceptsVersion(requestedSchemaVersion)) {
+      if (!this.orezAcceptsVersion(requestedSchemaVersion, targetVersion)) {
         return {
           schemaVersion,
           ready: false,
           running: false,
           restoring: this.orezRestoreInProgress(),
           attemptCount: 0,
-          lastError: this.orezRefuseVersion(requestedSchemaVersion, callerDeployedAt),
+          lastError: this.orezRefuseVersion(
+            requestedSchemaVersion,
+            callerDeployedAt,
+            targetVersion
+          ),
         }
       }
-      const ready = this.orezApplicationSchemaReady()
-      const attemptKey = this.orezSchemaAttemptKey()
+      const ready = this.orezApplicationSchemaReady(targetVersion)
+      const attemptKey = this.orezSchemaAttemptKey(targetVersion)
       const attempt = this.orezStateTablesExist()
         ? this.orezStorage.sql
             .exec(
@@ -1100,7 +1132,7 @@ export function createOrezDataWorker<
         ready,
         running:
           !ready &&
-          this.orezSchemaRunVersion === schemaVersion &&
+          this.orezSchemaRunVersion === targetVersion &&
           this.orezSchemaRun !== null,
         restoring: this.orezRestoreInProgress(),
         attemptCount: Number(attempt?.attempt_count ?? 0),
@@ -1108,19 +1140,23 @@ export function createOrezDataWorker<
       }
     }
 
-    private orezApplicationSchemaReady(): boolean {
-      if (this.orezReadyVersion === schemaVersion) return true
+    private orezApplicationSchemaReady(
+      targetVersion = this.orezInstanceSchemaVersion()
+    ): boolean {
+      if (this.orezReadyVersion === targetVersion) return true
       const rows = this.orezQueryOptionalTable<{ version?: unknown }>(
         `SELECT version FROM ${readyTable} WHERE id = 1`
       )
       if (rows === null) return false
       this.orezStateTables = true
-      if (rows[0]?.version !== schemaVersion) return false
-      this.orezReadyVersion = schemaVersion
+      if (rows[0]?.version !== targetVersion) return false
+      this.orezReadyVersion = targetVersion
       return true
     }
 
-    orezBeginApplicationSchemaReconcile(): void {
+    orezBeginApplicationSchemaReconcile(
+      targetVersion = this.orezInstanceSchemaVersion()
+    ): void {
       this.orezReadyVersion = null
       this.orezEnsureStateTables()
       const sql = this.orezStorage.sql
@@ -1130,18 +1166,20 @@ export function createOrezDataWorker<
         )
         sql.exec(
           `INSERT INTO ${previousTable} (id, version) SELECT 1, version FROM ${readyTable} WHERE id = 1 AND version != ? ON CONFLICT (id) DO UPDATE SET version = excluded.version`,
-          schemaVersion
+          targetVersion
         )
       }
       sql.exec(`DELETE FROM ${readyTable} WHERE id = 1`)
     }
 
-    private orezMarkApplicationSchemaReady(): void {
+    private orezMarkApplicationSchemaReady(
+      targetVersion = this.orezInstanceSchemaVersion()
+    ): void {
       this.orezStorage.sql.exec(
         `INSERT INTO ${readyTable} (id, version) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET version = excluded.version`,
-        schemaVersion
+        targetVersion
       )
-      this.orezReadyVersion = schemaVersion
+      this.orezReadyVersion = targetVersion
     }
 
     private orezBackupMarkerReady = false
@@ -1188,22 +1226,31 @@ export function createOrezDataWorker<
       return Boolean(rows[0])
     }
 
-    private orezSchemaAttemptKey(): string {
+    private orezSchemaAttemptKey(
+      targetVersion = this.orezInstanceSchemaVersion()
+    ): string {
       return this.orezWorkerVersion
-        ? `${schemaVersion}@${this.orezWorkerVersion}`
-        : schemaVersion
+        ? `${targetVersion}@${this.orezWorkerVersion}`
+        : targetVersion
     }
 
-    private orezSchemaVersionMismatch(requestedSchemaVersion: string): string {
-      return `schema version mismatch: caller requested ${requestedSchemaVersion}, but durable object owns ${schemaVersion}; retry after the worker rollout converges`
+    private orezSchemaVersionMismatch(
+      requestedSchemaVersion: string,
+      targetVersion = this.orezInstanceSchemaVersion()
+    ): string {
+      return `schema version mismatch: caller requested ${requestedSchemaVersion}, but durable object owns ${targetVersion}; retry after the worker rollout converges`
     }
 
     // cloudflare keeps a busy object on the code it started with for minutes
     // after a deploy, so a newer worker asks it for a schema its code has never
     // seen. the object resets instead of refusing that worker until the
     // platform restarts it; the caller's next stub starts it on the new code.
-    private orezRefuseVersion(requested: string, callerDeployedAt?: string): string {
-      const mismatch = this.orezSchemaVersionMismatch(requested)
+    private orezRefuseVersion(
+      requested: string,
+      callerDeployedAt?: string,
+      targetVersion = this.orezInstanceSchemaVersion()
+    ): string {
+      const mismatch = this.orezSchemaVersionMismatch(requested, targetVersion)
       if (Date.parse(callerDeployedAt ?? '') > this.orezDeployedAt) {
         this.orezReset(mismatch)
       }
@@ -1212,10 +1259,13 @@ export function createOrezDataWorker<
 
     private orezAssertApplicationSchemaVersion(
       requestedSchemaVersion: string,
-      callerDeployedAt?: string
+      callerDeployedAt?: string,
+      targetVersion = this.orezInstanceSchemaVersion()
     ): void {
-      if (!this.orezAcceptsVersion(requestedSchemaVersion)) {
-        throw new Error(this.orezRefuseVersion(requestedSchemaVersion, callerDeployedAt))
+      if (!this.orezAcceptsVersion(requestedSchemaVersion, targetVersion)) {
+        throw new Error(
+          this.orezRefuseVersion(requestedSchemaVersion, callerDeployedAt, targetVersion)
+        )
       }
     }
   }
@@ -1246,7 +1296,7 @@ export function createOrezDataWorker<
     installRuntimeGlobals(env)
     const instance = canonical(namespace)
     return callSchemaObject(env, instance, (stub, callerDeployedAt) =>
-      stub.orezRunApplicationSchema(options.schema.version, instance, {
+      stub.orezRunApplicationSchema(schemaVersionFor(instance), instance, {
         ...runOptions,
         callerDeployedAt,
       })
@@ -1352,16 +1402,14 @@ export function createOrezDataWorker<
         env,
         resolved.instance,
         async (schemaStub, callerDeployedAt) => {
+          const requestedVersion = schemaVersionFor(resolved.instance)
           const status = await schemaStub.orezApplicationSchemaStatus(
-            options.schema.version,
+            requestedVersion,
             callerDeployedAt
           )
           return status.ready
             ? status
-            : schemaStub.orezStartApplicationSchema(
-                options.schema.version,
-                resolved.instance
-              )
+            : schemaStub.orezStartApplicationSchema(requestedVersion, resolved.instance)
         }
       )
       if (!pending.ready) {
@@ -1520,7 +1568,10 @@ export function createOrezDataWorker<
               env,
               resolved.instance,
               (stub, callerDeployedAt) =>
-                stub.orezApplicationSchemaStatus(options.schema.version, callerDeployedAt)
+                stub.orezApplicationSchemaStatus(
+                  schemaVersionFor(resolved.instance),
+                  callerDeployedAt
+                )
             )
             return Response.json({
               ns: resolved.instance,
@@ -1592,16 +1643,14 @@ export function createOrezDataWorker<
                 key,
                 { allowNonEmpty: isRecord(body) && body.replace === true }
               )
-              await stub.orezRunApplicationSchema(
-                options.schema.version,
-                resolved.instance,
-                { force: true }
-              )
+              const restoredVersion = schemaVersionFor(resolved.instance)
+              await stub.orezRunApplicationSchema(restoredVersion, resolved.instance, {
+                force: true,
+              })
               // return the schema and write-budget verdict with the restore so
               // callers observe the state produced by this operation.
-              const schemaStatus = await stub.orezApplicationSchemaStatus(
-                options.schema.version
-              )
+              const schemaStatus =
+                await stub.orezApplicationSchemaStatus(restoredVersion)
               const writeBudgetResponse = await stub.fetch(
                 new Request(new URL('/_orez/write-budget', request.url))
               )

@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+
 import { CDC_SCHEMA_VERSION } from '../cf-do/cdc.js'
 
 import type { CloudflareConfig } from './config.js'
@@ -101,6 +103,28 @@ export const orezAppSchema = {
   if (parts.mode === 'native') {
     const applicationSqlGlobal = applyPrefix('__nspfx_cf_application_sql_client', cfg)
     const bootSets = parts.bootSets
+    const bootSetContentHashes = bootSets
+      ? Object.fromEntries(
+          Object.entries(bootSets.sets).map(([name, set]) => [
+            name,
+            createHash('sha256')
+              .update(
+                JSON.stringify([
+                  name,
+                  CDC_SCHEMA_VERSION,
+                  set.tables,
+                  set.nativeSqlStatements,
+                  set.freshSchemaStatements ?? null,
+                  set.publicTables ?? [],
+                  set.expectedTables ?? [],
+                  set.expectedIndexes ?? [],
+                ])
+              )
+              .digest('hex')
+              .slice(0, 16),
+          ])
+        )
+      : null
     return `import { schema } from ${JSON.stringify(parts.schemaImportSpecifier)}
 ${bootSets ? `import { bootSetForInstance } from ${JSON.stringify(bootSets.selectorImportSpecifier)}\n` : ''}
 export const SCHEMA_VERSION = ${JSON.stringify(parts.schemaVersion)}
@@ -1421,7 +1445,20 @@ ${
   bootSets
     ? `
 const bootSets = ${JSON.stringify(bootSets.sets)}
+const bootSetContentHashes = ${JSON.stringify(bootSetContentHashes)}
 const bootSetMigrations = new Map()
+const bootSetVersions = new Map()
+
+function hashBootSchema(text) {
+  let a = 2166136261
+  let b = 335903614
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    a = Math.imul(a ^ code, 16777619)
+    b = Math.imul(b ^ (code + i), 2246822519)
+  }
+  return (a >>> 0).toString(16).padStart(8, '0') + (b >>> 0).toString(16).padStart(8, '0')
+}
 
 function schemaForTables(tables) {
   const owned = new Set(tables)
@@ -1434,6 +1471,22 @@ function schemaForTables(tables) {
       ),
     ),
   }
+}
+
+function versionForInstance(instance) {
+  const name = bootSetForInstance(instance)
+  if (name === null) return SCHEMA_VERSION
+  let version = bootSetVersions.get(name)
+  if (!version) {
+    const set = bootSets[name]
+    const base = bootSetContentHashes[name]
+    if (!set || !base) {
+      throw new Error('instance ' + instance + ' selects unknown boot set ' + JSON.stringify(name))
+    }
+    version = 'boot:' + name + ':' + base + ':' + hashBootSchema(JSON.stringify(schemaForTables(set.tables)))
+    bootSetVersions.set(name, version)
+  }
+  return version
 }
 
 function migrationsForInstance(instance) {
@@ -1470,7 +1523,7 @@ export async function ${runCloudflareMigrations}(options = {}) {
 
 export { ${runCloudflareMigrations} as runCloudflareMigrations }
 export const orezAppSchema = {
-  version: SCHEMA_VERSION,
+  version: SCHEMA_VERSION,${bootSets ? '\n  versionForInstance,' : ''}
   schema,
   publicTables: defaultMigrations.resolvedPublicTables,
   migrate: ${runCloudflareMigrations},

@@ -1180,4 +1180,151 @@ describe('createOrezDataWorker', () => {
     await zero.applicationSqlQuery('SELECT 1')
     expect(order.filter((step) => step === 'migrate')).toHaveLength(1)
   })
+
+  it('keeps untouched boot sets ready across deploys that only change another boot set', async () => {
+    const versionForInstance = (
+      projVersion: string
+    ): ((instance: string) => string) => (instance) => {
+      if (instance.startsWith('ns:usr-')) return 'boot:usr:u1'
+      if (instance.startsWith('ns:proj-')) return projVersion
+      return 'global'
+    }
+
+    const createMockDo = (
+      runtime: ReturnType<typeof createOrezDataWorker>,
+      instance: string,
+      state: { readyVersion: string | null; previousVersion: string | null }
+    ) => {
+      const zero = Object.create(runtime.ZeroDO.prototype) as any
+      zero.orezName = instance
+      zero.orezStorage = {
+        sql: {
+          exec(sql: string, ...params: unknown[]) {
+            if (sql.includes('_orez_application_schema_attempt')) {
+              return { toArray: () => [] }
+            }
+            if (sql.startsWith('CREATE TABLE IF NOT EXISTS')) {
+              return { toArray: () => [] }
+            }
+            if (sql.startsWith('SELECT name FROM sqlite_master')) {
+              return {
+                toArray: () =>
+                  state.previousVersion
+                    ? [{ name: '_orez_application_schema_previous' }]
+                    : [],
+              }
+            }
+            if (sql.startsWith('SELECT version FROM _orez_application_schema_previous ')) {
+              return {
+                toArray: () =>
+                  state.previousVersion ? [{ version: state.previousVersion }] : [],
+              }
+            }
+            if (sql.startsWith('INSERT INTO _orez_application_schema_previous ')) {
+              if (state.readyVersion && state.readyVersion !== String(params[0])) {
+                state.previousVersion = state.readyVersion
+              }
+              return { toArray: () => [] }
+            }
+            if (sql.startsWith('SELECT version FROM _orez_application_schema ')) {
+              return {
+                toArray: () =>
+                  state.readyVersion ? [{ version: state.readyVersion }] : [],
+              }
+            }
+            if (sql.startsWith('DELETE FROM _orez_application_schema ')) {
+              state.readyVersion = null
+              return { toArray: () => [] }
+            }
+            if (sql.startsWith('INSERT INTO _orez_application_schema ')) {
+              state.readyVersion = String(params[0])
+              return { toArray: () => [] }
+            }
+            throw new Error(`unexpected durable SQL: ${sql}`)
+          },
+        },
+      }
+      zero.applicationSqlLocalClient = () => ({})
+      zero.orezRestoreInProgress = () => false
+      zero.orezStateTablesExist = () => true
+      zero.invalidateSchemaCaches = () => {}
+      zero.orezSchemaRunVersion = null
+      zero.orezSchemaRun = null
+      zero.orezReadyVersion = null
+      zero.orezWorkerVersion = 'worker-1'
+      zero.withLocalApplicationSqlSession = async (
+        _readOnly: boolean,
+        work: (session: { query: () => Promise<unknown[]> }) => unknown
+      ) => work({ query: async () => [{ ok: 1 }] })
+      return zero
+    }
+
+    const usrState = { readyVersion: 'global-v0' as string | null, previousVersion: null as string | null }
+    const projState = { readyVersion: 'boot:proj:p1' as string | null, previousVersion: null as string | null }
+    const migrated: string[] = []
+
+    const runtimeV1 = createOrezDataWorker({
+      name: 'testapp',
+      migrations: { acceptPreviousVersion: true },
+      schema: {
+        ...descriptor,
+        version: 'global-v1',
+        versionForInstance: versionForInstance('boot:proj:p1'),
+        migrate: async (opts) => {
+          migrated.push(`v1:${opts?.instance}`)
+        },
+      },
+    })
+
+    // First deploy moves usr from pre-boot-set global-v0 to boot:usr:u1, keeping global-v0 in previous.
+    const usrV1 = createMockDo(runtimeV1, 'ns:usr-42', usrState)
+    await expect(usrV1.applicationSqlQuery('SELECT 1')).resolves.toEqual([{ ok: 1 }])
+    expect(migrated).toEqual(['v1:ns:usr-42'])
+    expect(usrState).toEqual({ readyVersion: 'boot:usr:u1', previousVersion: 'global-v0' })
+    // Rolling-deploy compatibility: pre-boot-set caller (global-v0), boot caller (boot:usr:u1), and global-v1 all accepted.
+    expect(usrV1.orezApplicationSchemaStatus('global-v0')).toMatchObject({
+      schemaVersion: 'global-v1',
+      ready: true,
+    })
+    expect(usrV1.orezApplicationSchemaStatus('boot:usr:u1')).toMatchObject({
+      schemaVersion: 'global-v1',
+      ready: true,
+    })
+    expect(usrV1.orezApplicationSchemaStatus('global-v1')).toMatchObject({
+      schemaVersion: 'global-v1',
+      ready: true,
+    })
+
+    // Second deploy changes only project (boot:proj:p2) and global (global-v2); usr stays boot:usr:u1.
+    const runtimeV2 = createOrezDataWorker({
+      name: 'testapp',
+      migrations: { acceptPreviousVersion: true },
+      schema: {
+        ...descriptor,
+        version: 'global-v2',
+        versionForInstance: versionForInstance('boot:proj:p2'),
+        migrate: async (opts) => {
+          migrated.push(`v2:${opts?.instance}`)
+        },
+      },
+    })
+
+    const usrV2 = createMockDo(runtimeV2, 'ns:usr-42', usrState)
+    await expect(usrV2.applicationSqlQuery('SELECT 1')).resolves.toEqual([{ ok: 1 }])
+    expect(migrated).toEqual(['v1:ns:usr-42'])
+    expect(usrV2.orezApplicationSchemaStatus('boot:usr:u1')).toMatchObject({
+      schemaVersion: 'global-v2',
+      ready: true,
+    })
+
+    // Project DO sees boot:proj:p2 !== boot:proj:p1, migrates once, and keeps boot:proj:p1 accepted.
+    const projV2 = createMockDo(runtimeV2, 'ns:proj-7', projState)
+    await expect(projV2.applicationSqlQuery('SELECT 1')).resolves.toEqual([{ ok: 1 }])
+    expect(migrated).toEqual(['v1:ns:usr-42', 'v2:ns:proj-7'])
+    expect(projState).toEqual({ readyVersion: 'boot:proj:p2', previousVersion: 'boot:proj:p1' })
+    expect(projV2.orezApplicationSchemaStatus('boot:proj:p1')).toMatchObject({
+      schemaVersion: 'global-v2',
+      ready: true,
+    })
+  })
 })
