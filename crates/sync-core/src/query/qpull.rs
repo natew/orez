@@ -20,10 +20,10 @@ use crate::store;
 use crate::wire;
 
 use super::membership::{
-    RecomputeOptions, advance_query_ack, canonical_pk_text, clear_desires, client_query_version,
-    delete_clients, desired_hashes, has_uncomputed_queries, prepare_transform_version,
-    prune_tombstones, recompute_group_with_rehydrate, register_query, remove_desire,
-    retain_active_clients, set_desire, transitions_since, validate_active_queries,
+    BoundaryCache, RecomputeOptions, advance_query_ack, canonical_pk_text, clear_desires,
+    client_query_version, delete_clients, desired_hashes, has_uncomputed_queries,
+    prepare_transform_version, prune_tombstones, recompute_group_with_rehydrate, register_query,
+    remove_desire, retain_active_clients, set_desire, transitions_since, validate_active_queries,
 };
 
 const MAX_DELETED_CLIENTS_PER_PULL: usize = 64;
@@ -166,6 +166,35 @@ pub fn handle_query_pull(
     body: &Value,
     user_id: &str,
 ) -> Result<Value, EngineError> {
+    handle_query_pull_inner(db, tables, retain_changes, body, user_id, None)
+}
+
+pub fn handle_query_pull_cached(
+    db: &mut dyn SyncDb,
+    tables: &Tables,
+    retain_changes: i64,
+    body: &Value,
+    user_id: &str,
+    boundary_cache: &mut BoundaryCache,
+) -> Result<Value, EngineError> {
+    handle_query_pull_inner(
+        db,
+        tables,
+        retain_changes,
+        body,
+        user_id,
+        Some(boundary_cache),
+    )
+}
+
+fn handle_query_pull_inner(
+    db: &mut dyn SyncDb,
+    tables: &Tables,
+    retain_changes: i64,
+    body: &Value,
+    user_id: &str,
+    mut boundary_cache: Option<&mut BoundaryCache>,
+) -> Result<Value, EngineError> {
     let isolate_errors = match body.get("queryErrorMode") {
         None => false,
         Some(Value::String(mode)) if mode == "per-query-v1" => true,
@@ -268,6 +297,9 @@ pub fn handle_query_pull(
     // this makes Zero resend each named query without clearing its local
     // custom-query mapping.
     let invalidated_hashes = if transform_client_reset {
+        if let Some(bc) = boundary_cache.as_deref_mut() {
+            bc.clear_group(group);
+        }
         let hashes = desired_hashes(db, group, client_id)?
             .into_iter()
             .collect::<BTreeSet<_>>();
@@ -362,6 +394,8 @@ pub fn handle_query_pull(
             version: current,
             floor,
             isolate_errors,
+            cookie: if full_response { None } else { cookie },
+            boundary_cache,
         },
     )?;
     if !full_response {

@@ -33,8 +33,9 @@ import {
   engine_finalize,
   engine_finalize_snapshot_generation,
   engine_finalize_table_bootstrap,
+  engine_clear_boundary_cache,
   engine_forget_user,
-  engine_handle_query_pull,
+  engine_handle_query_pull_cached,
   engine_init_query_schema,
   engine_init_schema,
   engine_init_number_storage_guards,
@@ -1277,6 +1278,7 @@ export function createSyncDurableObject<
     #simulateIdleTeardown(now: number): void {
       if (idleTeardownMs === null) return
       if (this.#lastRequestAt > 0 && now - this.#lastRequestAt >= idleTeardownMs) {
+        engine_clear_boundary_cache(this.#bootID)
         this.#bootID = crypto.randomUUID()
         this.#hibernations++
         this.#counters = freshCounters()
@@ -1778,6 +1780,7 @@ export function createSyncDurableObject<
         this.#tableBootstrap = null
         this.#snapshotRequired = false
       }
+      engine_clear_boundary_cache(this.#bootID)
       return result
     }
 
@@ -2042,6 +2045,7 @@ export function createSyncDurableObject<
               )
               this.#tableBootstrap = null
               this.#snapshotRequired = false
+              engine_clear_boundary_cache(this.#bootID)
               progress = null
               snapshotCompleted = !bootstrap
               break
@@ -2452,18 +2456,22 @@ export function createSyncDurableObject<
             const duringFault = this.#takeFault('pull_during_tx')
             response = this.ctx.storage.transactionSync(() => {
               const result = this.#wasm(() =>
-                engine_handle_query_pull(
+                engine_handle_query_pull_cached(
                   this.#engineDb,
                   config.schema,
                   this.#retainChanges(),
                   body,
-                  claims.userID
+                  claims.userID,
+                  this.#bootID
                 )
               ) as Record<string, unknown>
               if (duringFault) throw this.#faultError(duringFault, 'pull_during_tx')
               return result
             })
             transactionMs = performance.now() - txStarted
+          } catch (error) {
+            engine_clear_boundary_cache(this.#bootID)
+            throw error
           } finally {
             pullSqlRowsWritten = this.#sqlBilling.rowsWritten - rowsWrittenBefore
             this.#pulling.delete(clientID)
@@ -3079,6 +3087,7 @@ export function createSyncDurableObject<
               }
               return deleted
             })
+            engine_clear_boundary_cache(this.#bootID)
             let closedSockets = 0
             for (const socket of this.ctx.getWebSockets(WAKE_SUBSCRIBER_TAG)) {
               const attachment = socketAttachment(socket)
@@ -3162,6 +3171,7 @@ export function createSyncDurableObject<
         this.ctx.storage.transactionSync(() =>
           this.#wasm(() => engine_invalidate(this.#engineDb))
         )
+        engine_clear_boundary_cache(this.#bootID)
         return json({ ok: true, engine: this.#engineState() })
       }
       if (route === '/admin/resnapshot') {

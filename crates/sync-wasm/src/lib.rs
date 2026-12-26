@@ -5,6 +5,8 @@
 //! in JavaScript: neither this crate nor `sync-core` emits transaction SQL.
 
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use sync_core::{DbError, Row, SqlValue, SyncDb, WireValue};
 #[cfg(target_arch = "wasm32")]
@@ -729,6 +731,13 @@ pub fn engine_compile_query(
     })
 }
 
+const MAX_BOUNDARY_CACHE_INSTANCES: usize = 32;
+
+thread_local! {
+    static BOUNDARY_CACHES: RefCell<BTreeMap<String, sync_core::query::BoundaryCache>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
 /// Production pull entry point. Desired-query ASTs are already resolved and
 /// validated by the consumer host before crossing this boundary.
 #[wasm_bindgen]
@@ -750,6 +759,49 @@ pub fn engine_handle_query_pull(
     )
     .map_err(engine_error)
     .and_then(|value| to_js(&value))
+}
+
+/// Cached production pull entry point keyed by the host DO incarnation id.
+/// Hosts must call `engine_clear_boundary_cache(cache_key)` on transaction
+/// rollback, snapshot/bootstrap cutover, invalidation, user erasure, or teardown.
+#[wasm_bindgen]
+pub fn engine_handle_query_pull_cached(
+    db: &JsSyncDb,
+    schema: JsValue,
+    retain_changes: &str,
+    body: JsValue,
+    user_id: &str,
+    cache_key: &str,
+) -> Result<JsValue, JsValue> {
+    let tables = tables_from_js(schema)?;
+    let body: serde_json::Value = from_js(body)?;
+    let retain = parse_counter(retain_changes, "retention count")?;
+    let value = BOUNDARY_CACHES.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if !map.contains_key(cache_key) && map.len() >= MAX_BOUNDARY_CACHE_INSTANCES {
+            if let Some(first) = map.keys().next().cloned() {
+                map.remove(&first);
+            }
+        }
+        let cache = map.entry(cache_key.to_string()).or_default();
+        sync_core::query::handle_query_pull_cached(
+            &mut WasmDb(db),
+            &tables,
+            retain,
+            &body,
+            user_id,
+            cache,
+        )
+    });
+    value.map_err(engine_error).and_then(|value| to_js(&value))
+}
+
+/// Drop the in-memory boundary cache for a DO incarnation.
+#[wasm_bindgen]
+pub fn engine_clear_boundary_cache(cache_key: &str) {
+    BOUNDARY_CACHES.with(|cell| {
+        cell.borrow_mut().remove(cache_key);
+    });
 }
 
 /// The clients a wake after an ingest should reach: every client whose group

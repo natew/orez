@@ -27,6 +27,7 @@
 //                      tombstones at or below the retain floor are pruned; a
 //                      client below the floor gets a full response anyway.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
@@ -36,7 +37,7 @@ use crate::error::EngineError;
 use crate::schema::{TableSpec, Tables, quote_ident, storage_predicate};
 use crate::value::{zero_pk_id, zero_row};
 
-use super::ast::{Ast, Condition, CorrelatedSubquery};
+use super::ast::{Ast, Condition, CorrelatedSubquery, OrderPart};
 use super::compile::{compile_predicate_probe, compile_related_of};
 use super::{compile, parse_ast};
 
@@ -906,6 +907,8 @@ struct ActiveQuery {
     // two or three times (validate, recompute, narrow), which is pure CPU per
     // long-poll on a many-query group.
     ast: Ast,
+    ast_text: String,
+    transform_version: i64,
     root_table: String,
     deps: Vec<String>,
     desired: bool,
@@ -913,6 +916,136 @@ struct ActiveQuery {
     retain_inactive: bool,
     // the watermark a recompute first found this query undesired at
     inactive_since: Option<i64>,
+}
+
+const MAX_BOUNDARY_CACHE_ENTRIES: usize = 256;
+
+#[derive(Clone, Debug)]
+struct CachedBoundary {
+    watermark: i64,
+    ast_text: String,
+    transform_version: i64,
+    pk: String,
+    vals: Vec<SqlValue>,
+}
+
+/// Per-DO in-memory cache of the Nth (boundary) sort key for full simple LIMIT
+/// queries. Keeps binding LIMIT steady updates O(|changed|) with zero extra
+/// SQLite writes. Hosts must clear it on transaction rollback, snapshot
+/// cutover, invalidation, or user erasure.
+#[derive(Clone, Debug, Default)]
+pub struct BoundaryCache {
+    entries: BTreeMap<(String, String), CachedBoundary>,
+}
+
+impl BoundaryCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn clear_group(&mut self, group: &str) {
+        self.entries.retain(|(g, _), _| g != group);
+    }
+
+    fn get(&self, group: &str, hash: &str) -> Option<&CachedBoundary> {
+        self.entries.get(&(group.to_string(), hash.to_string()))
+    }
+
+    fn set(&mut self, group: &str, hash: &str, entry: CachedBoundary) {
+        let key = (group.to_string(), hash.to_string());
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_BOUNDARY_CACHE_ENTRIES {
+            // drop one arbitrary oldest-key entry to stay strictly bounded
+            if let Some(first) = self.entries.keys().next().cloned() {
+                self.entries.remove(&first);
+            }
+        }
+        self.entries.insert(key, entry);
+    }
+
+    fn remove(&mut self, group: &str, hash: &str) {
+        self.entries.remove(&(group.to_string(), hash.to_string()));
+    }
+}
+
+// ordering terms for a simple query: its orderBy columns plus pk tie-breaker ASC,
+// matching compile::order_by_terms so boundary comparisons agree with SQLite.
+fn query_order_spec<'a>(ast: &'a Ast, spec: &'a TableSpec) -> Vec<(&'a str, bool)> {
+    let mut parts: Vec<(&'a str, bool)> = Vec::new();
+    let mut seen: BTreeSet<&'a str> = BTreeSet::new();
+    for OrderPart { column, desc } in &ast.order_by {
+        seen.insert(column.as_str());
+        parts.push((column.as_str(), *desc));
+    }
+    for pk in &spec.primary_key {
+        if !seen.contains(pk.as_str()) {
+            parts.push((pk.as_str(), false));
+        }
+    }
+    parts
+}
+
+fn boundary_values_for_row(ast: &Ast, spec: &TableSpec, row: &Row) -> Option<Vec<SqlValue>> {
+    let mut vals = Vec::new();
+    for (col, _) in query_order_spec(ast, spec) {
+        let val = row.get(col).unwrap_or(&SqlValue::Null);
+        match val {
+            SqlValue::Real(f) if !f.is_finite() => return None,
+            SqlValue::Blob(_) => return None,
+            _ => vals.push(val.clone()),
+        }
+    }
+    Some(vals)
+}
+
+// SQLite BINARY ordering across storage classes (NULL < Integer/Real < Text < Blob).
+// Returns None on mixed Integer/Real, Blob, or NaN so callers fall back safely.
+fn compare_sqlite_value(a: &SqlValue, b: &SqlValue) -> Option<Ordering> {
+    fn class_rank(v: &SqlValue) -> u8 {
+        match v {
+            SqlValue::Null => 0,
+            SqlValue::Integer(_) | SqlValue::Real(_) => 1,
+            SqlValue::Text(_) => 2,
+            SqlValue::Blob(_) => 3,
+        }
+    }
+    let ra = class_rank(a);
+    let rb = class_rank(b);
+    if ra != rb {
+        return Some(ra.cmp(&rb));
+    }
+    match (a, b) {
+        (SqlValue::Null, SqlValue::Null) => Some(Ordering::Equal),
+        (SqlValue::Integer(x), SqlValue::Integer(y)) => Some(x.cmp(y)),
+        (SqlValue::Real(x), SqlValue::Real(y)) => {
+            if x.is_nan() || y.is_nan() {
+                None
+            } else {
+                x.partial_cmp(y)
+            }
+        }
+        (SqlValue::Text(x), SqlValue::Text(y)) => Some(x.as_bytes().cmp(y.as_bytes())),
+        _ => None,
+    }
+}
+
+fn compare_row_to_boundary(
+    row: &Row,
+    boundary_vals: &[SqlValue],
+    order_spec: &[(&str, bool)],
+) -> Option<Ordering> {
+    for ((col, desc), bval) in order_spec.iter().zip(boundary_vals.iter()) {
+        let rval = row.get(*col).unwrap_or(&SqlValue::Null);
+        let ord = compare_sqlite_value(rval, bval)?;
+        let directed = if *desc { ord.reverse() } else { ord };
+        if directed != Ordering::Equal {
+            return Some(directed);
+        }
+    }
+    Some(Ordering::Equal)
 }
 
 // every query registered for the group: the ones a client desires and the
@@ -929,6 +1062,7 @@ fn active_queries(
 ) -> Result<(Vec<ActiveQuery>, Vec<String>), EngineError> {
     let rows = db.query(
         "SELECT q.hash AS hash, q.ast AS ast, q.rootTable AS rootTable, q.deps AS deps,
+           CAST(q.transformVersion AS TEXT) AS tv,
            EXISTS (
              SELECT 1 FROM _zsync_desires d
              WHERE d.clientGroupID = q.clientGroupID AND d.hash = q.hash
@@ -947,6 +1081,10 @@ fn active_queries(
         let hash = str_col(row.get("hash"))?;
         let ast_text = str_col(row.get("ast"))?;
         let root_table = str_col(row.get("rootTable"))?;
+        let transform_version = match row.get("tv") {
+            Some(SqlValue::Text(s)) => s.parse::<i64>().unwrap_or(0),
+            _ => 0,
+        };
         let deps: Vec<String> =
             serde_json::from_str(&str_col(row.get("deps"))?).unwrap_or_default();
         let desired = row.get("desired") == Some(&SqlValue::Integer(1));
@@ -964,6 +1102,8 @@ fn active_queries(
         out.push(ActiveQuery {
             hash,
             ast,
+            ast_text,
+            transform_version,
             root_table,
             deps,
             desired,
@@ -1871,6 +2011,8 @@ pub fn recompute_group(
             floor: i64::MAX,
             isolate_errors: false,
             desired: &BTreeSet::new(),
+            cookie: None,
+            boundary_cache: None,
         },
     )?
     .0)
@@ -1968,6 +2110,8 @@ pub(crate) struct RecomputeOptions<'a> {
     // is dropped (see retire_inactive_queries)
     pub floor: i64,
     pub isolate_errors: bool,
+    pub cookie: Option<i64>,
+    pub boundary_cache: Option<&'a mut BoundaryCache>,
 }
 
 // how many undesired queries a group keeps before dropping the oldest
@@ -2044,7 +2188,12 @@ pub(crate) fn recompute_group_with_rehydrate(
         version,
         floor,
         isolate_errors,
+        cookie,
+        mut boundary_cache,
     } = options;
+    // staged cache mutations: applied only right before returning Ok so an
+    // erroring recompute never publishes partial boundary state.
+    let mut boundary_updates: Vec<(String, Option<CachedBoundary>)> = Vec::new();
     let (mut queries, broken) = active_queries(db, group)?;
     let mut computed: BTreeMap<String, Option<i64>> = read_query_state(db, group)?;
     let mut expired =
@@ -2106,6 +2255,32 @@ pub(crate) fn recompute_group_with_rehydrate(
             || relevant.contains(&q.hash)
             || (permission && desired.contains(&q.hash));
         if !needs_recompute {
+            // an untouched (or provably irrelevant) query's boundary is still
+            // valid at `version`, so advance its watermark to keep subsequent
+            // pulls from missing after unrelated table writes.
+            if let Some(c) = cookie
+                && let Some(cached) = boundary_cache
+                    .as_deref()
+                    .and_then(|bc| bc.get(group, &q.hash))
+                    .filter(|entry| {
+                        c <= entry.watermark
+                            && entry.watermark <= version
+                            && entry.ast_text == q.ast_text
+                            && entry.transform_version == q.transform_version
+                            && !touched
+                                .get(q.root_table.as_str())
+                                .is_some_and(|keys| keys.iter().any(|k| *k == entry.pk))
+                    })
+                    .cloned()
+            {
+                boundary_updates.push((
+                    q.hash.clone(),
+                    Some(CachedBoundary {
+                        watermark: version,
+                        ..cached
+                    }),
+                ));
+            }
             continue;
         }
         let Some(spec) = tables.get(&q.root_table) else {
@@ -2179,6 +2354,7 @@ pub(crate) fn recompute_group_with_rehydrate(
                         let next = (old + delta_count).max(0);
                         computed.insert(q.hash.clone(), Some(next));
                         set_query_state(db, group, &q.hash, Some(next))?;
+                        boundary_updates.push((q.hash.clone(), None));
                     }
                     continue;
                 }
@@ -2195,9 +2371,110 @@ pub(crate) fn recompute_group_with_rehydrate(
                         &[text(group), text(&q.hash)],
                     )?;
                     computed.remove(&q.hash);
+                    boundary_updates.push((q.hash.clone(), None));
                     failed_keys.extend(read_query_row_keys(db, group, &q.hash)?);
                     errors.insert(q.hash.clone(), error.message);
                     continue;
+                }
+            }
+        }
+
+        // O(|changed|) boundary-check fast path for full simple LIMIT queries:
+        // uses the in-memory BoundaryCache (zero extra SQLite writes). Only
+        // applies when cookie <= entry.watermark <= version so `changed` covers
+        // every mutation since the boundary was recorded.
+        if simple
+            && was_computed
+            && !rehydrate_query
+            && let Some(limit) = ast.limit
+            && limit > 0
+            && root_count == Some(limit)
+            && let Some(c) = cookie
+            && let Some(changed_keys) = touched.get(q.root_table.as_str()).filter(|k| !k.is_empty())
+            && let Some(cached) = boundary_cache
+                .as_deref()
+                .and_then(|bc| bc.get(group, &q.hash))
+                .filter(|entry| {
+                    c <= entry.watermark
+                        && entry.watermark <= version
+                        && entry.ast_text == q.ast_text
+                        && entry.transform_version == q.transform_version
+                        && !changed_keys.iter().any(|k| *k == entry.pk)
+                })
+                .cloned()
+        {
+            let order_spec = query_order_spec(ast, spec);
+            if cached.vals.len() == order_spec.len() {
+                let mut probe_ast = ast.clone();
+                probe_ast.limit = None;
+                let compiled = super::compile::compile_over(
+                    &probe_ast,
+                    tables,
+                    Some(pk_pool_json(spec, changed_keys)),
+                )?;
+                match query_member_rows(db, spec, &compiled.sql, &compiled.params, isolate_errors) {
+                    Ok(rows) => {
+                        let durable_subset = read_query_row_keys_subset(
+                            db,
+                            group,
+                            &q.hash,
+                            &q.root_table,
+                            changed_keys,
+                        )?;
+                        let mut matched_by_pk: BTreeMap<String, Row> = BTreeMap::new();
+                        for row in rows {
+                            let pk = canonical_pk(spec, &raw_pk(spec, &row));
+                            matched_by_pk.insert(pk, row);
+                        }
+                        let invariant_holds = changed_keys.iter().all(|pk| {
+                            let was_member = durable_subset.contains(*pk);
+                            match (was_member, matched_by_pk.get(*pk)) {
+                                (true, Some(row)) => {
+                                    compare_row_to_boundary(row, &cached.vals, &order_spec)
+                                        == Some(Ordering::Less)
+                                }
+                                (true, None) => false,
+                                (false, None) => true,
+                                (false, Some(row)) => {
+                                    compare_row_to_boundary(row, &cached.vals, &order_spec)
+                                        == Some(Ordering::Greater)
+                                }
+                            }
+                        });
+                        if invariant_holds {
+                            for (pk, row) in matched_by_pk {
+                                if durable_subset.contains(&pk) {
+                                    values.insert((q.root_table.clone(), pk), row);
+                                }
+                            }
+                            boundary_updates.push((
+                                q.hash.clone(),
+                                Some(CachedBoundary {
+                                    watermark: version,
+                                    ..cached
+                                }),
+                            ));
+                            continue;
+                        }
+                    }
+                    Err(error) => {
+                        if !q.desired {
+                            expired.insert(q.hash.clone());
+                            continue;
+                        }
+                        if !isolate_errors || !error.corrupt_storage {
+                            return Err(error);
+                        }
+                        db.exec(
+                            "DELETE FROM _zsync_query_state WHERE clientGroupID = ? AND hash = ?",
+                            &[text(group), text(&q.hash)],
+                        )?;
+                        computed.remove(&q.hash);
+                        boundary_updates.push((q.hash.clone(), None));
+                        failed_keys.extend(read_query_row_keys(db, group, &q.hash)?);
+                        errors.insert(q.hash.clone(), error.message);
+                        continue;
+                    }
                 }
             }
         }
@@ -2212,6 +2489,7 @@ pub(crate) fn recompute_group_with_rehydrate(
         } else {
             read_query_row_keys(db, group, &q.hash)?
         };
+        let mut next_boundary: Option<CachedBoundary> = None;
         let result = (|| -> Result<(), EngineError> {
             if permission {
                 if desired.contains(&q.hash) {
@@ -2241,6 +2519,21 @@ pub(crate) fn recompute_group_with_rehydrate(
                     query_member_rows(db, spec, &compiled.sql, &compiled.params, isolate_errors)?
                 }
             };
+            if simple
+                && let Some(limit) = ast.limit
+                && limit > 0
+                && rows.len() as i64 == limit
+                && let Some(last) = rows.last()
+                && let Some(vals) = boundary_values_for_row(ast, spec, last)
+            {
+                next_boundary = Some(CachedBoundary {
+                    watermark: version,
+                    ast_text: q.ast_text.clone(),
+                    transform_version: q.transform_version,
+                    pk: canonical_pk(spec, &raw_pk(spec, last)),
+                    vals,
+                });
+            }
             // dependent rows (related output + positive-EXISTS filter subqueries),
             // walked recursively. a parent membership change re-runs these joins, so
             // children follow their parents even when the child table was untouched.
@@ -2277,6 +2570,7 @@ pub(crate) fn recompute_group_with_rehydrate(
                 &[text(group), text(&q.hash)],
             )?;
             computed.remove(&q.hash);
+            boundary_updates.push((q.hash.clone(), None));
             failed_keys.extend(durable);
             errors.insert(q.hash.clone(), error.message);
             continue;
@@ -2286,6 +2580,7 @@ pub(crate) fn recompute_group_with_rehydrate(
             computed.insert(q.hash.clone(), next_count);
             set_query_state(db, group, &q.hash, next_count)?;
         }
+        boundary_updates.push((q.hash.clone(), next_boundary));
         values.extend(query_values);
 
         if rehydrate_query {
@@ -2479,6 +2774,21 @@ pub(crate) fn recompute_group_with_rehydrate(
             .expect("member table has physical mapping");
         patch.push(json!({ "op": "put", "tableName": physical_table, "value": value }));
         emitted.insert(key);
+    }
+
+    if let Some(bc) = boundary_cache.as_deref_mut() {
+        for hash in &expired {
+            bc.remove(group, hash);
+        }
+        for (hash, entry) in boundary_updates {
+            if expired.contains(&hash) {
+                continue;
+            }
+            match entry {
+                Some(b) => bc.set(group, &hash, b),
+                None => bc.remove(group, &hash),
+            }
+        }
     }
 
     emitted.extend(failed_keys);

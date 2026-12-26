@@ -11,7 +11,9 @@ mod common;
 
 use common::{TestDb, item_tables};
 use serde_json::{Value, json};
-use sync_core::query::{handle_query_pull, init_query_schema};
+use sync_core::query::{
+    BoundaryCache, handle_query_pull, handle_query_pull_cached, init_query_schema,
+};
 use sync_core::{DbError, Row, SqlValue, SyncDb, Transactor, init_schema};
 
 struct Meter {
@@ -971,4 +973,308 @@ fn production_shaped_group_no_query_change_pull_read_cost() {
     assert!(h.stmts < 50, "pull issued {} statements", h.stmts);
     assert!(h.rows < 2_000, "pull returned {} rows", h.rows);
     assert!(h.steps < 80_000, "pull took {} VM steps", h.steps);
+}
+
+#[test]
+fn binding_limit_window_updates_incrementally_with_boundary_cache() {
+    let mut h = Meter::new();
+    let tables = item_tables();
+    init_schema(&mut h, &tables).unwrap();
+    init_query_schema(&mut h).unwrap();
+    for i in 0..500 {
+        h.db.exec(
+            "INSERT INTO item_record VALUES (?, ?, ?, 0, NULL)",
+            &[
+                SqlValue::Text(format!("i{i:03}")),
+                SqlValue::Text(format!("label{i}")),
+                SqlValue::Real(i as f64),
+            ],
+        )
+        .unwrap();
+    }
+    let ast = json!({
+        "table": "item",
+        "where": { "type": "simple", "op": "=", "left": { "type": "column", "name": "done" },
+                   "right": { "type": "literal", "value": false } },
+        "orderBy": [["rank", "desc"]],
+        "limit": 100,
+    });
+    let mut cache = BoundaryCache::new();
+    let pull_cached = |h: &mut Meter, cache: &mut BoundaryCache, body: Value| {
+        h.transaction(|db| handle_query_pull_cached(db, &tables, 4096, &body, "u1", cache))
+            .unwrap()
+    };
+
+    // Initial pull warms the boundary cache (top 100 = i499..i400, boundary = i400).
+    let first = pull_cached(
+        &mut h,
+        &mut cache,
+        json!({
+            "clientID": "c1", "clientGroupID": "g1", "cookie": Value::Null,
+            "queries": { "version": 1, "patch": [{ "op": "put", "hash": "top100", "ast": ast }] },
+        }),
+    );
+    assert_eq!(
+        first["rowsPatch"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|op| op["op"] == "put")
+            .count(),
+        100
+    );
+
+    // Non-matching row write (done=1) advances watermark while !needs_recompute skips query.
+    h.db.exec(
+        "INSERT INTO item_record VALUES ('ignored', 'x', 9999.0, 1, NULL)",
+        &[],
+    )
+    .unwrap();
+    let after_skip = pull_cached(
+        &mut h,
+        &mut cache,
+        json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": first["cookie"] }),
+    );
+    assert_eq!(after_skip["rowsPatch"].as_array().unwrap().len(), 0);
+
+    // 1. In-window update: stays strictly above boundary -> O(|changed|) fast path!
+    h.db.exec(
+        "UPDATE item_record SET item_label = 'edited' WHERE item_id = 'i450'",
+        &[],
+    )
+    .unwrap();
+    h.reset();
+    let in_win = pull_cached(
+        &mut h,
+        &mut cache,
+        json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": after_skip["cookie"] }),
+    );
+    let in_patch = in_win["rowsPatch"].as_array().unwrap();
+    assert_eq!(in_patch.len(), 1);
+    assert_eq!(in_patch[0]["value"]["item_id"], "i450");
+    assert_eq!(in_patch[0]["value"]["item_label"], "edited");
+    assert!(
+        h.rows < 60,
+        "in-window binding LIMIT update read {} rows (expected < 60)",
+        h.rows
+    );
+
+    // 2. Out-of-window update: stays strictly below boundary -> O(|changed|) fast path!
+    h.db.exec(
+        "UPDATE item_record SET sort_rank = 250.0 WHERE item_id = 'i100'",
+        &[],
+    )
+    .unwrap();
+    h.reset();
+    let out_win = pull_cached(
+        &mut h,
+        &mut cache,
+        json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": in_win["cookie"] }),
+    );
+    assert_eq!(out_win["rowsPatch"].as_array().unwrap().len(), 0);
+    assert!(
+        h.rows < 60,
+        "out-of-window binding LIMIT update read {} rows (expected < 60)",
+        h.rows
+    );
+
+    // 3. Drop below boundary: i450 falls to rank 50 -> evicts i450, promotes i399.
+    h.db.exec(
+        "UPDATE item_record SET sort_rank = 50.0 WHERE item_id = 'i450'",
+        &[],
+    )
+    .unwrap();
+    let dropped = pull_cached(
+        &mut h,
+        &mut cache,
+        json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": out_win["cookie"] }),
+    );
+    let drop_patch = dropped["rowsPatch"].as_array().unwrap();
+    assert!(
+        drop_patch
+            .iter()
+            .any(|op| op["op"] == "del" && op["id"]["item_id"] == "i450")
+            && drop_patch
+                .iter()
+                .any(|op| op["op"] == "put" && op["value"]["item_id"] == "i399"),
+        "expected i450 evicted and i399 promoted: {drop_patch:?}"
+    );
+
+    // 4. After fallback, boundary updated to i399 -> next in-window update is fast again!
+    h.db.exec(
+        "UPDATE item_record SET item_label = 'fast-again' WHERE item_id = 'i460'",
+        &[],
+    )
+    .unwrap();
+    h.reset();
+    let fast_again = pull_cached(
+        &mut h,
+        &mut cache,
+        json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": dropped["cookie"] }),
+    );
+    assert_eq!(fast_again["rowsPatch"].as_array().unwrap().len(), 1);
+    assert!(
+        h.rows < 60,
+        "post-fallback in-window update read {} rows (expected < 60)",
+        h.rows
+    );
+
+    // 5. Rise above boundary: i100 jumps to rank 999 -> admits i100, evicts i399.
+    h.db.exec(
+        "UPDATE item_record SET sort_rank = 999.0 WHERE item_id = 'i100'",
+        &[],
+    )
+    .unwrap();
+    let rose = pull_cached(
+        &mut h,
+        &mut cache,
+        json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": fast_again["cookie"] }),
+    );
+    let rise_patch = rose["rowsPatch"].as_array().unwrap();
+    assert!(
+        rise_patch
+            .iter()
+            .any(|op| op["op"] == "put" && op["value"]["item_id"] == "i100")
+            && rise_patch
+                .iter()
+                .any(|op| op["op"] == "del" && op["id"]["item_id"] == "i399"),
+        "expected i100 admitted and i399 evicted: {rise_patch:?}"
+    );
+
+    // 6. Boundary row touched directly (i400 deleted) -> evicts i400, promotes i399.
+    h.db.exec("DELETE FROM item_record WHERE item_id = 'i400'", &[])
+        .unwrap();
+    let boundary_del = pull_cached(
+        &mut h,
+        &mut cache,
+        json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": rose["cookie"] }),
+    );
+    let bdel_patch = boundary_del["rowsPatch"].as_array().unwrap();
+    assert!(
+        bdel_patch
+            .iter()
+            .any(|op| op["op"] == "del" && op["id"]["item_id"] == "i400")
+            && bdel_patch
+                .iter()
+                .any(|op| op["op"] == "put" && op["value"]["item_id"] == "i399"),
+        "expected i400 deleted and i399 promoted: {bdel_patch:?}"
+    );
+
+    // 7. After boundary deletion fallback, next in-window update is fast again!
+    h.db.exec(
+        "UPDATE item_record SET item_label = 'fast-3' WHERE item_id = 'i100'",
+        &[],
+    )
+    .unwrap();
+    h.reset();
+    let fast3 = pull_cached(
+        &mut h,
+        &mut cache,
+        json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": boundary_del["cookie"] }),
+    );
+    assert_eq!(fast3["rowsPatch"].as_array().unwrap().len(), 1);
+    assert!(
+        h.rows < 60,
+        "post-boundary-delete in-window update read {} rows (expected < 60)",
+        h.rows
+    );
+}
+
+#[test]
+fn boundary_cache_matches_uncached_with_null_order_by_values() {
+    let tables = item_tables();
+    let setup = || {
+        let mut h = Meter::new();
+        h.db.conn
+            .execute_batch(
+                "DROP TABLE item_record;
+                 CREATE TABLE item_record (item_id TEXT PRIMARY KEY, item_label TEXT,
+                 sort_rank REAL NOT NULL, is_done INTEGER NOT NULL, metadata_json TEXT)",
+            )
+            .unwrap();
+        init_schema(&mut h, &tables).unwrap();
+        init_query_schema(&mut h).unwrap();
+        for i in 0..20 {
+            let label = if i % 4 == 0 {
+                SqlValue::Null
+            } else {
+                SqlValue::Text(format!("lbl_{i:02}"))
+            };
+            h.db.exec(
+                "INSERT INTO item_record VALUES (?, ?, ?, 0, NULL)",
+                &[
+                    SqlValue::Text(format!("i{i:02}")),
+                    label,
+                    SqlValue::Real(i as f64),
+                ],
+            )
+            .unwrap();
+        }
+        h
+    };
+
+    for dir in ["asc", "desc"] {
+        let mut h_cached = setup();
+        let mut h_plain = setup();
+        let mut cache = BoundaryCache::new();
+        let ast = json!({
+            "table": "item",
+            "orderBy": [["label", dir]],
+            "limit": 8,
+        });
+        let init_body = json!({
+            "clientID": "c1", "clientGroupID": "g1", "cookie": Value::Null,
+            "queries": { "version": 1, "patch": [{ "op": "put", "hash": "q", "ast": ast }] },
+        });
+        let r1c = h_cached
+            .transaction(|db| {
+                handle_query_pull_cached(db, &tables, 4096, &init_body, "u1", &mut cache)
+            })
+            .unwrap();
+        let r1p = h_plain
+            .transaction(|db| handle_query_pull(db, &tables, 4096, &init_body, "u1"))
+            .unwrap();
+        assert_eq!(r1c, r1p, "initial pull mismatch for {dir}");
+
+        let mutations = [
+            "UPDATE item_record SET sort_rank = 100.0 WHERE item_id = 'i00'",
+            "UPDATE item_record SET item_label = NULL WHERE item_id = 'i01'",
+            "UPDATE item_record SET item_label = 'aaa' WHERE item_id = 'i16'",
+            "UPDATE item_record SET item_label = 'zzz' WHERE item_id = 'i04'",
+            "DELETE FROM item_record WHERE item_id = 'i08'",
+            "INSERT INTO item_record VALUES ('i99', NULL, 99.0, 0, NULL)",
+        ];
+        let mut cookie_c = r1c["cookie"].clone();
+        let mut cookie_p = r1p["cookie"].clone();
+        for sql in mutations {
+            h_cached.db.exec(sql, &[]).unwrap();
+            h_plain.db.exec(sql, &[]).unwrap();
+            let rc = h_cached
+                .transaction(|db| {
+                    handle_query_pull_cached(
+                        db,
+                        &tables,
+                        4096,
+                        &json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": cookie_c }),
+                        "u1",
+                        &mut cache,
+                    )
+                })
+                .unwrap();
+            let rp = h_plain
+                .transaction(|db| {
+                    handle_query_pull(
+                        db,
+                        &tables,
+                        4096,
+                        &json!({ "clientID": "c1", "clientGroupID": "g1", "cookie": cookie_p }),
+                        "u1",
+                    )
+                })
+                .unwrap();
+            assert_eq!(rc, rp, "pull mismatch for {dir} after `{sql}`");
+            cookie_c = rc["cookie"].clone();
+            cookie_p = rp["cookie"].clone();
+        }
+    }
 }

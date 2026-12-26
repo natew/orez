@@ -17,7 +17,7 @@ use proptest::test_runner::{Config, FileFailurePersistence};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use sync_core::query::{handle_query_pull, init_query_schema};
+use sync_core::query::{BoundaryCache, handle_query_pull_cached, init_query_schema};
 use sync_core::{SqlValue, SyncDb, Tables, Transactor, init_schema};
 
 static TRACE_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -340,6 +340,7 @@ struct QueryHost {
     tables: Tables,
     cookie: Value,
     version: i64,
+    boundary_cache: BoundaryCache,
 }
 
 impl QueryHost {
@@ -384,6 +385,7 @@ impl QueryHost {
             tables,
             cookie: Value::Null,
             version: 0,
+            boundary_cache: BoundaryCache::new(),
         }
     }
 
@@ -400,9 +402,10 @@ impl QueryHost {
                 json!({ "version": self.version, "baseVersion": base_version, "patch": patch });
         }
         let tables = self.tables.clone();
+        let cache = &mut self.boundary_cache;
         let response = self
             .db
-            .transaction(|db| handle_query_pull(db, &tables, 4096, &body, "u1"))
+            .transaction(|db| handle_query_pull_cached(db, &tables, 4096, &body, "u1", cache))
             .unwrap();
         self.cookie = response["cookie"].clone();
         response
