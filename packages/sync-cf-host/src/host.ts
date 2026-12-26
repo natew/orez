@@ -2416,6 +2416,7 @@ export function createSyncDurableObject<
       this.#engineDb.resetStats()
       const started = performance.now()
       let transactionMs = 0
+      let pullSqlRowsRead: number | null = null
       let pullSqlRowsWritten: number | null = null
       let body: Record<string, unknown> | undefined
       try {
@@ -2450,6 +2451,7 @@ export function createSyncDurableObject<
           body = { ...body, _serverQueryTransformVersion: transformVersion }
           const clientID = typeof body.clientID === 'string' ? body.clientID : ''
           this.#pulling.add(clientID)
+          const rowsReadBefore = this.#sqlBilling.rowsRead
           const rowsWrittenBefore = this.#sqlBilling.rowsWritten
           try {
             const txStarted = performance.now()
@@ -2473,6 +2475,7 @@ export function createSyncDurableObject<
             engine_clear_boundary_cache(this.#bootID)
             throw error
           } finally {
+            pullSqlRowsRead = this.#sqlBilling.rowsRead - rowsReadBefore
             pullSqlRowsWritten = this.#sqlBilling.rowsWritten - rowsWrittenBefore
             this.#pulling.delete(clientID)
           }
@@ -2513,6 +2516,7 @@ export function createSyncDurableObject<
           rowDeletes: patch.filter((entry) => entry?.op === 'del').length,
           lmidAdvances: 0,
           transactionMs,
+          pullSqlRowsRead,
           pullSqlRowsWritten,
           totalMs: performance.now() - started,
           resetReason: null,
@@ -2544,6 +2548,7 @@ export function createSyncDurableObject<
           rowDeletes: 0,
           lmidAdvances: 0,
           transactionMs,
+          pullSqlRowsRead,
           pullSqlRowsWritten,
           totalMs: performance.now() - started,
           resetReason: status === 409 ? errorMessage(error) : null,
@@ -2724,6 +2729,8 @@ export function createSyncDurableObject<
           return errorResponse(error)
         }
       }
+      let pushRowsReadBefore: number | null = null
+      let pushRowsWrittenBefore: number | null = null
       try {
         const body = await requestObject(request)
         const beforeMutationFault = this.#takeFault('push_before_mutation')
@@ -2739,6 +2746,8 @@ export function createSyncDurableObject<
         // every change after this watermark is this push's, or a concurrent
         // commit's; targeting from it wakes a superset of the reached clients.
         const pushWatermark = this.#engineStateBestEffort()?.watermark ?? null
+        pushRowsReadBefore = this.#sqlBilling.rowsRead
+        pushRowsWrittenBefore = this.#sqlBilling.rowsWritten
         let result
         try {
           result = await this.#executor.push(body, claims)
@@ -2787,6 +2796,14 @@ export function createSyncDurableObject<
         if (afterCommitFault)
           throw this.#faultError(afterCommitFault, 'push_after_commit_before_response')
 
+        const pushSqlRowsRead =
+          pushRowsReadBefore === null
+            ? null
+            : this.#sqlBilling.rowsRead - pushRowsReadBefore
+        const pushSqlRowsWritten =
+          pushRowsWrittenBefore === null
+            ? null
+            : this.#sqlBilling.rowsWritten - pushRowsWrittenBefore
         const state = this.#engineStateBestEffort()
         this.#log({
           namespaceHash: namespace,
@@ -2803,6 +2820,8 @@ export function createSyncDurableObject<
           rowDeletes: 0,
           lmidAdvances,
           transactionMs,
+          pushSqlRowsRead,
+          pushSqlRowsWritten,
           totalMs: performance.now() - started,
           resetReason: null,
           wasmBoundaryCalls: this.#counters.wasmBoundaryCalls,
@@ -2816,6 +2835,14 @@ export function createSyncDurableObject<
       } catch (error) {
         const status = statusOf(error)
         if (status === 500) this.#counters.invariantFailures++
+        const pushSqlRowsRead =
+          pushRowsReadBefore === null
+            ? null
+            : this.#sqlBilling.rowsRead - pushRowsReadBefore
+        const pushSqlRowsWritten =
+          pushRowsWrittenBefore === null
+            ? null
+            : this.#sqlBilling.rowsWritten - pushRowsWrittenBefore
         const state = this.#engineStateBestEffort()
         this.#log({
           namespaceHash: namespace,
@@ -2832,6 +2859,8 @@ export function createSyncDurableObject<
           rowDeletes: 0,
           lmidAdvances,
           transactionMs,
+          pushSqlRowsRead,
+          pushSqlRowsWritten,
           totalMs: performance.now() - started,
           resetReason: null,
         })
