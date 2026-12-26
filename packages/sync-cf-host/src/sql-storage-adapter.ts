@@ -49,19 +49,88 @@ export type SqlStorageFailure = {
   params: SqlStorageFailureBinding[]
 }
 
-// Match transaction control only as the statement itself. CREATE TRIGGER uses
-// `... BEGIN ... END` for its body, which is valid DO SQL and not a transaction.
-const TX_SQL = /^\s*(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)(?=\s|;|$)/i
-const NUMBERED_PARAMETER = /\?[0-9]+/
+// Match transaction control only as a statement's leading keyword (CREATE TRIGGER
+// uses `... BEGIN ... END` inside its body, which is valid DO SQL), ignoring SQL
+// comments and quoted literals/identifiers.
+const TX_KEYWORDS = new Set(['BEGIN', 'COMMIT', 'ROLLBACK', 'SAVEPOINT', 'RELEASE'])
 const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER)
 const MIN_SAFE = BigInt(Number.MIN_SAFE_INTEGER)
 
 export function assertHostSql(sql: string): void {
-  if (TX_SQL.test(sql)) {
-    throw new TypeError('transaction SQL is host-owned and forbidden')
-  }
-  if (NUMBERED_PARAMETER.test(sql)) {
-    throw new TypeError('numbered parameters are forbidden; use positional ? bindings')
+  let atStatementStart = true
+  let i = 0
+  const len = sql.length
+  while (i < len) {
+    const ch = sql[i]!
+    if (ch <= ' ') {
+      i++
+      continue
+    }
+    if (ch === '-' && sql[i + 1] === '-') {
+      i += 2
+      while (i < len && sql[i] !== '\n') i++
+      continue
+    }
+    if (ch === '/' && sql[i + 1] === '*') {
+      i += 2
+      while (i < len && !(sql[i] === '*' && sql[i + 1] === '/')) i++
+      if (i < len) i += 2
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      atStatementStart = false
+      i++
+      while (i < len) {
+        if (sql[i] === ch) {
+          i++
+          if (sql[i] === ch) {
+            i++
+            continue
+          }
+          break
+        }
+        i++
+      }
+      continue
+    }
+    if (ch === '[') {
+      atStatementStart = false
+      i++
+      while (i < len && sql[i] !== ']') i++
+      if (i < len) i++
+      continue
+    }
+    if (ch === ';') {
+      atStatementStart = true
+      i++
+      continue
+    }
+    if (ch === '?' && i + 1 < len && sql[i + 1]! >= '0' && sql[i + 1]! <= '9') {
+      throw new TypeError('numbered parameters are forbidden; use positional ? bindings')
+    }
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_') {
+      const start = i
+      i++
+      while (
+        i < len &&
+        ((sql[i]! >= 'A' && sql[i]! <= 'Z') ||
+          (sql[i]! >= 'a' && sql[i]! <= 'z') ||
+          (sql[i]! >= '0' && sql[i]! <= '9') ||
+          sql[i] === '_')
+      ) {
+        i++
+      }
+      if (atStatementStart) {
+        const word = sql.slice(start, i).toUpperCase()
+        if (TX_KEYWORDS.has(word)) {
+          throw new TypeError('transaction SQL is host-owned and forbidden')
+        }
+        atStatementStart = false
+      }
+      continue
+    }
+    atStatementStart = false
+    i++
   }
 }
 

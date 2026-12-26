@@ -47,14 +47,10 @@ impl<'c> RusqliteDb<'c> {
         let Some(tables) = self.tables else {
             return run(self);
         };
-        let upper = sql.to_ascii_uppercase();
-        if !upper
-            .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-            .any(|word| matches!(word, "CREATE" | "ALTER" | "DROP" | "REINDEX"))
-        {
+        if !sql_starts_with_schema_ddl(sql) {
             return run(self);
         }
-        if upper.contains("_ZSYNC_NUMBER_") {
+        if sql.to_ascii_uppercase().contains("_ZSYNC_NUMBER_") {
             return Err(DbError("sync storage guards are host-owned".to_string()));
         }
         self.conn
@@ -83,6 +79,89 @@ impl<'c> RusqliteDb<'c> {
             }
         }
     }
+}
+
+fn sql_starts_with_schema_ddl(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut at_start = true;
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if b == b'\'' || b == b'"' || b == b'`' {
+            at_start = false;
+            i += 1;
+            while i < len {
+                if bytes[i] == b {
+                    i += 1;
+                    if i < len && bytes[i] == b {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'[' {
+            at_start = false;
+            i += 1;
+            while i < len && bytes[i] != b']' {
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b';' {
+            at_start = true;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if at_start {
+                let word = &sql[start..i];
+                if word.eq_ignore_ascii_case("CREATE")
+                    || word.eq_ignore_ascii_case("ALTER")
+                    || word.eq_ignore_ascii_case("DROP")
+                    || word.eq_ignore_ascii_case("REINDEX")
+                {
+                    return true;
+                }
+                at_start = false;
+            }
+            continue;
+        }
+        at_start = false;
+        i += 1;
+    }
+    false
 }
 
 fn to_value(v: &SqlValue) -> Value {

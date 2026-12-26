@@ -503,11 +503,11 @@ try {
   // each commit empties its pending rows.
   // the history-size comparison below forbids a ledger scan or snapshot.
   assert.deepEqual(cost, {
-    rowsRead: 409,
+    rowsRead: 382,
     rowsWritten: 62,
     sessions: 3,
     readSessions: 1,
-    statements: 107,
+    statements: 105,
     callbacks: 0,
   })
   // the retained ledger history must add no scan or snapshot cost.

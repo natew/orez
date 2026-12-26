@@ -533,4 +533,68 @@ describe('transactional DDL and snapshot rollback invariants', () => {
       { id: 1, body: 'before' },
     ])
   })
+
+  it('snapshots case-folded ALTER targets and FK dependents rewritten by RENAME', () => {
+    const { sql } = createSqliteStorage()
+    sql.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)')
+    sql.exec(
+      'CREATE TABLE orders (id INTEGER PRIMARY KEY, item_id INTEGER REFERENCES items(id))'
+    )
+    sql.exec(`INSERT INTO items VALUES (1, 'a')`)
+    sql.exec(`INSERT INTO orders VALUES (10, 1)`)
+
+    snapshotTxSchema(sql, TX, 'default', ['ITEMS'])
+    sql.exec('ALTER TABLE ITEMS ADD COLUMN count INTEGER')
+    snapshotTxSchema(sql, TX, 'default', ['ITEMS'])
+    sql.exec('ALTER TABLE ITEMS RENAME TO inventory')
+
+    rollbackPendingChanges(sql, TX)
+    rollbackTxJournal(sql, TX)
+    expect(sql.exec('SELECT id, name FROM items').toArray()).toEqual([
+      { id: 1, name: 'a' },
+    ])
+    expect(sql.exec('SELECT id, item_id FROM orders').toArray()).toEqual([
+      { id: 10, item_id: 1 },
+    ])
+  })
+
+  it('preserves transitive ON DELETE CASCADE and SET NULL children on DDL and snapshot rollback', () => {
+    const { sql } = createSqliteStorage()
+    sql.exec('PRAGMA foreign_keys = ON')
+    sql.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)')
+    sql.exec(
+      'CREATE TABLE orders (id INTEGER PRIMARY KEY, item_id INTEGER REFERENCES items(id) ON DELETE CASCADE)'
+    )
+    sql.exec(
+      'CREATE TABLE notes (id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL)'
+    )
+    sql.exec('CREATE TABLE audit (item_id INTEGER)')
+    sql.exec(
+      'CREATE TRIGGER record AFTER DELETE ON orders BEGIN INSERT INTO audit VALUES (old.item_id); END'
+    )
+    sql.exec(`INSERT INTO items VALUES (1, 'a')`)
+    sql.exec(`INSERT INTO orders VALUES (10, 1)`)
+    sql.exec(`INSERT INTO notes VALUES (100, 10)`)
+
+    snapshotTxSchema(sql, TX, 'default', ['items'])
+    sql.exec('ALTER TABLE items ADD COLUMN count INTEGER')
+
+    rollbackPendingChanges(sql, TX)
+    rollbackTxJournal(sql, TX)
+    expect(sql.exec('SELECT id, name FROM items').toArray()).toEqual([
+      { id: 1, name: 'a' },
+    ])
+    expect(sql.exec('SELECT id, item_id FROM orders').toArray()).toEqual([
+      { id: 10, item_id: 1 },
+    ])
+    expect(sql.exec('SELECT id, order_id FROM notes').toArray()).toEqual([
+      { id: 100, order_id: 10 },
+    ])
+    expect(sql.exec('SELECT item_id FROM audit').toArray()).toEqual([])
+    expect(
+      sql
+        .exec("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'record'")
+        .toArray()
+    ).toEqual([{ name: 'record' }])
+  })
 })

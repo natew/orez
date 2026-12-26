@@ -518,7 +518,9 @@ export function rollbackSnapshotOwnedTables(
     }
     const currentSql = new Map<string, string>()
     for (const row of sql
-      .exec("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL")
+      .exec(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL"
+      )
       .toArray()) {
       currentSql.set(String(row.name ?? ''), String(row.sql ?? ''))
     }
@@ -563,7 +565,7 @@ export function snapshotTxSchema(
       txID
     )
     .toArray()
-  let preTxTables: Set<string> | null = null
+  let preTxObjects: SchemaSnapshotObject[] | null = null
   if (exists.length === 0) {
     const objects = sql
       .exec(
@@ -579,9 +581,7 @@ export function snapshotTxSchema(
         sql: String(row.sql ?? ''),
       }))
       .filter((row) => row.name && !isInternalObject(row.name))
-    preTxTables = new Set(
-      objects.filter((row) => row.type === 'table').map((row) => row.name)
-    )
+    preTxObjects = objects
 
     // One JSON row per ~1MB of schema (see readSchemaSnapshot). The first
     // chunk exists even for an empty schema, so a kill between CREATE TABLE
@@ -619,26 +619,56 @@ export function snapshotTxSchema(
     (table) => table && !isInternalObject(table)
   )
   if (uniqueAffected.length === 0) return
-  if (!preTxTables) {
-    preTxTables = new Set(
-      readSchemaSnapshot(sql, txID)
-        .objects.filter((row) => row.type === 'table')
-        .map((row) => row.name)
-    )
+  const objects = preTxObjects ?? readSchemaSnapshot(sql, txID).objects
+  const preTxTables = new Map<string, SchemaSnapshotObject>()
+  for (const object of objects) {
+    if (object.type === 'table') preTxTables.set(sqliteNoCase(object.name), object)
   }
 
+  // Resolve case-folded DDL targets back to their original sqlite_master spelling
+  // and skip tables created inside this transaction (dropped by restoreSchemaSnapshot
+  // on rollback, e.g. 12-step rebuild temp tables that already hold row-undo images).
+  const toSnapshot = new Set<string>()
+  const affectedFolded = new Set<string>()
   for (const table of uniqueAffected) {
-    // tables created inside this transaction are dropped by restoreSchemaSnapshot
-    // on rollback and must not be snapshotted (e.g. 12-step rebuild temp tables
-    // that already hold row-undo images from INSERT INTO __new_T SELECT ...).
-    if (!preTxTables.has(table)) continue
-    const tableExists = sql
-      .exec(
-        "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
-        table
-      )
-      .toArray()
-    if (tableExists.length > 0) upgradeToTableSnapshot(sql, txID, table, owner)
+    const folded = sqliteNoCase(table)
+    const original = preTxTables.get(folded)
+    if (!original) continue
+    toSnapshot.add(original.name)
+    affectedFolded.add(folded)
+  }
+  if (toSnapshot.size === 0) return
+
+  // Transitive FK dependents of pre-tx affected tables: SQLite rewrites their
+  // REFERENCES clauses on ALTER TABLE RENAME TO, and restoreSchemaSnapshot's
+  // DROP TABLE fires ON DELETE CASCADE / SET NULL / SET DEFAULT under
+  // foreign_keys = ON even when forward DDL (e.g. ADD COLUMN) did not touch them.
+  const fkCandidates = [...preTxTables.values()].filter(
+    (object) => /\bREFERENCES\b/i.test(object.sql) && tableExists(sql, object.name)
+  )
+  const fkTargetsByTable = new Map<string, string[]>()
+  for (const object of fkCandidates) {
+    const fks = sql.exec(`PRAGMA foreign_key_list(${quoteIdent(object.name)})`).toArray()
+    fkTargetsByTable.set(
+      object.name,
+      fks.map((fk) => sqliteNoCase(String(fk.table ?? '')))
+    )
+  }
+  let grew = true
+  while (grew) {
+    grew = false
+    for (const [child, parents] of fkTargetsByTable) {
+      if (toSnapshot.has(child)) continue
+      if (parents.some((parent) => affectedFolded.has(parent))) {
+        toSnapshot.add(child)
+        affectedFolded.add(sqliteNoCase(child))
+        grew = true
+      }
+    }
+  }
+
+  for (const table of toSnapshot) {
+    if (tableExists(sql, table)) upgradeToTableSnapshot(sql, txID, table, owner)
   }
 }
 
@@ -758,7 +788,9 @@ function restoreSchemaSnapshot(
     return !before || before.sql !== object.sql || tablesToDrop.has(object.table)
   }
   // Views can depend on tables. Indexes and triggers disappear with their
-  // table, while changed standalone objects are explicitly removed.
+  // table, while changed standalone objects — plus triggers on any snapshotted
+  // table whose rows will be touched by CASCADE/SET NULL during DROP TABLE or
+  // restored from snapshot — are dropped up front and recreated after restore.
   for (const object of current.filter(
     (object) => object.type === 'view' && changedCurrentObject(object)
   )) {
@@ -768,7 +800,7 @@ function restoreSchemaSnapshot(
     (object) =>
       object.type === 'trigger' &&
       !tablesToDrop.has(object.table) &&
-      changedCurrentObject(object)
+      (changedCurrentObject(object) || snapshotByTable.has(object.table))
   )) {
     sql.exec(`DROP TRIGGER IF EXISTS ${quoteIdent(object.name)}`)
   }
@@ -795,7 +827,12 @@ function restoreSchemaSnapshot(
   for (const type of ['index', 'trigger', 'view']) {
     for (const row of original.filter((item) => item.type === type)) {
       const after = currentByKey.get(key(row))
-      if (!after || after.sql !== row.sql || changedOriginalTables.has(row.table)) {
+      if (
+        !after ||
+        after.sql !== row.sql ||
+        changedOriginalTables.has(row.table) ||
+        (type === 'trigger' && snapshotByTable.has(row.table))
+      ) {
         sql.exec(row.sql!)
       }
     }
@@ -1059,6 +1096,33 @@ export function upgradeToTableSnapshot(
     JSON.stringify({ version: 2, table, rowid: hidden, sequence }),
     seq
   )
+
+  // Rollback restores a full-table snapshot by running `DELETE FROM <table>`
+  // under foreign_keys = ON, which fires ON DELETE CASCADE / SET NULL / SET
+  // DEFAULT on referencing child tables. Snapshot those dependents transitively
+  // before any writes reach them so rollback restores them too.
+  const targetFolded = sqliteNoCase(table)
+  const referencing = sql
+    .exec(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL " +
+        "AND sql LIKE '%REFERENCES%' ORDER BY name"
+    )
+    .toArray()
+    .map((row) => String(row.name ?? ''))
+    .filter(
+      (name) => name && !isInternalObject(name) && sqliteNoCase(name) !== targetFolded
+    )
+  for (const child of referencing) {
+    const fks = sql.exec(`PRAGMA foreign_key_list(${quoteIdent(child)})`).toArray()
+    const cascadesOnDelete = fks.some((fk) => {
+      if (sqliteNoCase(String(fk.table ?? '')) !== targetFolded) return false
+      const action = String(fk.on_delete ?? '').toUpperCase()
+      return action === 'CASCADE' || action === 'SET NULL' || action === 'SET DEFAULT'
+    })
+    if (cascadesOnDelete) {
+      upgradeToTableSnapshot(sql, txID, child, owner)
+    }
+  }
 }
 
 const TRIGGER_WRITE =

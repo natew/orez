@@ -239,7 +239,11 @@ export function createSyncExecutor<S extends Schema>(
 ): SyncExecutor<S> {
   const { database, effects, mutators, schema } = options
   let ledgerInitialization: Promise<void> | undefined
-  const ensureLedger = () => (ledgerInitialization ??= initializeLedger(database))
+  const ensureLedger = () =>
+    (ledgerInitialization ??= initializeLedger(database).catch((error) => {
+      ledgerInitialization = undefined
+      throw error
+    }))
   const beginApplicationWrite = (applicationTx: ApplicationTransaction) =>
     beginWriteSetCapture(schema, applicationTx)
 
@@ -461,12 +465,12 @@ export function createSyncExecutor<S extends Schema>(
           [userID]
         )
         if (groups.length === 0) return 0
-        for (const { clientGroupID } of groups) {
-          await applicationTx.exec('DELETE FROM _zsync_clients WHERE clientGroupID = ?', [
-            clientGroupID,
-          ])
-        }
-        return groups.length
+        const ids = groups.map(({ clientGroupID }) => clientGroupID)
+        await applicationTx.exec(
+          'DELETE FROM _zsync_clients WHERE clientGroupID IN (SELECT DISTINCT clientGroupID FROM _zsync_clients WHERE userID = ?)',
+          [userID]
+        )
+        return ids.length
       })
     },
   }

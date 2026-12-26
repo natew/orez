@@ -1374,6 +1374,9 @@ export class ZeroDO extends DurableObject {
     options: NamespaceBackupSnapshotOptions
   ): Promise<NamespaceBackupSnapshot> {
     return this.withLocalApplicationSqlSession(false, () => {
+      // Sweep expired isolate snapshots before checking this DO's own active slot
+      // so an abandoned >10m snapshot does not block re-export on the same DO.
+      const activeIsolateBytes = activeIsolateBackupSnapshotBytes()
       // a second exporter must never replace tables an earlier exporter is reading.
       if (this.backupSnapshotID != null)
         throw new Error('namespace backup snapshot already active')
@@ -1384,7 +1387,7 @@ export class ZeroDO extends DurableObject {
         this.backupSnapshotIsolateMaxBytes ?? BACKUP_SNAPSHOT_ISOLATE_MAX_BYTES
       const effectiveMaxMemoryBytes = Math.min(
         maxMemoryBytes,
-        Math.max(0, maxIsolateBytes - activeIsolateBackupSnapshotBytes())
+        Math.max(0, maxIsolateBytes - activeIsolateBytes)
       )
       const maxMemoryRows =
         this.backupSnapshotMemoryMaxRows ?? BACKUP_SNAPSHOT_MEMORY_MAX_ROWS

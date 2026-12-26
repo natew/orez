@@ -80,7 +80,7 @@ pub(crate) fn prune_known(
     floor: i64,
     retain_changes: i64,
 ) -> Result<i64, EngineError> {
-    let cutoff = watermark - retain_changes;
+    let cutoff = watermark.saturating_sub(retain_changes.max(0));
     if cutoff <= floor {
         return Ok(floor);
     }
@@ -203,7 +203,7 @@ pub(crate) fn touch_client_group(
     // against the current floor left a window exactly `retain_changes` wide in
     // which a group that had just pulled was still collected by that same
     // pull's prune.
-    let floor_after = floor.max(watermark - retain_changes);
+    let floor_after = floor.max(watermark.saturating_sub(retain_changes.max(0)));
     db.exec(
         "INSERT INTO _zsync_client_group_seen (clientGroupID, watermark) VALUES (?, ?)
          ON CONFLICT (clientGroupID) DO UPDATE SET watermark = excluded.watermark

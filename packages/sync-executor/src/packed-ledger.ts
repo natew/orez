@@ -315,13 +315,15 @@ export async function initializePackedLedger(
   })
 }
 
+const textEncoder = new TextEncoder()
+
 export async function preparePackedLedger(tx: ApplicationTransaction): Promise<number> {
   let active = await readActiveSegment(tx)
   if (counter(active.captureMode, 'capture mode') !== 0 || active.pending !== '[]') {
     throw new MutationWriteSetError('packed ledger has uncommitted capture state')
   }
   parsePayload(active.payload)
-  if (new TextEncoder().encode(active.payload).byteLength >= ROTATE_AT_BYTES) {
+  if (textEncoder.encode(active.payload).byteLength >= ROTATE_AT_BYTES) {
     active = await rotatePackedLedger(tx, active)
   }
   return counter(active.endVersion, 'end version')
@@ -341,16 +343,7 @@ export async function setPackedCaptureMode(
   }
 }
 
-function parsePending(value: unknown): PackedLedgerKey[] {
-  if (typeof value !== 'string') {
-    throw new MutationWriteSetError('packed ledger pending keys are not text')
-  }
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(value)
-  } catch {
-    throw new MutationWriteSetError('packed ledger pending keys are invalid JSON')
-  }
+function parsePendingEntries(parsed: unknown): PackedLedgerKey[] {
   if (!Array.isArray(parsed)) {
     throw new MutationWriteSetError('packed ledger pending keys are not an array')
   }
@@ -381,6 +374,19 @@ function parsePending(value: unknown): PackedLedgerKey[] {
   })
 }
 
+function parsePending(value: unknown): PackedLedgerKey[] {
+  if (typeof value !== 'string') {
+    throw new MutationWriteSetError('packed ledger pending keys are not text')
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(value)
+  } catch {
+    throw new MutationWriteSetError('packed ledger pending keys are invalid JSON')
+  }
+  return parsePendingEntries(parsed)
+}
+
 export async function commitPackedLedger(
   tx: ApplicationTransaction,
   exactKeys: readonly PackedLedgerKey[],
@@ -402,7 +408,7 @@ export async function commitPackedLedger(
         if (counter(transaction.version, 'transaction version') <= rawCaptureStart) {
           continue
         }
-        for (const change of parsePending(JSON.stringify(transaction.changes))) {
+        for (const change of parsePendingEntries(transaction.changes)) {
           rawKeys.add(JSON.stringify([change.table, change.key]))
         }
       }
@@ -422,7 +428,7 @@ export async function commitPackedLedger(
     }
     return
   }
-  if (new TextEncoder().encode(active.payload).byteLength >= ROTATE_AT_BYTES) {
+  if (textEncoder.encode(active.payload).byteLength >= ROTATE_AT_BYTES) {
     if (active.pending !== '[]') {
       // changes now owns these keys. drain the old segment in this transaction
       // before rotating, so neither retained segments nor the new one replay them.
@@ -460,16 +466,12 @@ export async function commitPackedLedger(
   }
   payload.transactions.push({
     version: String(version),
-    changes: [...changes.values()]
-      .sort((left, right) =>
-        JSON.stringify([left.table, left.key]).localeCompare(
-          JSON.stringify([right.table, right.key])
-        )
-      )
-      .map(({ table, key }) => [table, key]),
+    changes: [...changes.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([, { table, key }]) => [table, key]),
   })
   const encoded = JSON.stringify(payload)
-  if (new TextEncoder().encode(encoded).byteLength > MAX_PAYLOAD_BYTES) {
+  if (textEncoder.encode(encoded).byteLength > MAX_PAYLOAD_BYTES) {
     throw new MutationWriteSetError('packed ledger transaction exceeds the 1 MiB limit')
   }
   const result = await tx.exec(
