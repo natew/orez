@@ -384,6 +384,8 @@ export class MemorySource implements Source {
       // not yet yielded add overlay will be yielded when the first row
       // not matching the constraint is reached.
       indexComparator,
+      // startAt is in connection sort order, not constraint-prefixed index order (upstream Zero 1.10.0)
+      connectionComparator,
       conn.filters?.predicate,
     );
 
@@ -725,6 +727,7 @@ export function* generateWithOverlay(
   overlay: Overlay | undefined,
   lastPushedEpoch: number,
   compare: Comparator,
+  startAtCompare: Comparator,
   filterPredicate?: (row: Row) => boolean | undefined,
   multiConstraints?: readonly MultiConstraint[] | undefined,
 ) {
@@ -736,7 +739,7 @@ export function* generateWithOverlay(
     startAt,
     constraint,
     overlayToApply,
-    compare,
+    startAtCompare,
     filterPredicate,
     multiConstraints,
   );
@@ -747,7 +750,7 @@ function computeOverlays(
   startAt: Row | undefined,
   constraint: Constraint | undefined,
   overlay: Overlay | undefined,
-  compare: Comparator,
+  startAtCompare: Comparator,
   filterPredicate?: (row: Row) => boolean | undefined,
   multiConstraints?: readonly MultiConstraint[] | undefined,
 ): Overlays {
@@ -777,7 +780,7 @@ function computeOverlays(
   }
 
   if (startAt) {
-    overlays = overlaysForStartAt(overlays, startAt, compare);
+    overlays = overlaysForStartAt(overlays, startAt, startAtCompare);
   }
 
   if (constraint) {

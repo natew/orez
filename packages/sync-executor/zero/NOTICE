@@ -8,4 +8,5 @@ Lime Sync includes the client and application request-handler source.
 Modified by Orez contributors. The Replicache close and database collector
 repairs are from natew/mono, maintained/zero-1.9.0
 (a84bae5a, maintained-zero/zero-1.9.0.patch). The active-client startup abort
-check comes from Orez's original patch to Zero 1.9.0.
+check comes from Orez's original patch to Zero 1.9.0. The MemorySource
+overlay startAt comparator fix is backported from @rocicorp/zero 1.10.0.

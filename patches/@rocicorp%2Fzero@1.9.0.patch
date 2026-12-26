@@ -10,3 +10,52 @@ index 11250a56a3bc24665762f28a11bdfe1e502747ff..368b492469cc8e7f3eab3c9e3ca95a8d
  		const { clientGroupID, clientID } = this;
  		const name = toLockName(clientGroupID, clientID);
  		const channel = new bc(toBroadcastChannelName(clientGroupID));
+diff --git a/out/zql/src/ivm/memory-source.js b/out/zql/src/ivm/memory-source.js
+--- a/out/zql/src/ivm/memory-source.js
++++ b/out/zql/src/ivm/memory-source.js
+@@ -163,7 +163,7 @@ var MemorySource = class MemorySource {
+ 			}
+ 			return;
+ 		}
+-		const withConstraint = generateWithConstraint(skipYields(generateWithStart(generateWithOverlay(startAt, pkConstraint ? once(rowsIterable) : rowsIterable, req.constraint, this.#overlay, conn.lastPushedEpoch, indexComparator, conn.filters?.predicate), req.start, connectionComparator)), req.constraint);
++		const withConstraint = generateWithConstraint(skipYields(generateWithStart(generateWithOverlay(startAt, pkConstraint ? once(rowsIterable) : rowsIterable, req.constraint, this.#overlay, conn.lastPushedEpoch, indexComparator, connectionComparator, conn.filters?.predicate), req.start, connectionComparator)), req.constraint);
+ 		yield* conn.filters ? generateWithFilter(withConstraint, conn.filters.predicate) : withConstraint;
+ 	}
+ 	*#fetchMulti(req, conn) {
+@@ -332,12 +332,12 @@ function* generateWithStart(rows, start, compare) {
+ * @param overlay - the overlay values to splice in
+ * @param compare - the comparator to use to find the position for the overlay
+ */
+-function* generateWithOverlay(startAt, rows, constraint, overlay, lastPushedEpoch, compare, filterPredicate, multiConstraints) {
++function* generateWithOverlay(startAt, rows, constraint, overlay, lastPushedEpoch, compare, startAtCompare, filterPredicate, multiConstraints) {
+ 	let overlayToApply = void 0;
+ 	if (overlay && lastPushedEpoch >= overlay.epoch) overlayToApply = overlay;
+-	yield* generateWithOverlayInner(rows, computeOverlays(startAt, constraint, overlayToApply, compare, filterPredicate, multiConstraints), compare);
++	yield* generateWithOverlayInner(rows, computeOverlays(startAt, constraint, overlayToApply, startAtCompare, filterPredicate, multiConstraints), compare);
+ }
+-function computeOverlays(startAt, constraint, overlay, compare, filterPredicate, multiConstraints) {
++function computeOverlays(startAt, constraint, overlay, startAtCompare, filterPredicate, multiConstraints) {
+ 	let overlays = {
+ 		add: void 0,
+ 		remove: void 0
+@@ -362,7 +362,7 @@ function computeOverlays(startAt, constraint, overlay, compare, filterPredicate,
+ 			};
+ 			break;
+ 	}
+-	if (startAt) overlays = overlaysForStartAt(overlays, startAt, compare);
++	if (startAt) overlays = overlaysForStartAt(overlays, startAt, startAtCompare);
+ 	if (constraint) overlays = overlaysForConstraint(overlays, constraint);
+ 	overlays = applyMultiConstraintsToOverlays(overlays, multiConstraints);
+ 	if (filterPredicate) overlays = overlaysForFilterPredicate(overlays, filterPredicate);
+diff --git a/out/zqlite/src/table-source.js b/out/zqlite/src/table-source.js
+--- a/out/zqlite/src/table-source.js
++++ b/out/zqlite/src/table-source.js
+@@ -146,7 +146,7 @@ var TableSource = class TableSource {
+ 			debug?.initQuery(this.#table, sqlAndBindings.text);
+ 			if (sort) {
+ 				const comparator = makeComparator(sort, req.reverse);
+-				yield* generateWithStart(generateWithYields(generateWithOverlay(req.start?.row, this.#mapFromSQLiteTypes(this.#columns, rowIterator, sqlAndBindings.text, debug), req.constraint, this.#overlay, connection.lastPushedEpoch, comparator, connection.filters?.predicate, req.multiConstraints), this.#shouldYield), req.start, comparator);
++				yield* generateWithStart(generateWithYields(generateWithOverlay(req.start?.row, this.#mapFromSQLiteTypes(this.#columns, rowIterator, sqlAndBindings.text, debug), req.constraint, this.#overlay, connection.lastPushedEpoch, comparator, comparator, connection.filters?.predicate, req.multiConstraints), this.#shouldYield), req.start, comparator);
+ 			} else yield* generateWithYields(generateWithOverlayUnordered(this.#mapFromSQLiteTypes(this.#columns, rowIterator, sqlAndBindings.text, debug), req.constraint, this.#overlay, connection.lastPushedEpoch, this.#primaryKey, connection.filters?.predicate, req.multiConstraints), this.#shouldYield);
+ 		} finally {
+ 			rowIterator.return?.();
