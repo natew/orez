@@ -737,7 +737,7 @@ async function reconcilePhantomLedger(tx, applied, { inspectOnly = false, schema
   const indexes = new Map()
   for (const row of schemaRows) {
     if (row.type === 'table') tables.add(row.name)
-    else indexes.set(row.name, row.sql)
+    else if (row.type === 'index') indexes.set(row.name, row.sql)
   }
   liveColumns ??= await readLiveColumns(tx)
   // only the last applied, applicable index operation owns its current DDL.
@@ -910,9 +910,10 @@ async function reconcilePhantomLedger(tx, applied, { inspectOnly = false, schema
 // writer path and re-reads its ledger after acquiring the exclusive turn.
 async function nativeSchemaIsCurrent(tx) {
   const schemaRows = await tx.query(
-    "SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT GLOB '_orez_bk_*'",
+    "SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'index', 'trigger') AND name NOT GLOB '_orez_bk_*'",
   )
   const tables = new Set(schemaRows.filter((row) => row.type === 'table').map((row) => row.name))
+  const triggers = new Set(schemaRows.filter((row) => row.type === 'trigger').map((row) => row.name))
   if (!tables.has(migrationTable) || !tables.has('_zero_schema_tables')) return false
   const applied = await readAppliedMigrationStatements(tx)
   if (pendingMigrationFilesFor(applied).length > 0) return false
@@ -942,6 +943,19 @@ async function nativeSchemaIsCurrent(tx) {
   if (registrations.length) {
     const cdcColumns = new Set((liveColumns.get('_orez_cdc_tables') || []).map((column) => column.name))
     if (!['physical_table', 'table_name', 'columns_json', 'publish', 'schema_version'].every((name) => cdcColumns.has(name))) return false
+    // verify the three CDC triggers against the sqlite_master snapshot already
+    // read above instead of re-scanning sqlite_master once per table in SQL.
+    const encoder = new TextEncoder()
+    for (const table of registrations) {
+      let hex = ''
+      for (const byte of encoder.encode(table.table)) hex += byte.toString(16).padStart(2, '0')
+      const stem = '_orez_cdc_' + hex
+      if (
+        !triggers.has(stem + '_insert') ||
+        !triggers.has(stem + '_update') ||
+        !triggers.has(stem + '_delete')
+      ) return false
+    }
     // probe only this schema's registrations in bounded packs. table_xinfo
     // includes generated capture columns.
     for (let offset = 0; offset < registrations.length; offset += 24) {
@@ -950,11 +964,7 @@ async function nativeSchemaIsCurrent(tx) {
         'WITH expected(physical_table, table_name, publish) AS (VALUES ' + pack.map(() => '(?, ?, ?)').join(', ') +
         ') SELECT e.physical_table FROM expected e LEFT JOIN _orez_cdc_tables c ON c.physical_table = e.physical_table' +
         ' WHERE c.table_name = e.table_name AND c.publish = e.publish AND c.schema_version = ${CDC_SCHEMA_VERSION}' +
-        ' AND c.columns_json = (SELECT json_group_array(name) FROM (SELECT name FROM pragma_table_xinfo(e.physical_table) ORDER BY cid))' +
-        " AND (SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN (" +
-        " '_orez_cdc_' || lower(hex(e.physical_table)) || '_insert'," +
-        " '_orez_cdc_' || lower(hex(e.physical_table)) || '_update'," +
-        " '_orez_cdc_' || lower(hex(e.physical_table)) || '_delete')) = 3",
+        ' AND c.columns_json = (SELECT json_group_array(name) FROM (SELECT name FROM pragma_table_xinfo(e.physical_table) ORDER BY cid))',
         pack.flatMap((table) => [table.table, table.publicTable, table.publish === false ? 0 : 1]),
       )
       if (rows.length !== pack.length) return false
