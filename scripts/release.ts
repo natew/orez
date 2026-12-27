@@ -657,47 +657,44 @@ const nativeLauncherPkg = JSON.parse(
 )
 let nativeReleaseVersion = process.env.OREZ_SYNC_NATIVE_VERSION
 if (canary && !rePublish && !packOnly && !dryRun && !nativeReleaseVersion) {
-  const latest = parseNpmMetadata(
-    execFileSync(
-      'npm',
-      [
-        'view',
-        'orez-sync-native@latest',
-        'version',
-        'orezSourceCommit',
-        'orezNativeSourceRevision',
-        '--json',
-        '--prefer-online',
-      ],
-      { encoding: 'utf8' }
-    )
-  )
-  if (latest.orezNativeSourceRevision !== syncNativeSourceRevision()) {
-    console.info(
-      'Skipping canary until the native release publishes this source. Local --into can build it immediately.'
-    )
+  const nativeMetadata = async (name: string, version: string) => {
+    const url = new URL(`${npmReleaseRegistry}/${name}/${version}`)
+    url.searchParams.set('release-check', String(Date.now()))
+    const response = await fetch(url, { headers: { 'Cache-Control': 'no-cache' } })
+    if (response.status === 404) return
+    if (!response.ok) throw new Error(`${name}@${version}: HTTP ${response.status}`)
+    return parseNpmMetadata(await response.text())
+  }
+  // only the initial push can defer to the native workflow.
+  function defer(reason: string): never {
+    if (process.env.GITHUB_EVENT_NAME === 'workflow_run') throw new Error(reason)
+    console.info(`Skipping canary until the native release completes: ${reason}`)
     process.exit(0)
+  }
+  const latest = await nativeMetadata(nativeLauncherPkg.name, 'latest')
+  const version = latest?.version
+  if (
+    !version ||
+    !latest?.orezSourceCommit ||
+    latest.orezNativeSourceRevision !== syncNativeSourceRevision()
+  ) {
+    defer('native launcher does not match this source')
   }
   const platforms = await Promise.all(
     SYNC_NATIVE_PLATFORMS.map(async ({ npmPackage }) => {
-      const response = await fetch(
-        `https://registry.npmjs.org/${encodeURIComponent(npmPackage)}/${latest.version}`
-      )
-      if (!response.ok) return false
-      const metadata = (await response.json()) as typeof latest
-      return (
-        metadata.orezSourceCommit === latest.orezSourceCommit &&
-        metadata.orezNativeSourceRevision === latest.orezNativeSourceRevision
-      )
+      const metadata = await nativeMetadata(npmPackage, version)
+      if (
+        metadata?.version !== version ||
+        metadata.orezSourceCommit !== latest.orezSourceCommit ||
+        metadata.orezNativeSourceRevision !== latest.orezNativeSourceRevision
+      ) {
+        return npmPackage
+      }
     })
   )
-  if (platforms.some((complete) => !complete)) {
-    console.info(
-      'Skipping canary until every native platform package is published from the same source.'
-    )
-    process.exit(0)
-  }
-  nativeReleaseVersion = latest.version
+  const missing = platforms.filter(Boolean)
+  if (missing.length) defer(`incomplete native ${version}: ${missing.join(', ')}`)
+  nativeReleaseVersion = version
 }
 if (!nativeReleaseVersion && nativeContractCheckMode === 'select-and-verify') {
   const nativePlatform = currentSyncNativePlatform()
