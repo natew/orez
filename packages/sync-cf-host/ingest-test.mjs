@@ -153,15 +153,12 @@ try {
       restoreStatusBefore.requestsSinceBoot.sqlStatements,
     callbacks: restoreNotificationStatus.attempts,
   }
-  // the restore's outcome and round trips are exact. its sql cost sits under
-  // ceilings about a sixth above the measured 3,385 rows read, 138 statements
-  // and 30 rows written, so a new scan or a write per row fails while one cheap
-  // bookkeeping read does not.
+  // allow about a sixth above workerd's 2,270 reads, 115 statements and 24 writes.
   const { rowsRead, rowsWritten, statements, ...restoreOutcome } = restoreCost
-  assert.deepEqual(restoreOutcome, { totalChanges: 21, sessions: 6, callbacks: 0 })
-  assert.ok(rowsRead <= 3_900, `restore read ${rowsRead} rows, over 3,900`)
-  assert.ok(statements <= 160, `restore ran ${statements} statements, over 160`)
-  assert.ok(rowsWritten <= 36, `restore wrote ${rowsWritten} rows, over 36`)
+  assert.deepEqual(restoreOutcome, { totalChanges: 15, sessions: 6, callbacks: 0 })
+  assert.ok(rowsRead <= 2_650, `restore read ${rowsRead} rows, over 2,650`)
+  assert.ok(statements <= 135, `restore ran ${statements} statements, over 135`)
+  assert.ok(rowsWritten <= 28, `restore wrote ${rowsWritten} rows, over 28`)
   assert.deepEqual(
     await fetch(`${base}/restore-observation/${restoreNamespace}`).then((response) =>
       response.json()
