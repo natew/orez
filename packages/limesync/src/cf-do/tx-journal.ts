@@ -33,6 +33,7 @@ import {
   journalValueSqlBinding,
   PENDING_CHANGES_TABLE,
   restoreTriggers,
+  sqliteNoCase,
   suspendTriggers,
   tableExists,
   tableIdentity,
@@ -1130,11 +1131,6 @@ function triggerWriteTargets(sql: string | null): string[] | null {
     targets.push(target.replaceAll('""', '"').replaceAll('``', '`'))
   }
   return targets
-}
-
-// sqlite's built-in identifier comparison folds ASCII case only.
-function sqliteNoCase(identifier: string): string {
-  return identifier.replace(/[A-Z]/g, (character) => character.toLowerCase())
 }
 
 /** The operation a tracked statement performs on its own table. */

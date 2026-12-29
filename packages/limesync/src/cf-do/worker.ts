@@ -30,6 +30,7 @@ import {
   pendingWireImage,
   schemaChangePlan,
   schemaChangeTargets,
+  mainTableNames,
   tableExists,
   rowMutationTargets,
   type CapturedRowChange,
@@ -1158,19 +1159,11 @@ export class ZeroDO extends DurableObject {
     this.watermarks = new DurableWatermarkState(this.sql)
     ctx.blockConcurrencyWhile(async () => {
       let recoveringTransactionId: string | null = null
-      // one sqlite_master scan per cold wake covers both tx-journal recovery
-      // and orphaned backup snapshot tables; scanning once per table name
-      // billed ~2k reads on every idle object wake.
       let txTables: string[] = []
       let bkTables: string[] = []
       let recoveredCount = 0
       try {
-        const transientTables = this.sql
-          .exec(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND (name GLOB '_orez_tx_*' OR name GLOB '_orez_bk_*')"
-          )
-          .toArray()
-          .map((row) => String(row.name))
+        const transientTables = mainTableNames(this.sql)
         txTables = transientTables.filter((name) => name.startsWith('_orez_tx_'))
         bkTables = transientTables.filter((name) => name.startsWith('_orez_bk_'))
         if (txTables.length > 0) {
@@ -1319,12 +1312,7 @@ export class ZeroDO extends DurableObject {
       this.atomicallySync(() => {
         const names =
           preScanned ??
-          this.sql
-            .exec(
-              "SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB '_orez_bk_*'"
-            )
-            .toArray()
-            .map((row) => String(row.name))
+          mainTableNames(this.sql).filter((name) => name.startsWith('_orez_bk_'))
         for (const name of names) {
           if (id !== undefined && !name.startsWith(`_orez_bk_${id}_`)) continue
           this.sql.exec(`DROP TABLE "${name.replaceAll('"', '""')}"`).toArray()
@@ -4616,20 +4604,55 @@ export class ZeroDO extends DurableObject {
     if (changes.length === 0) return
     this.watermarks.ensureTables()
     const first = this.watermarks.next()
-    for (const [index, { tableName, op, rowData, oldData }] of changes.entries()) {
-      this.sql.exec(
-        'INSERT INTO _zero_changes (watermark, table_name, op, row_data, old_data) VALUES (?, ?, ?, ?, ?)',
-        first + index,
+    this.insertChangeRows(
+      changes,
+      ({ tableName, op, rowData, oldData }) => [
         tableName,
         op,
         rowData ? JSON.stringify(rowData) : null,
-        oldData ? JSON.stringify(oldData) : null
-      )
-    }
-    this.watermarks.mark(first + changes.length - 1)
+        oldData ? JSON.stringify(oldData) : null,
+      ],
+      first
+    )
     if (this.changeLogRetention) {
       this.pruneChanges(this.changeLogRetention)
     }
+  }
+
+  // sqlite_sequence is billed once per INSERT, including explicit watermarks.
+  // twenty rows fit workerd's 100 bindings. preserve the allocation path for
+  // each caller: direct publishes have a reserved range, commits use sqlite.
+  private insertChangeRows<T>(
+    rows: readonly T[],
+    values: (row: T) => [unknown, unknown, string | null, string | null],
+    first?: number
+  ): number {
+    let watermark = 0
+    let count = 0
+    for (let offset = 0; offset < rows.length; offset += 20) {
+      const pack = rows.slice(offset, offset + 20)
+      const cursor = this.sql.exec(
+        'INSERT INTO _zero_changes (watermark, table_name, op, row_data, old_data) VALUES ' +
+          pack.map(() => '(?, ?, ?, ?, ?)').join(', ') +
+          (first === undefined ? ' RETURNING watermark' : ''),
+        ...pack.flatMap((row, index) => [
+          first === undefined ? null : first + offset + index,
+          ...values(row),
+        ])
+      )
+      if (first === undefined) {
+        for (const row of cursor.toArray()) {
+          watermark = Math.max(watermark, Number(row.watermark))
+          count++
+        }
+      }
+    }
+    if (first !== undefined) {
+      count = rows.length
+      watermark = first + count - 1
+    }
+    if (watermark > 0) this.watermarks.mark(watermark)
+    return count
   }
 
   private ensurePendingTrackedChangesTable() {
@@ -4654,27 +4677,16 @@ export class ZeroDO extends DurableObject {
         transactionID
       )
       .toArray()
-      .flatMap((row) =>
-        this.sql
-          .exec(
-            'INSERT INTO _zero_changes (table_name, op, row_data, old_data) VALUES (?, ?, ?, ?) RETURNING watermark',
-            row.table_name,
-            row.op,
-            pendingWireImage(row.row_data, row.row_journal),
-            pendingWireImage(row.old_data, row.old_journal)
-          )
-          .toArray()
-      )
-    let watermark = 0
-    for (const row of rows) watermark = Math.max(watermark, Number(row.watermark ?? 0))
-    if (watermark > 0) {
-      this.watermarks.mark(watermark)
-    }
+    const published = this.insertChangeRows(rows, (row) => [
+      row.table_name,
+      row.op,
+      pendingWireImage(row.row_data, row.row_journal),
+      pendingWireImage(row.old_data, row.old_journal),
+    ])
     this.deletePendingTrackedChanges(transactionID)
-    if (rows.length > 0 && this.changeLogRetention) {
+    if (published > 0 && this.changeLogRetention)
       this.pruneChanges(this.changeLogRetention)
-    }
-    return rows.length
+    return published
   }
 
   private deletePendingTrackedChanges(transactionID: string): number {

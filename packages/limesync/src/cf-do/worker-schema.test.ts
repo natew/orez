@@ -41,142 +41,6 @@ class FakeSql {
   }
 }
 
-class FakeChangeSql {
-  changeState = 0
-  pendingSeq = 0
-  pending: Array<{
-    id: number
-    transaction_id: string
-    table_name: string
-    op: string
-    row_data: string | null
-    old_data: string | null
-    created_at: number
-  }> = []
-  changes: Array<{
-    watermark: number
-    table_name: string
-    op: string
-    row_data: string | null
-    old_data: string | null
-  }> = []
-
-  exec(sql: string, ...params: unknown[]) {
-    if (sql.startsWith('CREATE TABLE IF NOT EXISTS _zero_changes')) {
-      return new FakeResult()
-    }
-    if (sql.startsWith('CREATE TABLE IF NOT EXISTS "_zero_change_state"')) {
-      return new FakeResult()
-    }
-    if (sql.startsWith('CREATE TABLE IF NOT EXISTS _zero_pending_changes')) {
-      return new FakeResult()
-    }
-    if (sql.startsWith('PRAGMA table_info(_zero_pending_changes)')) {
-      return new FakeResult([
-        { name: 'physical_table_name' },
-        { name: 'publish' },
-        { name: 'row_journal' },
-        { name: 'old_journal' },
-        { name: 'new_rowid' },
-        { name: 'old_rowid' },
-        { name: 'undoable' },
-      ])
-    }
-    if (sql.startsWith('INSERT OR IGNORE INTO "_zero_change_state"')) {
-      return new FakeResult()
-    }
-    if (sql.startsWith('UPDATE "_zero_change_state" SET last_value = ?')) {
-      this.changeState = Number(params[0])
-      return new FakeResult()
-    }
-    if (sql.startsWith('SELECT last_value FROM "_zero_change_state"')) {
-      return new FakeResult([{ last_value: this.changeState }])
-    }
-    if (
-      sql.startsWith('SELECT COALESCE(MAX(watermark), 0) AS watermark FROM _zero_changes')
-    ) {
-      return new FakeResult([
-        {
-          watermark: Math.max(0, ...this.changes.map((change) => change.watermark)),
-        },
-      ])
-    }
-    if (sql.includes('sqlite_master') && sql.includes('%zero_watermark%')) {
-      return new FakeResult()
-    }
-    if (sql.startsWith('INSERT INTO _zero_pending_changes')) {
-      const [transaction_id, , table_name, , op, row_data, old_data] = params
-      this.pending.push({
-        id: ++this.pendingSeq,
-        transaction_id: String(transaction_id),
-        table_name: String(table_name),
-        op: String(op),
-        row_data: row_data === null ? null : String(row_data),
-        old_data: old_data === null ? null : String(old_data),
-      })
-      return new FakeResult()
-    }
-    if (sql.startsWith('SELECT table_name, op, row_data, old_data, row_journal')) {
-      const transactionID = String(params[0])
-      return new FakeResult(
-        this.pending
-          .filter((change) => change.transaction_id === transactionID)
-          .sort((a, b) => a.id - b.id)
-          .map((change) => ({ ...change, row_journal: null, old_journal: null }))
-      )
-    }
-    if (sql.startsWith('INSERT INTO _zero_changes (table_name, op')) {
-      const [table_name, op, row_data, old_data] = params
-      const watermark = Math.max(0, ...this.changes.map((row) => row.watermark)) + 1
-      this.changes.push({
-        watermark,
-        table_name: String(table_name),
-        op: String(op),
-        row_data: row_data === null ? null : String(row_data),
-        old_data: old_data === null ? null : String(old_data),
-        created_at: 1_700_000_000,
-      })
-      return new FakeResult([{ watermark }])
-    }
-    if (sql.startsWith('DELETE FROM _zero_pending_changes')) {
-      const transactionID = String(params[0])
-      const deleted = this.pending.filter(
-        (change) => change.transaction_id === transactionID
-      )
-      this.pending = this.pending.filter(
-        (change) => change.transaction_id !== transactionID
-      )
-      return new FakeResult(deleted.map(() => ({ deleted: 1 })))
-    }
-    if (sql.startsWith('INSERT INTO _zero_changes')) {
-      const [watermark, table_name, op, row_data, old_data] = params
-      this.changes.push({
-        watermark: Number(watermark),
-        table_name: String(table_name),
-        op: String(op),
-        row_data: row_data === null ? null : String(row_data),
-        old_data: old_data === null ? null : String(old_data),
-        created_at: 1_700_000_000,
-      })
-      return new FakeResult()
-    }
-    if (
-      sql.startsWith(
-        'SELECT watermark, table_name, op, row_data, old_data, created_at FROM _zero_changes'
-      )
-    ) {
-      const watermark = Number(params[0])
-      return new FakeResult(
-        this.changes
-          .filter((change) => change.watermark > watermark)
-          .sort((a, b) => a.watermark - b.watermark)
-      )
-    }
-
-    throw new Error(`unexpected fake change sql: ${sql}`)
-  }
-}
-
 describe('ZeroDO schema table maintenance', () => {
   it('preserves selected null columns omitted by SqlStorage rows', async () => {
     const { ZeroDO } = await import('./worker.js')
@@ -244,7 +108,7 @@ describe('ZeroDO schema table maintenance', () => {
   it('keeps transaction-tracked changes hidden until commit', async () => {
     const { ZeroDO } = await import('./worker.js')
     const { DurableWatermarkState } = await import('./watermark.js')
-    const sql = new FakeChangeSql()
+    const sql = new FakeSql()
     const zero = Object.create(ZeroDO.prototype) as any
     zero.sql = sql
     zero.watermarks = new DurableWatermarkState(sql)
@@ -286,7 +150,7 @@ describe('ZeroDO schema table maintenance', () => {
   it('drops transaction-tracked changes on rollback', async () => {
     const { ZeroDO } = await import('./worker.js')
     const { DurableWatermarkState } = await import('./watermark.js')
-    const sql = new FakeChangeSql()
+    const sql = new FakeSql()
     const zero = Object.create(ZeroDO.prototype) as any
     zero.sql = sql
     zero.watermarks = new DurableWatermarkState(sql)
@@ -305,9 +169,11 @@ describe('ZeroDO schema table maintenance', () => {
 
     expect(zero.deletePendingTrackedChanges('tx-a')).toBe(1)
     expect(zero.commitPendingTrackedChanges('tx-a')).toBe(0)
-    expect(sql.pending).toEqual([])
-    expect(sql.changeState).toBe(0)
-    expect(sql.changes).toEqual([])
+    expect(sql.exec('SELECT * FROM _zero_pending_changes').toArray()).toEqual([])
+    expect(sql.exec('SELECT last_value FROM _zero_change_state').one()?.last_value).toBe(
+      0
+    )
+    expect(sql.exec('SELECT * FROM _zero_changes').toArray()).toEqual([])
     expect(zero.watermarks.current()).toBe(0)
     expect(zero.readChangesSince(0)).toEqual([])
   })
@@ -315,7 +181,7 @@ describe('ZeroDO schema table maintenance', () => {
   it('promotes pending changes in insertion order with consecutive watermarks', async () => {
     const { ZeroDO } = await import('./worker.js')
     const { DurableWatermarkState } = await import('./watermark.js')
-    const sql = new FakeChangeSql()
+    const sql = new FakeSql()
     const zero = Object.create(ZeroDO.prototype) as any
     zero.sql = sql
     zero.watermarks = new DurableWatermarkState(sql)
@@ -324,7 +190,8 @@ describe('ZeroDO schema table maintenance', () => {
       pendingRowsDeleted() {},
     }
 
-    for (const id of ['first', 'second', 'third']) {
+    const ids = Array.from({ length: 45 }, (_, index) => 'item-' + index)
+    for (const id of ids) {
       zero.appendTrackedChange({
         tableName: 'item',
         op: 'INSERT',
@@ -334,18 +201,16 @@ describe('ZeroDO schema table maintenance', () => {
       })
     }
 
-    expect(zero.commitPendingTrackedChanges('tx-ordered')).toBe(3)
+    expect(zero.commitPendingTrackedChanges('tx-ordered')).toBe(ids.length)
     expect(
       zero.readChangesSince(0).map((change: any) => ({
         watermark: change.watermark,
         id: change.rowData.id,
       }))
-    ).toEqual([
-      { watermark: 1, id: 'first' },
-      { watermark: 2, id: 'second' },
-      { watermark: 3, id: 'third' },
-    ])
-    expect(sql.changeState).toBe(3)
-    expect(sql.pending).toEqual([])
+    ).toEqual(ids.map((id, index) => ({ watermark: index + 1, id })))
+    expect(sql.exec('SELECT last_value FROM _zero_change_state').one()?.last_value).toBe(
+      ids.length
+    )
+    expect(sql.exec('SELECT * FROM _zero_pending_changes').toArray()).toEqual([])
   })
 })

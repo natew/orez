@@ -1,3 +1,5 @@
+import { mainTableNames, sqliteNoCase } from './cdc.js'
+
 export interface DurableSqlResult {
   one(): Record<string, unknown> | undefined
   toArray(): Array<Record<string, unknown>>
@@ -84,10 +86,11 @@ export class DurableWatermarkState {
       .exec('SELECT COALESCE(MAX(watermark), 0) AS watermark FROM _zero_changes')
       .one() as { watermark?: unknown } | undefined
     const tableWatermark = finitePositiveNumber(row?.watermark)
-    const sequenceWatermark = this.watermarkSequenceValue()
+    const sequences = this.watermarkSequenceTables()
+    const sequenceWatermark = this.watermarkSequenceValue(sequences)
     const watermark = Math.max(state, tableWatermark, sequenceWatermark)
     if (watermark > state) this.setWatermarkState(watermark)
-    if (watermark > sequenceWatermark) this.updateWatermarkSequences(watermark)
+    if (watermark > sequenceWatermark) this.updateWatermarkSequences(watermark, sequences)
     return watermark
   }
 
@@ -108,9 +111,9 @@ export class DurableWatermarkState {
     this.sql.exec(`UPDATE ${table} SET last_value = ? WHERE id = 1`, watermark)
   }
 
-  private watermarkSequenceValue(): number {
+  private watermarkSequenceValue(sequences: string[]): number {
     let watermark = 0
-    for (const name of this.watermarkSequenceTables()) {
+    for (const name of sequences) {
       try {
         const row = this.sql
           .exec(`SELECT last_value, is_called FROM ${quoteIdent(name)} WHERE dummy = 1`)
@@ -125,17 +128,21 @@ export class DurableWatermarkState {
   }
 
   private watermarkSequenceTables(): string[] {
-    return this.sql
-      .exec(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%zero_watermark%' AND name NOT GLOB '_orez_bk_*'"
-      )
-      .toArray()
-      .map((row) => String(row.name || ''))
-      .filter((name) => name && !name.startsWith('_orez_tx_'))
+    // preserve the single-character wildcard in LIKE '%zero_watermark%'.
+    return mainTableNames(this.sql).filter(
+      (name) =>
+        /zero/i.test(name) &&
+        /zero.watermark/su.test(sqliteNoCase(name)) &&
+        !name.startsWith('_orez_bk_') &&
+        !name.startsWith('_orez_tx_')
+    )
   }
 
-  private updateWatermarkSequences(watermark: number): void {
-    for (const name of this.watermarkSequenceTables()) {
+  private updateWatermarkSequences(
+    watermark: number,
+    sequences = this.watermarkSequenceTables()
+  ): void {
+    for (const name of sequences) {
       const table = quoteIdent(name)
       try {
         this.sql.exec(

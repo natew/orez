@@ -287,6 +287,20 @@ export function parseJournalRecord(value: unknown): JournalRecord | null {
 
 // ── schema introspection ──────────────────────────────────────────────────
 
+// sqlite's built-in identifier comparison folds ASCII case only.
+export function sqliteNoCase(identifier: string): string {
+  return identifier.replace(/[A-Z]/g, (character) => character.toLowerCase())
+}
+
+// table_list reads the schema cache without charging every index and trigger.
+export function mainTableNames(sql: DurableSqlStorage): string[] {
+  return sql
+    .exec('PRAGMA table_list')
+    .toArray()
+    .filter((row) => row.schema === 'main' && row.type !== 'view')
+    .map((row) => String(row.name))
+}
+
 // sqlite_master has no name index. table_list consults the live schema and
 // matches case-insensitively, so retain the exact physical name check here.
 export function tableExists(sql: DurableSqlStorage, name: string): boolean {

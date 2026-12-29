@@ -550,7 +550,7 @@ describe('billable write amplification on a synced namespace', () => {
     expect(ns.zero.writeBudget.status().logicalRows).toBe(1)
   })
 
-  it('scans sqlite_master at most once on cold boot and never on schema ready or tx commit', async () => {
+  it('avoids sqlite_master scans on cold boot, schema ready, watermark reads and tx commit', async () => {
     const { createOrezDataWorker } = await import('./lite-data-worker.js')
     const nativeDb = new BetterSqlite3(':memory:')
     nativeDb.exec(
@@ -641,13 +641,14 @@ describe('billable write amplification on a synced namespace', () => {
     const zero = new runtime.ZeroDO(ctx as any, {} as any)
     await bootPromise
     await zero.applicationSqlQuery('SELECT id FROM item')
-    expect(masterScans).toHaveLength(1)
+    expect(masterScans).toHaveLength(0)
 
     // warm the one-shot first-write maintenance, then verify steady-state
     // journaled transactions never scan sqlite_master on begin or commit
     beginTxJournal(sql as any, 'tx-cold-warm', 'application')
     commitTxJournal(sql as any, 'tx-cold-warm')
     masterScans.length = 0
+    new DurableWatermarkState(sql as any).current()
     beginTxJournal(sql as any, 'tx-cold', 'application')
     commitTxJournal(sql as any, 'tx-cold')
     expect(masterScans).toHaveLength(0)

@@ -552,7 +552,7 @@ new_sqlite_classes = ["ZeroDO"]
       const billingDelta =
         after.sqlBillingSinceBoot.rowsWritten - before.sqlBillingSinceBoot.rowsWritten
       let writes = []
-      for (let attempt = 0; attempt < 50; attempt++) {
+      for (let attempt = 0; sampleRate > 0 && attempt < 50; attempt++) {
         const events = parseTransactionSamples(logText).slice(eventsBefore)
         writes = events.filter((row) => row.name === 'application_sql_write')
         if (
@@ -646,6 +646,11 @@ function assertEnabledReceipts(receipts, pass) {
       )
       assert.ok(child, 'fk-cascade missing child DELETE')
       assert.ok(child.logicalRows >= 1)
+    }
+    if (receipt.name === 'multi-statement') {
+      // insert, audit trigger and update share a single sqlite_sequence write.
+      assert.equal(receipt.event.rustVisibleRows, 3)
+      assert.equal(receipt.event.breakdown.zeroChanges, 4)
     }
     if (receipt.name === 'trigger-side') {
       const audit = receipt.event.breakdown.application.find(
