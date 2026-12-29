@@ -4050,21 +4050,35 @@ export class ZeroDO extends DurableObject {
     this.cdc.reload()
   }
 
-  // sync (storage.transaction-safe) column presence check for the /batch
-  // skipIfColumnExists/skipIfColumnMissing conditions. a missing table reads
-  // as "no columns", which makes ADD COLUMN skips behave like pg's
-  // IF NOT EXISTS on a table the same batch is about to create.
-  private tableHasColumn(table: string, column: string): boolean {
+  // sync (storage.transaction-safe) column lookup for /batch guards. a missing
+  // table reads as absent, while a case-only column spelling mismatch throws so
+  // the batch aborts instead of silently skipping a guarded copy before a delete.
+  private guardedColumn(
+    table: string,
+    column: string
+  ): { name: string; type: unknown } | null {
+    let row: Record<string, unknown> | undefined
     try {
       const cursor = this.sql.exec(
-        'SELECT 1 FROM pragma_table_info(?) WHERE name = ? LIMIT 1',
+        'SELECT name, type FROM pragma_table_info(?) WHERE name = ? COLLATE NOCASE LIMIT 1',
         table,
         column
       )
-      return this.cursorRows(cursor).length > 0
+      row = this.cursorRows(cursor)[0]
     } catch {
-      return false
+      return null
     }
+    if (!row || typeof row.name !== 'string') return null
+    if (row.name !== column) {
+      throw new Error(
+        `migration guard for ${table}.${column} must use ${table}.${row.name}`
+      )
+    }
+    return { name: row.name, type: row.type }
+  }
+
+  private tableHasColumn(table: string, column: string): boolean {
+    return this.guardedColumn(table, column) !== null
   }
 
   private columnTypeGuardMatches(condition: {
@@ -4073,21 +4087,11 @@ export class ZeroDO extends DurableObject {
     affinity?: string
     declaredType?: string
   }): boolean {
-    let actualType: unknown
-    try {
-      const cursor = this.sql.exec(
-        'SELECT type FROM pragma_table_info(?) WHERE name = ? LIMIT 1',
-        condition.table,
-        condition.column
-      )
-      actualType = this.cursorRows(cursor)[0]?.type
-    } catch {
-      return false
-    }
-    if (actualType === undefined) return false
+    const matched = this.guardedColumn(condition.table, condition.column)
+    if (!matched || matched.type === undefined) return false
     if (typeof condition.declaredType === 'string') {
       return (
-        normalizeDeclaredSqlType(actualType) ===
+        normalizeDeclaredSqlType(matched.type) ===
         normalizeDeclaredSqlType(condition.declaredType)
       )
     }
@@ -4098,7 +4102,7 @@ export class ZeroDO extends DurableObject {
       condition.affinity === 'real' ||
       condition.affinity === 'text'
     ) {
-      return declaredSqlTypeAffinity(actualType) === condition.affinity
+      return declaredSqlTypeAffinity(matched.type) === condition.affinity
     }
     throw new TypeError('migrateIfColumnType requires declaredType or a SQLite affinity')
   }

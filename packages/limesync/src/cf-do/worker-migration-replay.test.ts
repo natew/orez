@@ -1070,4 +1070,63 @@ describe('stale namespace migration replay cost', () => {
       ).toHaveLength(0)
     }
   )
+
+  it.each([
+    ['skipIfColumnMissing', { skipIfColumnMissing: { table: 'user', column: 'ID' } }],
+    ['skipIfColumnExists', { skipIfColumnExists: { table: 'user', column: 'ID' } }],
+    [
+      'migrateIfColumnType',
+      {
+        migrateIfColumnType: {
+          table: 'user',
+          column: 'ID',
+          declaredType: 'text',
+        },
+      },
+    ],
+  ])(
+    'rejects a case-only column guard mismatch (%s) without deleting rows or writing a ledger entry',
+    async (label, guard) => {
+      const core = await createWorkerCore()
+      core.sql.exec('CREATE TABLE user (id TEXT PRIMARY KEY, name TEXT)')
+      core.sql.exec("INSERT INTO user VALUES ('u1', 'Ada'), ('u2', 'Grace')")
+      core.sql.exec('CREATE TABLE user_copy (id TEXT PRIMARY KEY, name TEXT)')
+      core.sql.exec(TX_MANIFEST_DDL)
+      core.sql.exec(
+        'CREATE TABLE __contrast_cf_migrations (id TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)'
+      )
+      const migrationModule = await importJavascriptModule(
+        buildMigrationModuleSource(defineCloudflareConfig('contrast'), {
+          mode: 'native',
+          schemaVersion: `case-mismatch-${label}`,
+          schemaImportSpecifier: 'data:text/javascript,export const schema={tables:{}}',
+          nativeSqlStatements: [
+            {
+              id: '0001_copy_then_delete/migration.sql:0',
+              sql: 'INSERT INTO user_copy (id, name) SELECT id, name FROM user',
+              ...guard,
+            },
+            {
+              id: '0001_copy_then_delete/migration.sql:1',
+              sql: 'DELETE FROM user',
+            },
+          ],
+        })
+      )
+      await expect(
+        migrationModule.orezAppSchema.migrate({
+          client: migrationClient(core),
+          instance: `ns:case-${label}`,
+        })
+      ).rejects.toThrow('migration guard for user.ID must use user.id')
+      expect(core.sql.exec('SELECT id, name FROM user ORDER BY id').toArray()).toEqual([
+        { id: 'u1', name: 'Ada' },
+        { id: 'u2', name: 'Grace' },
+      ])
+      expect(core.sql.exec('SELECT * FROM user_copy').toArray()).toEqual([])
+      expect(core.sql.exec('SELECT id FROM __contrast_cf_migrations').toArray()).toEqual(
+        []
+      )
+    }
+  )
 })

@@ -1093,6 +1093,44 @@ describe('ZeroDO cache state across an aborted storage transaction', () => {
     ).toEqual([{ name: 'affinity_match' }, { name: 'declared_match' }])
   })
 
+  it('rejects a case-only column guard mismatch in /batch and rolls back the batch', async () => {
+    const { sql, zero } = await createWorkerCore()
+    sql.exec('CREATE TABLE user (id TEXT PRIMARY KEY, name TEXT)')
+    sql.exec("INSERT INTO user VALUES ('u1', 'Ada'), ('u2', 'Grace')")
+    sql.exec('CREATE TABLE user_copy (id TEXT PRIMARY KEY, name TEXT)')
+
+    for (const guard of [
+      { skipIfColumnMissing: { table: 'user', column: 'ID' } },
+      { skipIfColumnExists: { table: 'user', column: 'ID' } },
+      {
+        migrateIfColumnType: {
+          table: 'user',
+          column: 'ID',
+          declaredType: 'text',
+        },
+      },
+    ]) {
+      const response = await zero.handleBatch(
+        batchRequest([
+          {
+            sql: 'INSERT INTO user_copy (id, name) SELECT id, name FROM user',
+            ...guard,
+          },
+          { sql: 'DELETE FROM user' },
+        ])
+      )
+      expect(response.status).toBe(500)
+      expect(await response.json()).toEqual({
+        error: 'migration guard for user.ID must use user.id',
+      })
+      expect(sql.exec('SELECT id, name FROM user ORDER BY id').toArray()).toEqual([
+        { id: 'u1', name: 'Ada' },
+        { id: 'u2', name: 'Grace' },
+      ])
+      expect(sql.exec('SELECT * FROM user_copy').toArray()).toEqual([])
+    }
+  })
+
   it('still captures a table whose registration a failed batch rolled back', async () => {
     const { sql, zero } = await createWorkerCore()
     sql.exec('CREATE TABLE item (id TEXT PRIMARY KEY, body TEXT UNIQUE)')

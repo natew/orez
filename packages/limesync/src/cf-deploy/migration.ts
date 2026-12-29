@@ -194,6 +194,37 @@ function publicTables() {
 
 const resolvedPublicTables = publicTables()
 
+function asciiLower(value) {
+  return String(value).replace(/[A-Z]/g, (char) => char.toLowerCase())
+}
+
+// sqlite folds ascii case on identifiers, while migration guards compare exact
+// spellings. reject a case-only mismatch before a guarded copy can skip and
+// let a later delete drop rows.
+function findGuardedColumn(rows, table, column) {
+  const target = asciiLower(column)
+  for (const row of rows) {
+    if (!row || typeof row.name !== 'string') continue
+    if (row.name === column) return row
+    if (asciiLower(row.name) === target) {
+      throw new Error(
+        'migration guard for ' + table + '.' + column + ' must use ' + table + '.' + row.name,
+      )
+    }
+  }
+  return null
+}
+
+function liveColumnsForTable(liveColumns, table) {
+  const exact = liveColumns.get(table)
+  if (exact) return exact
+  const target = asciiLower(table)
+  for (const [name, columns] of liveColumns) {
+    if (asciiLower(name) === target) return columns
+  }
+  return []
+}
+
 async function shouldSkipStatement(tx, statement) {
   if (statement.skipIfTableMissing) {
     const tempRows = await tx.query(
@@ -204,16 +235,17 @@ async function shouldSkipStatement(tx, statement) {
   if (statement.migrateIfColumnType) {
     const condition = statement.migrateIfColumnType
     const rows = await tx.query(
-      'SELECT type FROM pragma_table_info(?) WHERE name = ? LIMIT 1',
+      'SELECT name, type FROM pragma_table_info(?) WHERE name = ? COLLATE NOCASE LIMIT 1',
       [condition.table, condition.column],
     )
-    if (rows.length === 0 || !columnTypeMatches(rows[0].type, condition)) return true
+    const matched = findGuardedColumn(rows, condition.table, condition.column)
+    if (!matched || !columnTypeMatches(matched.type, condition)) return true
   }
   const condition = statement.skipIfColumnExists || statement.skipIfColumnMissing
   if (!condition) return false
   const rows = await tx.query('PRAGMA table_info(' + quoteIdentifier(condition.table) + ')')
-  const hasColumn = rows.some((row) => row && row.name === condition.column)
-  return shouldSkipForColumnCondition(statement, hasColumn)
+  const matched = findGuardedColumn(rows, condition.table, condition.column)
+  return shouldSkipForColumnCondition(statement, matched !== null)
 }
 
 function shouldSkipForColumnCondition(statement, hasColumn) {
@@ -788,14 +820,20 @@ function skippedByLiveSchema(item, tables, liveColumns) {
   if (item.skipIfTableMissing && !tables.has(item.skipIfTableMissing)) return true
   if (item.migrateIfColumnType) {
     const condition = item.migrateIfColumnType
-    const column = (liveColumns.get(condition.table) || []).find(
-      (candidate) => candidate.name === condition.column,
+    const column = findGuardedColumn(
+      liveColumnsForTable(liveColumns, condition.table),
+      condition.table,
+      condition.column,
     )
     if (!column || !columnTypeMatches(column.type, condition)) return true
   }
   const condition = item.skipIfColumnExists || item.skipIfColumnMissing
   return condition ? shouldSkipForColumnCondition(item,
-    (liveColumns.get(condition.table) || []).some((column) => column.name === condition.column),
+    findGuardedColumn(
+      liveColumnsForTable(liveColumns, condition.table),
+      condition.table,
+      condition.column,
+    ) !== null,
   ) : false
 }
 

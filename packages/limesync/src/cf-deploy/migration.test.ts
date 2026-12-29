@@ -908,8 +908,8 @@ describe('buildMigrationModuleSource', () => {
           const applied = migrationLedgerRows(sql, params, ledger)
           if (applied) return applied
           if (sql.includes('FROM sqlite_master m JOIN pragma_table_info')) return []
-          if (sql.startsWith('SELECT type FROM pragma_table_info')) {
-            return [{ type: columnType }]
+          if (sql.startsWith('SELECT name, type FROM pragma_table_info')) {
+            return [{ name: String(migrateIfColumnType.column), type: columnType }]
           }
           if (sql.startsWith('SELECT name, schema_json FROM _zero_schema_tables'))
             return []
