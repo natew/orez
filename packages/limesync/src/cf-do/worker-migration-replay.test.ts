@@ -1149,8 +1149,10 @@ describe('stale namespace migration replay cost', () => {
         'ALTER TABLE __new_user_copy RENAME TO user_copy',
         'CREATE INDEX copy_label ON user_copy(label)',
       ].join(';\n--> statement-breakpoint\n'),
-      'ALTER TABLE user_copy RENAME COLUMN label TO title',
-      'CREATE TABLE later (id TEXT PRIMARY KEY)',
+      'ALTER TABLE main.\ufeffuser_copy RENAME COLUMN label TO title',
+      'ALTER TABLE user RENAME TO later',
+      'CREATE TABLE user (id TEXT PRIMARY KEY)',
+      'ALTER TABLE main.user ADD email TEXT',
     ]
     const statements = nativeSqlMigrationStatementsFromSources(
       steps.map((sql, index) => ({ migrationId: `${index}_step/migration.sql`, sql })),
@@ -1191,5 +1193,8 @@ describe('stale namespace migration replay cost', () => {
     expect(
       core.sql.exec("SELECT name FROM sqlite_master WHERE name = 'later'").toArray()
     ).toEqual([{ name: 'later' }])
+    expect(
+      core.sql.exec("SELECT name FROM pragma_table_xinfo('user')").toArray()
+    ).toEqual([{ name: 'id' }, { name: 'email' }])
   })
 })

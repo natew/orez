@@ -114,18 +114,23 @@ function withSchemaChanges(statements: unknown) {
     const table = unquoteSqlIdentifier(tokens[cursor++])
     if (verb === 'DROP') return { ...item, retiredTable: table }
     const action = tokens[cursor++]?.toUpperCase()
-    if (action !== 'DROP' && action !== 'RENAME') return statement
-    if (tokens[cursor]?.toUpperCase() === 'TO' && tokens[cursor + 1])
+    if (action !== 'DROP' && action !== 'RENAME' && action !== 'ADD') return statement
+    if (
+      action === 'RENAME' &&
+      tokens[cursor]?.toUpperCase() === 'TO' &&
+      tokens[cursor + 1]
+    )
       return {
         ...item,
         retiredTable: table,
         renamedTo: unquoteSqlIdentifier(tokens[cursor + 1]),
       }
     if (tokens[cursor]?.toUpperCase() === 'COLUMN') cursor++
-    const column = tokens[cursor]
-    return column
-      ? { ...item, retiredColumn: [table, unquoteSqlIdentifier(column)] }
-      : statement
+    if (!tokens[cursor]) return statement
+    const column = unquoteSqlIdentifier(tokens[cursor])
+    return action === 'ADD'
+      ? { ...item, columnTable: table, addedColumn: column }
+      : { ...item, columnTable: table, retiredColumn: column }
   })
 }
 
@@ -642,12 +647,8 @@ function migrationStatementTargetTable(sql) {
   if (operation) return operation.table
   const match =
     /^INSERT(?:\\s+OR\\s+\\w+)?\\s+INTO\\s+[\`"]?(\\w+)/i.exec(sql) ||
-    /^(?:UPDATE|DELETE\\s+FROM|ALTER\\s+TABLE)\\s+[\`"]?(\\w+)/i.exec(sql)
+    /^(?:UPDATE|DELETE\\s+FROM)\\s+[\`"]?(\\w+)/i.exec(sql)
   return match ? match[1] : null
-}
-
-function appliedHasStatement(applied, baseId) {
-  return applied.has(baseId)
 }
 
 function hasExecutableMigrationSql(item) {
@@ -885,23 +886,10 @@ const activeStatements = nativeSqlStatements.flatMap((statement, index) => {
   return supersededStatementIds.has(id) ? [] : [{ ...item, id, index }]
 })
 
-// an applied rebuild replaces the whole declaration. a drop or rename retires
-// just its old column. neither absence is evidence of a rolled-back migration.
-function currentColumns(applied) {
-  const rebuilds = new Map()
-  const retired = new Map()
-  const key = (table, column) => asciiLower(table) + '\\0' + asciiLower(column)
-  for (const item of activeStatements) {
-    if (!applied.has(item.id)) continue
-    if (item.rebuildColumns) rebuilds.set(asciiLower(item.rebuildTarget), item.index)
-    if (item.retiredColumn) retired.set(key(...item.retiredColumn), item.index)
-  }
-  return (index, table, column, declaration = true) =>
-    !(declaration && rebuilds.get(asciiLower(table)) > index) && !(retired.get(key(table, column)) > index)
-}
-
-async function reconcilePhantomLedger(tx, applied, current, { inspectOnly = false, schemaRows = null, liveColumns = null, receipt } = {}) {
-  if (applied.size === 0) return false
+// return the declarations still in force for convergence, or null when
+// inspection found a ledger repair that needs a writer.
+async function reconcilePhantomLedger(tx, applied, { inspectOnly = false, schemaRows = null, liveColumns = null, receipt } = {}) {
+  if (applied.size === 0) return () => true
   schemaRows ??= await tx.query(
     "SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT GLOB '_orez_bk_*'",
   )
@@ -916,9 +904,21 @@ async function reconcilePhantomLedger(tx, applied, current, { inspectOnly = fals
   // its source. only an applied successor can retire an earlier effect.
   const latestIndexStatements = new Map()
   const retiredAt = new Map()
+  const rebuilds = new Map()
+  const retiredColumns = new Map()
+  const key = (table, column) => asciiLower(table) + '\\0' + asciiLower(column)
   for (let index = activeStatements.length - 1; index >= 0; index--) {
     const item = activeStatements[index]
-    if (!appliedHasStatement(applied, item.id) || skippedByLiveSchema(item, tables, liveColumns)) continue
+    if (!applied.has(item.id)) continue
+    if (item.rebuildColumns) {
+      const table = asciiLower(item.rebuildTarget)
+      if (!rebuilds.has(table)) rebuilds.set(table, item.index)
+    }
+    if (item.retiredColumn !== undefined) {
+      const column = key(item.columnTable, item.retiredColumn)
+      if (!retiredColumns.has(column)) retiredColumns.set(column, item.index)
+    }
+    if (skippedByLiveSchema(item, tables, liveColumns)) continue
     const match = /^(?:CREATE (?:UNIQUE )?INDEX|DROP INDEX)\\s+(?:IF (?:NOT )?EXISTS\\s+)?["\\x60]?(\\w+)/i.exec(item.sql.trim())
     if (match && !latestIndexStatements.has(match[1])) latestIndexStatements.set(match[1], item.id)
     if (item.rebuildTarget) continue
@@ -930,6 +930,11 @@ async function reconcilePhantomLedger(tx, applied, current, { inspectOnly = fals
       }
     }
   }
+  // a replacement table owns its own columns even if its name is reused.
+  const current = (index, table, column, declaration = true) =>
+    !(retiredAt.get(asciiLower(table)) > index) &&
+    !(declaration && rebuilds.get(asciiLower(table)) > index) &&
+    !(retiredColumns.get(key(table, column)) > index)
   // a drizzle rebuild block (CREATE __new_<t> / INSERT..SELECT / DROP <t> /
   // RENAME) is ONE unit. its statements are individually meaningless, so they
   // resurrect together or not at all — including the DROP, which is the only
@@ -964,7 +969,7 @@ async function reconcilePhantomLedger(tx, applied, current, { inspectOnly = fals
   const replayWholeFiles = new Set()
   for (const item of activeStatements) {
     const { id: baseId, index } = item
-    if (!appliedHasStatement(applied, baseId)) continue
+    if (!applied.has(baseId)) continue
     // block members bypass the per-statement rules entirely: their effect is
     // the block's effect, judged once above.
     if (item.rebuildTarget) {
@@ -973,13 +978,13 @@ async function reconcilePhantomLedger(tx, applied, current, { inspectOnly = fals
     }
     const sql = item.sql.trim()
     const file = baseId.split(':')[0]
-    const targetTable = item.retiredTable || migrationStatementTargetTable(sql)
+    const targetTable = item.retiredTable ?? item.columnTable ?? migrationStatementTargetTable(sql)
     // a later committed DROP or RENAME owns the absence of the original table and its indexes.
     if (targetTable && retiredAt.get(asciiLower(targetTable)) > index) continue
     const finalDropId =
       targetTable &&
       intentionallyDroppedTableStatements.get(file)?.get(targetTable)
-    if (finalDropId && appliedHasStatement(applied, finalDropId)) {
+    if (finalDropId && applied.has(finalDropId)) {
       continue
     }
     // A skipped conditional statement is intentionally ledgered even though
@@ -1011,9 +1016,11 @@ async function reconcilePhantomLedger(tx, applied, current, { inspectOnly = fals
     } else if (item.renamedTo) {
       if (retiredAt.get(asciiLower(item.renamedTo)) > index) continue
       missing = !tables.has(item.renamedTo)
-    } else if ((match = /^ALTER TABLE\\s+[\`"]?(\\w+)[\`"]?\\s+ADD\\s+(?:COLUMN\\s+)?[\`"]?(\\w+)/i.exec(sql))) {
-      missing = current(item.index, match[1], match[2]) && !liveColumn(liveColumns, match[1], match[2])
-    } else if ((match = /^(?:INSERT INTO|UPDATE|DELETE FROM|ALTER TABLE)\\s+[\`"]?(\\w+)/i.exec(sql))) {
+    } else if (item.addedColumn !== undefined) {
+      missing = current(index, targetTable, item.addedColumn) && !liveColumn(liveColumns, targetTable, item.addedColumn)
+    } else if (item.retiredColumn !== undefined) {
+      missing = liveColumnsForTable(liveColumns, targetTable).length === 0
+    } else if ((match = /^(?:INSERT INTO|UPDATE|DELETE FROM)\\s+[\`"]?(\\w+)/i.exec(sql))) {
       missing = !tables.has(match[1])
     }
     if (missing) {
@@ -1038,8 +1045,8 @@ async function reconcilePhantomLedger(tx, applied, current, { inspectOnly = fals
         resurrect.add(item.id)
     }
   }
-  if (resurrect.size === 0) return false
-  if (inspectOnly) return true
+  if (resurrect.size === 0) return current
+  if (inspectOnly) return null
   // a resurrected rebuild block must re-run with its sibling PRAGMA
   // foreign_keys toggles, or the block re-executes under FK enforcement.
   const resurrectedFiles = new Set(
@@ -1077,6 +1084,7 @@ async function reconcilePhantomLedger(tx, applied, current, { inspectOnly = fals
     await deleteAppliedMigrationStatement(tx, baseId)
     applied.delete(baseId)
   }
+  return current
 }
 
 // current namespaces use a shared read session. repair keeps the existing
@@ -1091,8 +1099,8 @@ async function nativeSchemaIsCurrent(tx) {
   const { applied } = await readAppliedMigrationStatements(tx)
   if (pendingMigrationFilesFor(applied).length > 0) return false
   const liveColumns = await readLiveColumns(tx)
-  const current = currentColumns(applied)
-  if (await reconcilePhantomLedger(tx, applied, current, { inspectOnly: true, schemaRows, liveColumns })) return false
+  const current = await reconcilePhantomLedger(tx, applied, { inspectOnly: true, schemaRows, liveColumns })
+  if (!current) return false
   for (const statement of activeStatements) {
     if (!Array.isArray(statement.declaredColumns)) continue
     const created = /^CREATE TABLE\\s+(?:IF NOT EXISTS\\s+)?[\`"]?(\\w+)/i.exec(statement.sql.trim())
@@ -1199,8 +1207,7 @@ async function applyNativeSchema(tx, instance, {
       return { applied: new Set(ids), pendingMigrationFiles: [], path: 'snapshot' }
     }
   }
-  const current = prepare && currentColumns(applied)
-  if (prepare) await reconcilePhantomLedger(tx, applied, current, { receipt })
+  const current = prepare && await reconcilePhantomLedger(tx, applied, { receipt })
   // register BEFORE the statements, not only after them. a cdc trigger whose
   // _orez_cdc_tables row is missing is invisible to beginSchemaChange, which
   // skips unregistered tables, so it never suspends capture and the next

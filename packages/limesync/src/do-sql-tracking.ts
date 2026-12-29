@@ -275,7 +275,7 @@ export class RollingRowWriteBudget {
 export function sqlStatementTokens(sql: string): string[][] {
   const tokens = [
     ...sql.matchAll(
-      /--[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|'(?:[^']|'')*'|(?:[A-Za-z0-9_$]|[^\x00-\x7f])+|[^\s]/gu
+      /--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|'(?:[^']|'')*'|(?!\ufeff)(?:[A-Za-z0-9_$]|[^\x00-\x7f])+|[^\s]/gu
     ),
   ]
     .map((match) => match[0])
