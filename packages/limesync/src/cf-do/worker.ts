@@ -4060,7 +4060,7 @@ export class ZeroDO extends DurableObject {
     let row: Record<string, unknown> | undefined
     try {
       const cursor = this.sql.exec(
-        'SELECT name, type FROM pragma_table_info(?) WHERE name = ? COLLATE NOCASE LIMIT 1',
+        'SELECT name, type FROM pragma_table_xinfo(?) WHERE name = ? COLLATE NOCASE AND hidden <> 1 LIMIT 1',
         table,
         column
       )

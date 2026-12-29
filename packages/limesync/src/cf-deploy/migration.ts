@@ -198,21 +198,13 @@ function asciiLower(value) {
   return String(value).replace(/[A-Z]/g, (char) => char.toLowerCase())
 }
 
-// sqlite folds ascii case on identifiers, while migration guards compare exact
-// spellings. reject a case-only mismatch before a guarded copy can skip and
-// let a later delete drop rows.
-function findGuardedColumn(rows, table, column) {
+// one live column by sqlite's own case folding. a statement already applied is past
+// its guard, so a column renamed by case since is still the same column.
+function liveColumn(liveColumns, table, column) {
   const target = asciiLower(column)
-  for (const row of rows) {
-    if (!row || typeof row.name !== 'string') continue
-    if (row.name === column) return row
-    if (asciiLower(row.name) === target) {
-      throw new Error(
-        'migration guard for ' + table + '.' + column + ' must use ' + table + '.' + row.name,
-      )
-    }
-  }
-  return null
+  return liveColumnsForTable(liveColumns, table).find(
+    (candidate) => asciiLower(candidate.name) === target,
+  )
 }
 
 function liveColumnsForTable(liveColumns, table) {
@@ -225,6 +217,23 @@ function liveColumnsForTable(liveColumns, table) {
   return []
 }
 
+// the column a statement about to run is guarded on. sqlite folds ascii case, while
+// guards compare exact spellings, so a case-only mismatch is refused before a guarded
+// copy can skip and let a later delete drop rows. table_info would leave out generated
+// columns; hidden = 1 is a virtual table's internal column.
+async function guardedColumn(tx, { table, column }) {
+  const [row] = await tx.query(
+    'SELECT name, type FROM pragma_table_xinfo(?) WHERE name = ? COLLATE NOCASE AND hidden <> 1 LIMIT 1',
+    [table, column],
+  )
+  if (row && row.name !== column) {
+    throw new Error(
+      'migration guard for ' + table + '.' + column + ' must use ' + table + '.' + row.name,
+    )
+  }
+  return row
+}
+
 async function shouldSkipStatement(tx, statement) {
   if (statement.skipIfTableMissing) {
     const tempRows = await tx.query(
@@ -233,19 +242,13 @@ async function shouldSkipStatement(tx, statement) {
     if (tempRows.length === 0) return true
   }
   if (statement.migrateIfColumnType) {
-    const condition = statement.migrateIfColumnType
-    const rows = await tx.query(
-      'SELECT name, type FROM pragma_table_info(?) WHERE name = ? COLLATE NOCASE LIMIT 1',
-      [condition.table, condition.column],
-    )
-    const matched = findGuardedColumn(rows, condition.table, condition.column)
-    if (!matched || !columnTypeMatches(matched.type, condition)) return true
+    const column = await guardedColumn(tx, statement.migrateIfColumnType)
+    if (!column || !columnTypeMatches(column.type, statement.migrateIfColumnType)) return true
   }
   const condition = statement.skipIfColumnExists || statement.skipIfColumnMissing
-  if (!condition) return false
-  const rows = await tx.query('PRAGMA table_info(' + quoteIdentifier(condition.table) + ')')
-  const matched = findGuardedColumn(rows, condition.table, condition.column)
-  return shouldSkipForColumnCondition(statement, matched !== null)
+  return condition
+    ? shouldSkipForColumnCondition(statement, Boolean(await guardedColumn(tx, condition)))
+    : false
 }
 
 function shouldSkipForColumnCondition(statement, hasColumn) {
@@ -350,7 +353,7 @@ async function readLiveColumns(tx) {
   const rows = await tx.query(
     'SELECT m.name AS tableName, p.name AS columnName, p.type AS columnType,' +
       ' p."notnull" AS columnNotNull, p.pk AS columnPk' +
-      " FROM sqlite_master m JOIN pragma_table_info(m.name) p WHERE m.type = 'table'" +
+      " FROM sqlite_master m JOIN pragma_table_xinfo(m.name) p WHERE m.type = 'table' AND p.hidden <> 1" +
       " AND m.name NOT GLOB '_orez_bk_*'" +
       " AND m.name NOT LIKE '^_cf^_%' ESCAPE '^'" +
       " AND m.name NOT LIKE 'sqlite^_%' ESCAPE '^'",
@@ -820,20 +823,12 @@ function skippedByLiveSchema(item, tables, liveColumns) {
   if (item.skipIfTableMissing && !tables.has(item.skipIfTableMissing)) return true
   if (item.migrateIfColumnType) {
     const condition = item.migrateIfColumnType
-    const column = findGuardedColumn(
-      liveColumnsForTable(liveColumns, condition.table),
-      condition.table,
-      condition.column,
-    )
+    const column = liveColumn(liveColumns, condition.table, condition.column)
     if (!column || !columnTypeMatches(column.type, condition)) return true
   }
   const condition = item.skipIfColumnExists || item.skipIfColumnMissing
   return condition ? shouldSkipForColumnCondition(item,
-    findGuardedColumn(
-      liveColumnsForTable(liveColumns, condition.table),
-      condition.table,
-      condition.column,
-    ) !== null,
+    Boolean(liveColumn(liveColumns, condition.table, condition.column)),
   ) : false
 }
 
@@ -963,8 +958,7 @@ async function reconcilePhantomLedger(tx, applied, { inspectOnly = false, schema
       if (retiredAt.get(match[2]) > index) continue
       missing = !tables.has(match[2])
     } else if ((match = /^ALTER TABLE\\s+[\`"]?(\\w+)[\`"]?\\s+ADD\\s+(?:COLUMN\\s+)?[\`"]?(\\w+)/i.exec(sql))) {
-      const columns = liveColumns.get(match[1])
-      missing = !columns || !columns.some((column) => column.name === match[2])
+      missing = !liveColumn(liveColumns, match[1], match[2])
     } else if ((match = /^(?:INSERT INTO|UPDATE|DELETE FROM|ALTER TABLE)\\s+[\`"]?(\\w+)/i.exec(sql))) {
       missing = !tables.has(match[1])
     }
@@ -1220,7 +1214,7 @@ async function applyNativeSchema(tx, instance, {
     // way the statements do, and no rows means the table is genuinely absent,
     // so the CREATE below builds it correctly and there is nothing to converge.
     const liveRows = await tx.query(
-      'PRAGMA table_info(' + quoteIdentifier(created[1]) + ')',
+      'PRAGMA table_xinfo(' + quoteIdentifier(created[1]) + ')',
     )
     if (liveRows.length === 0) continue
     const live = new Set(liveRows.map((column) => String((column && column.name) ?? '')))

@@ -188,7 +188,7 @@ describe('buildMigrationModuleSource', () => {
         async query(sql: string, params: readonly unknown[] = []) {
           const applied = migrationLedgerRows(sql, params, ledger)
           if (applied) return applied
-          if (sql.includes('FROM sqlite_master m JOIN pragma_table_info')) return []
+          if (sql.includes('FROM sqlite_master m JOIN pragma_table_xinfo')) return []
           if (sql.startsWith('SELECT name, type, sql FROM sqlite_master')) return []
           if (sql.startsWith('SELECT name, schema_json FROM _zero_schema_tables'))
             return []
@@ -303,7 +303,7 @@ describe('buildMigrationModuleSource', () => {
       async query(sql: string, params: readonly unknown[] = []) {
         const applied = migrationLedgerRows(sql, params, ledger)
         if (applied) return applied
-        if (sql.includes('FROM sqlite_master m JOIN pragma_table_info')) return []
+        if (sql.includes('FROM sqlite_master m JOIN pragma_table_xinfo')) return []
         if (sql.includes("SELECT name FROM sqlite_master WHERE type = 'table'")) return []
         if (sql.startsWith('SELECT name, schema_json FROM _zero_schema_tables')) return []
         throw new Error(`unexpected query: ${sql}`)
@@ -414,7 +414,7 @@ describe('buildMigrationModuleSource', () => {
         if (sql.includes("FROM sqlite_master WHERE type IN ('table', 'index')")) {
           return [...tables].map((name) => ({ name, type: 'table' }))
         }
-        if (sql.includes('FROM sqlite_master m JOIN pragma_table_info')) return []
+        if (sql.includes('FROM sqlite_master m JOIN pragma_table_xinfo')) return []
         if (sql.startsWith('SELECT name, schema_json FROM _zero_schema_tables')) return []
         throw new Error(`unexpected query: ${sql}`)
       },
@@ -496,7 +496,7 @@ describe('buildMigrationModuleSource', () => {
       async query(sql: string, params: readonly unknown[] = []) {
         const applied = migrationLedgerRows(sql, params, ledger)
         if (applied) return applied
-        if (sql.includes('FROM sqlite_master m JOIN pragma_table_info')) return []
+        if (sql.includes('FROM sqlite_master m JOIN pragma_table_xinfo')) return []
         if (
           sql.includes("FROM sqlite_master WHERE type IN ('table', 'index')") ||
           sql.includes("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -593,7 +593,7 @@ describe('buildMigrationModuleSource', () => {
     const tx = {
       async query(sql: string) {
         if (sql.startsWith('WITH expected(baseId, lowerId, upperId)')) return []
-        if (sql.includes('FROM sqlite_master m JOIN pragma_table_info')) {
+        if (sql.includes('FROM sqlite_master m JOIN pragma_table_xinfo')) {
           return [
             {
               tableName: 'account',
@@ -699,7 +699,7 @@ describe('buildMigrationModuleSource', () => {
     const tx = {
       async query(sql: string) {
         if (sql.startsWith('WITH expected(baseId, lowerId, upperId)')) return []
-        if (sql.includes('FROM sqlite_master m JOIN pragma_table_info')) {
+        if (sql.includes('FROM sqlite_master m JOIN pragma_table_xinfo')) {
           return [
             {
               tableName: 'widget',
@@ -816,7 +816,7 @@ describe('buildMigrationModuleSource', () => {
         if (sql.includes("FROM sqlite_master WHERE type IN ('table', 'index')")) {
           return [{ name: 'customer', type: 'table' }]
         }
-        if (sql.includes('FROM sqlite_master m JOIN pragma_table_info')) {
+        if (sql.includes('FROM sqlite_master m JOIN pragma_table_xinfo')) {
           return [
             {
               tableName: 'customer',
@@ -827,9 +827,7 @@ describe('buildMigrationModuleSource', () => {
             },
           ]
         }
-        if (sql.startsWith('PRAGMA table_info("customer")')) {
-          return [{ name: 'id' }]
-        }
+        if (sql.startsWith('SELECT name, type FROM pragma_table_xinfo')) return []
         if (sql.startsWith('SELECT name, schema_json FROM _zero_schema_tables')) return []
         throw new Error(`unexpected query: ${sql}`)
       },
@@ -907,8 +905,8 @@ describe('buildMigrationModuleSource', () => {
         async query(sql: string, params: readonly unknown[] = []) {
           const applied = migrationLedgerRows(sql, params, ledger)
           if (applied) return applied
-          if (sql.includes('FROM sqlite_master m JOIN pragma_table_info')) return []
-          if (sql.startsWith('SELECT name, type FROM pragma_table_info')) {
+          if (sql.includes('FROM sqlite_master m JOIN pragma_table_xinfo')) return []
+          if (sql.startsWith('SELECT name, type FROM pragma_table_xinfo')) {
             return [{ name: String(migrateIfColumnType.column), type: columnType }]
           }
           if (sql.startsWith('SELECT name, schema_json FROM _zero_schema_tables'))
@@ -1027,7 +1025,7 @@ describe('buildMigrationModuleSource', () => {
         if (sql.includes("FROM sqlite_master WHERE type IN ('table', 'index')")) {
           return [...tables].map((name) => ({ name, type: 'table' }))
         }
-        if (sql.includes('FROM sqlite_master m JOIN pragma_table_info')) {
+        if (sql.includes('FROM sqlite_master m JOIN pragma_table_xinfo')) {
           return [...tables].map((tableName) => ({
             tableName,
             columnName: 'id',

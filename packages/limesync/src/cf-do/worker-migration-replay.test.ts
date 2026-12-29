@@ -1129,4 +1129,45 @@ describe('stale namespace migration replay cost', () => {
       )
     }
   )
+
+  it('keeps rows guarded on a generated column, and applies more after a case-only rename', async () => {
+    const core = await createWorkerCore()
+    core.sql.exec(TX_MANIFEST_DDL)
+    const statements = [
+      'CREATE TABLE user (id TEXT PRIMARY KEY, name TEXT, label TEXT GENERATED ALWAYS AS (upper(name)) STORED)',
+      "INSERT INTO user (id, name) VALUES ('u1', 'Ada'), ('u2', 'Grace')",
+      'CREATE TABLE user_copy (id TEXT PRIMARY KEY, label TEXT)',
+      'INSERT INTO user_copy (id, label) SELECT id, label FROM user',
+      'DELETE FROM user',
+      "UPDATE user SET name = 'x'",
+      'ALTER TABLE user RENAME COLUMN name TO Name',
+      'CREATE TABLE later (id TEXT PRIMARY KEY)',
+    ].map((sql, index) => ({
+      id: `${String(index).padStart(4, '0')}_step/migration.sql:0`,
+      sql,
+      ...(index === 3 && { skipIfColumnMissing: { table: 'user', column: 'label' } }),
+      ...(index === 5 && { skipIfColumnMissing: { table: 'user', column: 'name' } }),
+    }))
+    for (const count of [7, 8]) {
+      const migrationModule = await importJavascriptModule(
+        buildMigrationModuleSource(defineCloudflareConfig('contrast'), {
+          mode: 'native',
+          schemaVersion: `generated-${count}`,
+          schemaImportSpecifier: 'data:text/javascript,export const schema={tables:{}}',
+          nativeSqlStatements: statements.slice(0, count),
+        })
+      )
+      await migrationModule.orezAppSchema.migrate({
+        client: migrationClient(core),
+        instance: 'ns:generated',
+      })
+    }
+    expect(core.sql.exec('SELECT * FROM user_copy ORDER BY id').toArray()).toEqual([
+      { id: 'u1', label: 'ADA' },
+      { id: 'u2', label: 'GRACE' },
+    ])
+    expect(
+      core.sql.exec("SELECT name FROM sqlite_master WHERE name = 'later'").toArray()
+    ).toEqual([{ name: 'later' }])
+  })
 })
