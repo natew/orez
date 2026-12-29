@@ -485,29 +485,14 @@ try {
     ledger: 1_003,
     callbacks: 0,
   })
-  // only the three executable ids need primary-key probes in each writer.
-  // the 585 comment-only anchors and unmatched historical rows add no reads;
-  // every file still re-reads under its exclusive transaction.
-  // a statement list sent through execMany costs the same rows and statements
-  // as the same list sent one call at a time. the seed lands like a restore,
-  // so the ledger table arrives with no transaction journal or schema
-  // snapshot; the migration's first write to it records both here.
-  // the shared read preflight inspects six schema rows in one statement and
-  // session before the two migration writers. its overhead writes no rows.
-  // the first migration of a namespace also creates the three schema state
-  // tables (one existence probe, three CREATE statements, six schema rows).
-  // compared with the old unprotected ledger: first-use CDC metadata writes,
-  // plus per ledger insert the capture trigger's pending journal row in and out
-  // and naming the transaction once. reading that journal back at commit and
-  // the context lookup add a few reads, as does clamping the drain mark once
-  // each commit empties its pending rows.
-  // the history-size comparison below forbids a ledger scan or snapshot.
+  // a restored ledger needs undo for new entries. the schema snapshot
+  // already identifies the transaction for crash recovery.
   assert.deepEqual(cost, {
-    rowsRead: 382,
-    rowsWritten: 62,
+    rowsRead: 371,
+    rowsWritten: 56,
     sessions: 3,
     readSessions: 1,
-    statements: 105,
+    statements: 100,
     callbacks: 0,
   })
   // the retained ledger history must add no scan or snapshot cost.

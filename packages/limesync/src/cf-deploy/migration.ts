@@ -1036,23 +1036,31 @@ async function applyNativeSchema(tx, instance, {
     const ledger = await tx.query('SELECT 1 FROM ' + quoteIdentifier(migrationTable) + ' LIMIT 1')
     if (existing.length === 0 && ledger.length === 0) {
       await tx.execMany(freshSchemaStatements.map((sql) => ({ sql, params: [] })))
-      const rows = nativeSqlStatements.flatMap((statement, index) => {
+      const ids = nativeSqlStatements.flatMap((statement, index) => {
         const item = typeof statement === 'string'
           ? { id: 'statement-' + index, sql: statement } : statement
         if (!hasExecutableMigrationSql(item)) return []
         const baseId = typeof item.id === 'string' && item.id ? item.id : 'statement-' + index
         if (supersededStatementIds.has(baseId)) return []
-        return [{
-          sql: 'INSERT INTO ' + quoteIdentifier(migrationTable) + ' (id, applied_at) VALUES (?, ?)',
-          params: [baseId + ':' + hashMigrationSql(item.sql), Date.now()],
-        }]
+        return [baseId + ':' + hashMigrationSql(item.sql)]
       })
+      // one schema and trigger discovery pass per pack of 100 bound values.
+      const rows = []
+      const appliedAt = Date.now()
+      for (let offset = 0; offset < ids.length; offset += 50) {
+        const pack = ids.slice(offset, offset + 50)
+        rows.push({
+          sql: 'INSERT INTO ' + quoteIdentifier(migrationTable) +
+            ' (id, applied_at) VALUES ' + pack.map(() => '(?, ?)').join(', '),
+          params: pack.flatMap((id) => [id, appliedAt]),
+        })
+      }
       await tx.execMany(rows)
       await assertExpectedSchema(tx)
       await tx.exec('CREATE TABLE IF NOT EXISTS _zero_schema_tables (name TEXT PRIMARY KEY, schema_json TEXT NOT NULL) WITHOUT ROWID')
       await tx.execMany(schemaMetadataStatements())
       await tx.registerTables(publicTables())
-      return { applied: new Set(rows.map((row) => row.params[0])), pendingMigrationFiles: [], path: 'snapshot' }
+      return { applied: new Set(ids), pendingMigrationFiles: [], path: 'snapshot' }
     }
   }
   if (prepare) await reconcilePhantomLedger(tx, applied)

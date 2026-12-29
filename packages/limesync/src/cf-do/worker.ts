@@ -58,6 +58,7 @@ import {
   isInternalObject,
   recoverTxJournal,
   rollbackTxJournal,
+  schemaRestoreDropsTable,
   snapshotSideEffectWriteTables,
   snapshotTxSchema,
   upgradeToTableSnapshot,
@@ -3610,7 +3611,6 @@ export class ZeroDO extends DurableObject {
     if (!isSqlRowMutation(sql)) {
       if (this.isNoOpCreateTableIfNotExists(sql)) return false
       const { targets, droppedTables } = schemaChangePlan(sql)
-      beginTxJournal(this.sql, sessionID, 'application')
       snapshotTxSchema(this.sql, sessionID, 'application', targets, {
         droppedTables,
       })
@@ -3632,6 +3632,8 @@ export class ZeroDO extends DurableObject {
         target.operation,
         (table) =>
           isInternalObject(table) ||
+          (this.cdc.tableVisibility(table) === null &&
+            schemaRestoreDropsTable(this.sql, sessionID, table)) ||
           this.cdc.ensureTable({
             physicalTableName: table,
             tableName: table,

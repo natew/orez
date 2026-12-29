@@ -174,7 +174,6 @@ interface SchemaRow {
 }
 
 function schemaRows(sql: DurableSqlStorage, txID: string): SchemaRow[] {
-  if (!schemaTableExists(sql)) return []
   return sql
     .exec(
       `SELECT seq, type, name, tbl_name, sql FROM "${TX_SCHEMA_TABLE}" WHERE tx_id = ? ORDER BY seq`,
@@ -225,8 +224,12 @@ interface ParsedSchemaSnapshot {
  * after a deploy kills its transaction, so this reader accepts both the JSON
  * rows and the legacy one-row-per-object encoding.
  */
-function readSchemaSnapshot(sql: DurableSqlStorage, txID: string): ParsedSchemaSnapshot {
-  const rows = schemaRows(sql, txID)
+function readSchemaSnapshot(
+  sql: DurableSqlStorage,
+  txID: string,
+  schemaExists = schemaTableExists(sql)
+): ParsedSchemaSnapshot {
+  const rows = schemaExists ? schemaRows(sql, txID) : []
   const jsonRows = rows.filter((row) => row.type === 'schema' && row.sql)
   if (jsonRows.length > 0) {
     const objects: SchemaSnapshotObject[] = []
@@ -468,34 +471,21 @@ function parentFirst(sql: DurableSqlStorage, rows: ManifestRow[]): ManifestRow[]
   return ordered
 }
 
-/**
- * true when restoreSchemaSnapshot will rebuild `table` during the rollback of
- * `txID`: the tx recorded a transactional-DDL schema marker and the table was
- * created, dropped, or DDL-changed since the schema snapshot. row-level undo
- * consults this to skip such tables — their pre-tx content comes back
- * wholesale from the table snapshot, and undoing rows against a dropped or
- * rebuilt table either throws or targets the wrong shape. before this,
- * recovery of a tx killed mid table rebuild threw on every boot and wedged
- * the namespace permanently (2026-07-24 prod fresh-project incident).
- */
-export function schemaRestoreOwnsTable(
+// a new table disappears with the schema rollback. its rows need no
+// inferred undo triggers, even when other targets of the statement do.
+export function schemaRestoreDropsTable(
   sql: DurableSqlStorage,
   txID: string,
   table: string
 ): boolean {
-  const snapshot = readSchemaSnapshot(sql, txID)
-  if (!snapshot.present) return false
-  const original = snapshot.objects.find(
-    (object) => object.type === 'table' && object.name === table
-  )
-  const current = sql
-    .exec(
-      `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? AND sql IS NOT NULL`,
-      table
+  const snapshot = readSchemaSnapshot(sql, txID, true)
+  const name = sqliteNoCase(table)
+  return (
+    snapshot.present &&
+    !snapshot.objects.some(
+      (object) => object.type === 'table' && sqliteNoCase(object.name) === name
     )
-    .toArray()[0]
-  if (!original || !current) return true
-  return original.sql !== String(current.sql ?? '')
+  )
 }
 
 /**
@@ -620,7 +610,7 @@ export function snapshotTxSchema(
     (table) => table && !isInternalObject(table)
   )
   if (uniqueAffected.length === 0) return
-  const objects = preTxObjects ?? readSchemaSnapshot(sql, txID).objects
+  const objects = preTxObjects ?? readSchemaSnapshot(sql, txID, true).objects
   const preTxTables = new Map<string, SchemaSnapshotObject>()
   for (const object of objects) {
     if (object.type === 'table') preTxTables.set(sqliteNoCase(object.name), object)
@@ -757,7 +747,7 @@ export function beginTxJournal(
   sql.exec(
     `INSERT INTO "${TX_SCHEMA_TABLE}" (tx_id, owner, type, name, tbl_name, sql) ` +
       `SELECT ?, ?, 'active', '', '', NULL WHERE NOT EXISTS (` +
-      `SELECT 1 FROM "${TX_SCHEMA_TABLE}" WHERE tx_id = ? AND type = 'active')`,
+      `SELECT 1 FROM "${TX_SCHEMA_TABLE}" WHERE tx_id = ?)`,
     txID,
     owner,
     txID

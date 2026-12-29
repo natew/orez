@@ -343,6 +343,10 @@ describe('stale namespace migration replay cost', () => {
         schemaImportSpecifier: schemaUrl,
         nativeSqlStatements: [
           { id: '0000_widget:0', sql: 'CREATE TABLE widget (id TEXT PRIMARY KEY)' },
+          ...Array.from({ length: 100 }, (_, i) => ({
+            id: '0000_widget:' + (i + 1),
+            sql: 'UPDATE widget SET id = id',
+          })),
         ],
         freshSchemaStatements: ['CREATE TABLE widget (id TEXT PRIMARY KEY)'],
       })
@@ -359,10 +363,16 @@ describe('stale namespace migration replay cost', () => {
       const fresh = await createWorkerCore()
       for (const table of internalTables)
         fresh.sql.exec(`CREATE TABLE "${table}" (id INTEGER)`)
+      fresh.start()
       await module.orezAppSchema.migrate({
         client: migrationClient(fresh),
         internalTables,
       })
+      fresh.stop()
+      expect(
+        fresh.sql.exec('SELECT count(*) AS n FROM __contrast_cf_migrations').one().n
+      ).toBe(101)
+      expect(decompose(fresh.written).get('migration ledger')).toBe(101)
       expect(
         logged.mock.calls.some(
           ([line]) => JSON.parse(String(line)).orezMigration.path === 'snapshot'
@@ -793,12 +803,12 @@ describe('stale namespace migration replay cost', () => {
     const written = core.written.reduce((rows, write) => rows + write.rows, 0)
     if (state === 'applied removal') expect(written, JSON.stringify(core.written)).toBe(0)
     else if (state === 'cold removal') {
-      expect(written, JSON.stringify(core.written)).toBe(5)
+      expect(written, JSON.stringify(core.written)).toBe(3)
       expect(
         core.written
           .filter((write) => write.sql.includes('_orez_tx_schema'))
           .reduce((rows, write) => rows + write.rows, 0)
-      ).toBe(4)
+      ).toBe(2)
       expect(
         core.written
           .filter((write) => write.sql.includes('_zero_change_state'))

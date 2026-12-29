@@ -57,12 +57,16 @@ export class Data extends ZeroDO {
     let error
     try {
       await client.transaction(null, async tx => {
+        await tx.exec("CREATE TABLE fresh (id TEXT PRIMARY KEY)")
+        await tx.exec("CREATE TRIGGER record_entry AFTER INSERT ON fresh BEGIN INSERT INTO __app_cf_migrations VALUES (NEW.id, 2); END")
+        await tx.exec("INSERT INTO fresh VALUES ('via-trigger')")
         await tx.exec("DELETE FROM __app_cf_migrations WHERE id = 'old'")
         await tx.exec("INSERT INTO __app_cf_migrations VALUES ('new', 2)")
         throw new Error('ledger rollback')
       })
     } catch (caught) { error = String(caught) }
-    return { error, rows: this.ctx.storage.sql.exec('SELECT * FROM __app_cf_migrations ORDER BY id').toArray() }
+    const sql = this.ctx.storage.sql
+    return { error, rows: sql.exec('SELECT * FROM __app_cf_migrations ORDER BY id').toArray(), fresh: sql.exec("SELECT name FROM sqlite_master WHERE name = 'fresh'").toArray() }
   }
   async uniqueRollback() {
     const client = this.applicationSqlLocalClient('unique-only')
@@ -264,8 +268,8 @@ try {
           assert.equal(warm.item, retained)
           assert.equal(warm.audit, retained)
           warmRowsWritten = warm.billed - registered.billed
-          assert.equal(after.billed - before.billed, 66)
-          assert.equal(warmRowsWritten, 52)
+          assert.equal(after.billed - before.billed, 45)
+          assert.equal(warmRowsWritten, 35)
           const odd = await get('odd', { id })
           assert.match(odd.error, /identityless rollback/)
           assert.equal(odd.after, odd.before + 3)
@@ -296,6 +300,7 @@ try {
     await get('setup', { id, retained: '0' })
     const ledger = await get('ledger', { id })
     assert.match(ledger.error, /ledger rollback/)
+    assert.deepEqual(ledger.fresh, [])
     assert.deepEqual(ledger.rows, [{ id: 'old', applied_at: 1 }])
     const unique = await get('unique', { id })
     assert.match(unique.error, /unique rollback/)
