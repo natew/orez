@@ -9,6 +9,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { defineCloudflareConfig } from '../cf-deploy/config.js'
 import { buildMigrationModuleSource } from '../cf-deploy/migration.js'
+import { nativeSqlMigrationStatementsFromSources } from '../cf-deploy/nativeMigrations.js'
 import { RollingRowWriteBudget } from '../do-sql-tracking.js'
 import { TransactionalCdc } from './cdc.js'
 import {
@@ -1133,7 +1134,7 @@ describe('stale namespace migration replay cost', () => {
   it('keeps rows guarded on a generated column, and applies more after a case-only rename', async () => {
     const core = await createWorkerCore()
     core.sql.exec(TX_MANIFEST_DDL)
-    const statements = [
+    const steps = [
       'CREATE TABLE user (id TEXT PRIMARY KEY, name TEXT, label TEXT GENERATED ALWAYS AS (upper(name)) STORED)',
       "INSERT INTO user (id, name) VALUES ('u1', 'Ada'), ('u2', 'Grace')",
       'CREATE TABLE user_copy (id TEXT PRIMARY KEY, label TEXT)',
@@ -1141,14 +1142,29 @@ describe('stale namespace migration replay cost', () => {
       'DELETE FROM user',
       "UPDATE user SET name = 'x'",
       'ALTER TABLE user RENAME COLUMN name TO Name',
+      [
+        'CREATE TABLE __new_user_copy (id TEXT PRIMARY KEY, label TEXT)',
+        'INSERT INTO __new_user_copy SELECT id, label FROM user_copy',
+        'DROP TABLE user_copy',
+        'ALTER TABLE __new_user_copy RENAME TO user_copy',
+        'CREATE INDEX copy_label ON user_copy(label)',
+      ].join(';\n--> statement-breakpoint\n'),
+      'ALTER TABLE user_copy RENAME COLUMN label TO title',
       'CREATE TABLE later (id TEXT PRIMARY KEY)',
-    ].map((sql, index) => ({
-      id: `${String(index).padStart(4, '0')}_step/migration.sql:0`,
-      sql,
-      ...(index === 3 && { skipIfColumnMissing: { table: 'user', column: 'label' } }),
-      ...(index === 5 && { skipIfColumnMissing: { table: 'user', column: 'name' } }),
-    }))
-    for (const count of [7, 8]) {
+    ]
+    const statements = nativeSqlMigrationStatementsFromSources(
+      steps.map((sql, index) => ({ migrationId: `${index}_step/migration.sql`, sql })),
+      (sql) => ({
+        sql,
+        ...(sql === steps[3] && {
+          skipIfColumnMissing: { table: 'user', column: 'label' },
+        }),
+        ...(sql === steps[5] && {
+          skipIfColumnMissing: { table: 'user', column: 'name' },
+        }),
+      })
+    )
+    for (const count of [statements.length - 1, statements.length]) {
       const migrationModule = await importJavascriptModule(
         buildMigrationModuleSource(defineCloudflareConfig('contrast'), {
           mode: 'native',
@@ -1157,14 +1173,20 @@ describe('stale namespace migration replay cost', () => {
           nativeSqlStatements: statements.slice(0, count),
         })
       )
-      await migrationModule.orezAppSchema.migrate({
-        client: migrationClient(core),
-        instance: 'ns:generated',
-      })
+      const migrate = () =>
+        migrationModule.orezAppSchema.migrate({
+          client: migrationClient(core),
+          instance: 'ns:generated',
+        })
+      await migrate()
+      core.start()
+      await migrate()
+      expect(core.written).toEqual([])
+      core.stop()
     }
     expect(core.sql.exec('SELECT * FROM user_copy ORDER BY id').toArray()).toEqual([
-      { id: 'u1', label: 'ADA' },
-      { id: 'u2', label: 'GRACE' },
+      { id: 'u1', title: 'ADA' },
+      { id: 'u2', title: 'GRACE' },
     ])
     expect(
       core.sql.exec("SELECT name FROM sqlite_master WHERE name = 'later'").toArray()

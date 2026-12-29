@@ -538,7 +538,7 @@ function changedWhen(columns: string[]): string {
     .join(' OR ')
 }
 
-function unquoteSqlIdentifier(identifier: string): string {
+export function unquoteSqlIdentifier(identifier: string): string {
   if (identifier.startsWith('"') && identifier.endsWith('"')) {
     return identifier.slice(1, -1).replace(/""/g, '"')
   }

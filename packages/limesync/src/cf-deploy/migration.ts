@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 
-import { CDC_SCHEMA_VERSION } from '../cf-do/cdc.js'
+import { CDC_SCHEMA_VERSION, unquoteSqlIdentifier } from '../cf-do/cdc.js'
+import { sqlStatementTokens } from '../do-sql-tracking.js'
 
 import type { CloudflareConfig } from './config.js'
 
@@ -81,6 +82,52 @@ export type CloudflareMigrationModuleSourceParts =
       expectedIndexes?: CloudflareNativeIndexShape[]
       bootSets?: CloudflareNativeBootSets
     }
+
+// tokenize when emitting the runner, including quoted names and comments.
+function withSchemaChanges(statements: unknown) {
+  if (!Array.isArray(statements)) return statements
+  return statements.map((statement) => {
+    const item = typeof statement === 'string' ? { sql: statement } : statement
+    if (
+      typeof item?.sql !== 'string' ||
+      item.rebuildTarget ||
+      !/\b(?:ALTER|DROP|INDEX)\b/i.test(item.sql)
+    )
+      return statement
+    const [tokens] = sqlStatementTokens(item.sql)
+    if (!tokens) return statement
+    const verb = tokens[0]?.toUpperCase()
+    const kind = tokens[1]?.toUpperCase()
+    if (verb === 'CREATE' && (kind === 'INDEX' || kind === 'UNIQUE')) {
+      const start = tokens.indexOf('(')
+      if (start < 0) return statement
+      const indexNames = tokens
+        .slice(start + 1)
+        .filter((token) => /^[\w"`[]/.test(token))
+        .map(unquoteSqlIdentifier)
+      return { ...item, indexNames }
+    }
+    if (kind !== 'TABLE' || (verb !== 'DROP' && verb !== 'ALTER')) return statement
+    let cursor = verb === 'DROP' && tokens[2]?.toUpperCase() === 'IF' ? 4 : 2
+    if (tokens[cursor + 1] === '.') cursor += 2
+    if (!tokens[cursor]) return statement
+    const table = unquoteSqlIdentifier(tokens[cursor++])
+    if (verb === 'DROP') return { ...item, retiredTable: table }
+    const action = tokens[cursor++]?.toUpperCase()
+    if (action !== 'DROP' && action !== 'RENAME') return statement
+    if (tokens[cursor]?.toUpperCase() === 'TO' && tokens[cursor + 1])
+      return {
+        ...item,
+        retiredTable: table,
+        renamedTo: unquoteSqlIdentifier(tokens[cursor + 1]),
+      }
+    if (tokens[cursor]?.toUpperCase() === 'COLUMN') cursor++
+    const column = tokens[cursor]
+    return column
+      ? { ...item, retiredColumn: [table, unquoteSqlIdentifier(column)] }
+      : statement
+  })
+}
 
 export function buildMigrationModuleSource(
   cfg: CloudflareConfig,
@@ -810,8 +857,6 @@ const intentionallyDroppedTableStatements = intentionallyDroppedTablesByMigratio
 //     from a deliberately retained surplus index. required CREATE INDEX DDL is
 //     checked and repaired; removal of an index that is no longer expected is
 //     not.
-//   - an unguarded scratch column later renamed away. use a live-type or
-//     column condition so the final shape explicitly skips its retired effect.
 //   - a rebuild block that changes only nullability, defaults or foreign keys
 //     or declared types without changing the column SET. its rollback leaves a
 //     table this pass reads as landed. migrateIfColumnType controls whether the
@@ -824,25 +869,39 @@ function skippedByLiveSchema(item, tables, liveColumns) {
   if (item.migrateIfColumnType) {
     const condition = item.migrateIfColumnType
     const column = liveColumn(liveColumns, condition.table, condition.column)
-    if (!column || !columnTypeMatches(column.type, condition)) return true
+    if (!column || column.name !== condition.column || !columnTypeMatches(column.type, condition)) return true
   }
   const condition = item.skipIfColumnExists || item.skipIfColumnMissing
-  return condition ? shouldSkipForColumnCondition(item,
-    Boolean(liveColumn(liveColumns, condition.table, condition.column)),
-  ) : false
+  if (!condition) return false
+  const column = liveColumn(liveColumns, condition.table, condition.column)
+  if (column && column.name !== condition.column) return true
+  return shouldSkipForColumnCondition(item, Boolean(column))
 }
 
-async function reconcilePhantomLedger(tx, applied, { inspectOnly = false, schemaRows = null, liveColumns = null, receipt } = {}) {
+const activeStatements = nativeSqlStatements.flatMap((statement, index) => {
+  const item = typeof statement === 'string' ? { sql: statement } : statement
+  if (!item || typeof item.sql !== 'string') return []
+  const id = typeof item.id === 'string' && item.id ? item.id : 'statement-' + index
+  return supersededStatementIds.has(id) ? [] : [{ ...item, id, index }]
+})
+
+// an applied rebuild replaces the whole declaration. a drop or rename retires
+// just its old column. neither absence is evidence of a rolled-back migration.
+function currentColumns(applied) {
+  const rebuilds = new Map()
+  const retired = new Map()
+  const key = (table, column) => asciiLower(table) + '\\0' + asciiLower(column)
+  for (const item of activeStatements) {
+    if (!applied.has(item.id)) continue
+    if (item.rebuildColumns) rebuilds.set(asciiLower(item.rebuildTarget), item.index)
+    if (item.retiredColumn) retired.set(key(...item.retiredColumn), item.index)
+  }
+  return (index, table, column, declaration = true) =>
+    !(declaration && rebuilds.get(asciiLower(table)) > index) && !(retired.get(key(table, column)) > index)
+}
+
+async function reconcilePhantomLedger(tx, applied, current, { inspectOnly = false, schemaRows = null, liveColumns = null, receipt } = {}) {
   if (applied.size === 0) return false
-  // retired statements retain their identities, but no longer own an effect
-  // that reconciliation may resurrect, including their rebuild metadata.
-  const activeStatements = nativeSqlStatements.flatMap((statement, index) => {
-    const item = typeof statement === 'string'
-      ? { id: 'statement-' + index, sql: statement } : statement
-    if (!item || typeof item.sql !== 'string') return []
-    const id = typeof item.id === 'string' && item.id ? item.id : 'statement-' + index
-    return supersededStatementIds.has(id) ? [] : [{ ...item, id }]
-  })
   schemaRows ??= await tx.query(
     "SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT GLOB '_orez_bk_*'",
   )
@@ -863,11 +922,12 @@ async function reconcilePhantomLedger(tx, applied, { inspectOnly = false, schema
     const match = /^(?:CREATE (?:UNIQUE )?INDEX|DROP INDEX)\\s+(?:IF (?:NOT )?EXISTS\\s+)?["\\x60]?(\\w+)/i.exec(item.sql.trim())
     if (match && !latestIndexStatements.has(match[1])) latestIndexStatements.set(match[1], item.id)
     if (item.rebuildTarget) continue
-    const dropped = /^DROP TABLE\\s+(?:IF EXISTS\\s+)?["\\x60]?(\\w+)["\\x60]?\\s*;?$/i.exec(item.sql.trim())
-    if (dropped && !retiredAt.has(dropped[1])) retiredAt.set(dropped[1], index)
-    const rename = /^ALTER TABLE\\s+["\\x60]?(\\w+)["\\x60]?\\s+RENAME TO\\s+["\\x60]?(\\w+)["\\x60]?\\s*;?$/i.exec(item.sql.trim())
-    if (rename && !retiredAt.has(rename[1]) && (tables.has(rename[2]) || retiredAt.has(rename[2]))) {
-      retiredAt.set(rename[1], index)
+    if (item.retiredTable) {
+      const table = asciiLower(item.retiredTable)
+      if (!retiredAt.has(table) && (!item.renamedTo ||
+        tables.has(item.renamedTo) || retiredAt.has(asciiLower(item.renamedTo)))) {
+        retiredAt.set(table, item.index)
+      }
     }
   }
   // a drizzle rebuild block (CREATE __new_<t> / INSERT..SELECT / DROP <t> /
@@ -880,38 +940,30 @@ async function reconcilePhantomLedger(tx, applied, { inspectOnly = false, schema
   const blockKey = (item) => item.id.split(':')[0] + '::' + item.rebuildTarget
   const blockLanded = new Map()
   for (const statement of activeStatements) {
-    if (!statement || typeof statement !== 'object') continue
     if (!statement.rebuildTarget || !statement.rebuildColumns) continue
     const key = blockKey(statement)
     if (blockLanded.has(key)) continue
-    const actualNames = new Set(
-      (liveColumns.get(statement.rebuildTarget) || []).map((column) => column.name),
-    )
-    // a superset test, not equality: a later migration legitimately adds
-    // columns to <t>, and treating that as "not landed" would drop a live
-    // table and rebuild it from a shape that no longer has them.
+    const table = statement.rebuildTarget
     blockLanded.set(
       key,
-      actualNames.size > 0 &&
-        statement.rebuildColumns.every((column) => actualNames.has(column)),
+      retiredAt.get(asciiLower(table)) > statement.index ||
+        (liveColumnsForTable(liveColumns, table).length > 0 &&
+          statement.rebuildColumns.every((column) =>
+            !current(statement.index, table, column) || liveColumn(liveColumns, table, column))),
     )
   }
   // the tables a resurrecting block will DROP and recreate this pass.
   const rebuiltTables = new Set()
   for (const statement of activeStatements) {
-    if (!statement || typeof statement !== 'object' || !statement.rebuildTarget) continue
+    if (!statement.rebuildTarget) continue
     if (blockLanded.get(blockKey(statement)) === false) {
       rebuiltTables.add(statement.rebuildTarget)
     }
   }
   const resurrect = new Set()
   const replayWholeFiles = new Set()
-  for (const [index, statement] of activeStatements.entries()) {
-    const item = typeof statement === 'string'
-      ? { id: 'statement-' + index, sql: statement }
-      : statement
-    if (!item || typeof item.sql !== 'string' || !item.sql.trim()) continue
-    const baseId = typeof item.id === 'string' && item.id ? item.id : 'statement-' + index
+  for (const item of activeStatements) {
+    const { id: baseId, index } = item
     if (!appliedHasStatement(applied, baseId)) continue
     // block members bypass the per-statement rules entirely: their effect is
     // the block's effect, judged once above.
@@ -921,9 +973,9 @@ async function reconcilePhantomLedger(tx, applied, { inspectOnly = false, schema
     }
     const sql = item.sql.trim()
     const file = baseId.split(':')[0]
-    const targetTable = migrationStatementTargetTable(sql)
+    const targetTable = item.retiredTable || migrationStatementTargetTable(sql)
     // a later committed DROP or RENAME owns the absence of the original table and its indexes.
-    if (retiredAt.get(targetTable) > index) continue
+    if (targetTable && retiredAt.get(asciiLower(targetTable)) > index) continue
     const finalDropId =
       targetTable &&
       intentionallyDroppedTableStatements.get(file)?.get(targetTable)
@@ -947,18 +999,20 @@ async function reconcilePhantomLedger(tx, applied, { inspectOnly = false, schema
       // trailing CREATE INDEXes stay ledgered, leaving the rebuilt table
       // bare. that silently removed the UNIQUE index invite redemption's
       // ON CONFLICT target needs.
-      if (latestIndexStatements.get(match[1]) !== baseId || retiredAt.get(match[2]) > index) continue
+      if (latestIndexStatements.get(match[1]) !== baseId || retiredAt.get(asciiLower(match[2])) > index) continue
+      // sqlite rewrites existing indexes when their column is renamed.
+      if (item.indexNames?.some((name) => !current(index, match[2], name, false))) continue
       const actualDdl = indexes.get(match[1])
       const ddlMismatch =
         actualDdl !== undefined &&
         normalizeIndexDdl(actualDdl) !== normalizeIndexDdl(sql)
       missing = actualDdl === undefined || rebuiltTables.has(match[2]) || ddlMismatch
       if (ddlMismatch) replayWholeFiles.add(file)
-    } else if ((match = /^ALTER TABLE\\s+[\`"]?(\\w+)[\`"]?\\s+RENAME TO\\s+[\`"]?(\\w+)/i.exec(sql))) {
-      if (retiredAt.get(match[2]) > index) continue
-      missing = !tables.has(match[2])
+    } else if (item.renamedTo) {
+      if (retiredAt.get(asciiLower(item.renamedTo)) > index) continue
+      missing = !tables.has(item.renamedTo)
     } else if ((match = /^ALTER TABLE\\s+[\`"]?(\\w+)[\`"]?\\s+ADD\\s+(?:COLUMN\\s+)?[\`"]?(\\w+)/i.exec(sql))) {
-      missing = !liveColumn(liveColumns, match[1], match[2])
+      missing = current(item.index, match[1], match[2]) && !liveColumn(liveColumns, match[1], match[2])
     } else if ((match = /^(?:INSERT INTO|UPDATE|DELETE FROM|ALTER TABLE)\\s+[\`"]?(\\w+)/i.exec(sql))) {
       missing = !tables.has(match[1])
     }
@@ -978,18 +1032,10 @@ async function reconcilePhantomLedger(tx, applied, { inspectOnly = false, schema
   // one of those effects is verifiably absent, the file transaction rolled
   // back, so clear every applied sibling and replay it in order.
   if (replayWholeFiles.size > 0) {
-    for (const [index, statement] of activeStatements.entries()) {
-      const item = typeof statement === 'string'
-        ? { id: 'statement-' + index, sql: statement }
-        : statement
-      if (!item || typeof item.sql !== 'string') continue
-      const baseId = typeof item.id === 'string' && item.id ? item.id : 'statement-' + index
-      if (
-        replayWholeFiles.has(baseId.split(':')[0]) &&
-        appliedHasStatement(applied, baseId)
-      ) {
-        resurrect.add(baseId)
-      }
+    for (const item of activeStatements) {
+      if (item.rebuildTarget) continue
+      if (replayWholeFiles.has(item.id.split(':')[0]) && applied.has(item.id))
+        resurrect.add(item.id)
     }
   }
   if (resurrect.size === 0) return false
@@ -999,14 +1045,9 @@ async function reconcilePhantomLedger(tx, applied, { inspectOnly = false, schema
   const resurrectedFiles = new Set(
     [...resurrect].map((baseId) => baseId.split(':')[0]),
   )
-  for (const [index, statement] of activeStatements.entries()) {
-    const item = typeof statement === 'string'
-      ? { id: 'statement-' + index, sql: statement }
-      : statement
-    if (!item || typeof item.sql !== 'string') continue
-    if (!/^\\s*PRAGMA\\b/i.test(item.sql.trim())) continue
-    const baseId = typeof item.id === 'string' && item.id ? item.id : 'statement-' + index
-    if (resurrectedFiles.has(baseId.split(':')[0])) resurrect.add(baseId)
+  for (const item of activeStatements) {
+    if (/^\\s*PRAGMA\\b/i.test(item.sql) && resurrectedFiles.has(item.id.split(':')[0]))
+      resurrect.add(item.id)
   }
   console.warn(
     '[orez-migrations] resurrecting ' + resurrect.size +
@@ -1050,19 +1091,19 @@ async function nativeSchemaIsCurrent(tx) {
   const { applied } = await readAppliedMigrationStatements(tx)
   if (pendingMigrationFilesFor(applied).length > 0) return false
   const liveColumns = await readLiveColumns(tx)
-  if (await reconcilePhantomLedger(tx, applied, { inspectOnly: true, schemaRows, liveColumns })) return false
-  for (const [index, statement] of nativeSqlStatements.entries()) {
-    if (!statement || typeof statement !== 'object' || !Array.isArray(statement.declaredColumns)) continue
-    const id = typeof statement.id === 'string' && statement.id ? statement.id : 'statement-' + index
-    if (supersededStatementIds.has(id)) continue
+  const current = currentColumns(applied)
+  if (await reconcilePhantomLedger(tx, applied, current, { inspectOnly: true, schemaRows, liveColumns })) return false
+  for (const statement of activeStatements) {
+    if (!Array.isArray(statement.declaredColumns)) continue
     const created = /^CREATE TABLE\\s+(?:IF NOT EXISTS\\s+)?[\`"]?(\\w+)/i.exec(statement.sql.trim())
     if (!created) continue
-    const columns = new Set((liveColumns.get(created[1]) || []).map((column) => column.name))
     // absent tables belong to phantom reconciliation, including scratch
     // tables intentionally dropped by their migration. convergence only
     // adds declared columns to tables that still exist.
+    const columns = new Set(liveColumnsForTable(liveColumns, created[1]).map((column) => asciiLower(column.name)))
     if (columns.size === 0) continue
-    if (statement.declaredColumns.some((column) => column && typeof column.name === 'string' && !columns.has(column.name))) return false
+    if (statement.declaredColumns.some((column) => column && typeof column.name === 'string' &&
+      !columns.has(asciiLower(column.name)) && current(statement.index, created[1], column.name))) return false
   }
   // a shape mismatch may be repaired by declared-column convergence, so it
   // takes the writer path where the existing assertion still reports errors.
@@ -1158,7 +1199,8 @@ async function applyNativeSchema(tx, instance, {
       return { applied: new Set(ids), pendingMigrationFiles: [], path: 'snapshot' }
     }
   }
-  if (prepare) await reconcilePhantomLedger(tx, applied, { receipt })
+  const current = prepare && currentColumns(applied)
+  if (prepare) await reconcilePhantomLedger(tx, applied, current, { receipt })
   // register BEFORE the statements, not only after them. a cdc trigger whose
   // _orez_cdc_tables row is missing is invisible to beginSchemaChange, which
   // skips unregistered tables, so it never suspends capture and the next
@@ -1202,14 +1244,11 @@ async function applyNativeSchema(tx, instance, {
   // failure compensation below, so at the start of every retry the CREATE is
   // unledgered and the pass skipped it. converging here is independent of
   // ledger state, which is the only thing that made it reachable at all.
-  for (const [index, statement] of prepare ? nativeSqlStatements.entries() : []) {
-    const item = typeof statement === 'string' ? null : statement
-    if (!item || !Array.isArray(item.declaredColumns)) continue
-    if (typeof item.sql !== 'string') continue
+  for (const item of prepare ? activeStatements : []) {
+    if (!Array.isArray(item.declaredColumns)) continue
     const created = /^CREATE TABLE\\s+(?:IF NOT EXISTS\\s+)?[\`"]?(\\w+)/i.exec(item.sql.trim())
     if (!created) continue
-    const baseId = typeof item.id === 'string' && item.id ? item.id : 'statement-' + index
-    if (supersededStatementIds.has(baseId)) continue
+    const baseId = item.id
     // PRAGMA, not the bulk sqlite_master scan: it resolves the table the same
     // way the statements do, and no rows means the table is genuinely absent,
     // so the CREATE below builds it correctly and there is nothing to converge.
@@ -1217,10 +1256,10 @@ async function applyNativeSchema(tx, instance, {
       'PRAGMA table_xinfo(' + quoteIdentifier(created[1]) + ')',
     )
     if (liveRows.length === 0) continue
-    const live = new Set(liveRows.map((column) => String((column && column.name) ?? '')))
+    const live = new Set(liveRows.map((column) => asciiLower(column.name)))
     for (const column of item.declaredColumns) {
       if (!column || typeof column.name !== 'string') continue
-      if (live.has(column.name)) continue
+      if (live.has(asciiLower(column.name)) || !current(item.index, created[1], column.name)) continue
       let definition = String(column.definition || '').trim()
       if (!definition) continue
       // sqlite refuses ADD COLUMN for these shapes; leave them to
@@ -1540,7 +1579,7 @@ return { migrate, resolvedPublicTables }
 
 const defaultMigrations = createNativeMigrations({
   schema,
-  nativeSqlStatements: ${JSON.stringify(parts.nativeSqlStatements)},
+  nativeSqlStatements: ${JSON.stringify(withSchemaChanges(parts.nativeSqlStatements))},
   freshSchemaStatements: ${JSON.stringify(parts.freshSchemaStatements)},
   configuredPublicTables: ${JSON.stringify(parts.publicTables ?? [])},
   expectedTables: ${JSON.stringify(parts.expectedTables ?? [])},
@@ -1549,7 +1588,9 @@ const defaultMigrations = createNativeMigrations({
 ${
   bootSets
     ? `
-const bootSets = ${JSON.stringify(bootSets.sets)}
+const bootSets = ${JSON.stringify(bootSets.sets, (key, value) =>
+        key === 'nativeSqlStatements' ? withSchemaChanges(value) : value
+      )}
 const bootSetContentHashes = ${JSON.stringify(bootSetContentHashes)}
 const bootSetMigrations = new Map()
 const bootSetVersions = new Map()
