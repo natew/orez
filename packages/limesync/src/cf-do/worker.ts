@@ -30,6 +30,7 @@ import {
   pendingWireImage,
   schemaChangePlan,
   schemaChangeTargets,
+  tableExists,
   rowMutationTargets,
   type CapturedRowChange,
   type CdcTableRegistration,
@@ -1287,12 +1288,7 @@ export class ZeroDO extends DurableObject {
     }
     this.sql.exec(`DROP TABLE IF EXISTS ${quoteIdent(ZSYNC_CHANGES_TABLE)}`)
     this.sql.exec('DROP TABLE IF EXISTS _zsync_meta')
-    const cdcRegistry = this.sql
-      .exec(
-        "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = '_orez_cdc_tables' LIMIT 1"
-      )
-      .toArray()
-    if (cdcRegistry.length > 0) {
+    if (tableExists(this.sql, '_orez_cdc_tables')) {
       this.sql.exec(
         'DELETE FROM _orez_cdc_tables WHERE physical_table = ?',
         ZSYNC_CHANGES_TABLE
@@ -2124,7 +2120,7 @@ export class ZeroDO extends DurableObject {
   private rowsPatchForTables(tableNames: string[]): any[] {
     const rowsPatch: any[] = []
     for (const tn of tableNames) {
-      if (!this.tableExists(tn)) continue
+      if (!tableExists(this.sql, tn)) continue
       for (const row of this.readAllRows(tn))
         rowsPatch.push({ op: 'put', tableName: tn, value: row })
     }
@@ -2592,13 +2588,7 @@ export class ZeroDO extends DurableObject {
             // physical table the table is absent here and contributes no rows;
             // failing the request would stall the host at every page size. a
             // physical table without metadata is a real schema error.
-            const held = this.sql
-              .exec(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-                table
-              )
-              .toArray()[0]
-            if (held)
+            if (tableExists(this.sql, table))
               return Response.json(
                 { error: `snapshot table ${JSON.stringify(table)} is not modeled` },
                 { status: 400 }
@@ -3599,7 +3589,7 @@ export class ZeroDO extends DurableObject {
   private isNoOpCreateTableIfNotExists(sql: string): boolean {
     if (!/^\s*CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\b/i.test(sql)) return false
     const targets = schemaChangeTargets(sql)
-    return targets.length > 0 && targets.every((table) => this.tableExists(table))
+    return targets.length > 0 && targets.every((table) => tableExists(this.sql, table))
   }
 
   private prepareApplicationSqlMutation(
@@ -4176,7 +4166,7 @@ export class ZeroDO extends DurableObject {
     if (track && !capturesTrackedTable && trackedTransactionID) {
       const physicalTableName =
         track.physicalTableName || stripPublicPrefix(track.tableName)
-      if (this.tableExists(physicalTableName)) {
+      if (tableExists(this.sql, physicalTableName)) {
         upgradeToTableSnapshot(this.sql, trackedTransactionID, physicalTableName)
         snapshotted.add(physicalTableName)
       }
@@ -4235,7 +4225,12 @@ export class ZeroDO extends DurableObject {
     this.cdc.finishSchemaChange(suspendedCdc)
     const columns = Array.isArray(cursor.columnNames) ? cursor.columnNames : []
     const rows = this.cursorRows(cursor, columns)
-    if (checkGuard) this.numberGuards?.reconcile(invalidCells)
+    if (checkGuard) {
+      this.numberGuards?.reconcile(
+        invalidCells,
+        preserving === 'create-table' ? schemaChangeTargets(sql)[0] : undefined
+      )
+    }
     const { mutation, rowMutation } = classifySql(sql)
     const changes = rowMutation
       ? Number(this.sql.exec('SELECT changes() AS changes').one()?.changes ?? 0)
@@ -4437,7 +4432,7 @@ export class ZeroDO extends DurableObject {
     const [tableName, action] = this.tableActionFromMutationName(mutation.name)
     if (!tableName || !action)
       return { error: 'app', message: `invalid mutation name ${mutation.name}` }
-    if (!this.tableExists(tableName))
+    if (!tableExists(this.sql, tableName))
       return { error: 'app', message: `unknown table ${tableName}` }
     const value = (mutation.args[0] || {}) as Record<string, unknown>
     const primaryKey = this.primaryKeyForTable(tableName, [])
@@ -4468,7 +4463,7 @@ export class ZeroDO extends DurableObject {
     this.cdc.setTransaction('')
     for (const crud of ops) {
       if (!crud?.tableName) return { error: 'app', message: 'invalid crud mutation' }
-      if (!this.tableExists(crud.tableName))
+      if (!tableExists(this.sql, crud.tableName))
         return { error: 'app', message: `unknown table ${crud.tableName}` }
       const value = crud.value || {}
       const primaryKey = this.primaryKeyForTable(crud.tableName, crud.primaryKey || [])
@@ -4728,18 +4723,8 @@ export class ZeroDO extends DurableObject {
     const previousBackupMaintenance = this.backupMaintenance
     this.backupMaintenance = true
     try {
-      const hasChangesTable =
-        this.sql
-          .exec(
-            "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = '_zero_changes' LIMIT 1"
-          )
-          .toArray().length > 0
-      const hasStateTable =
-        this.sql
-          .exec(
-            "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = '_zero_change_state' LIMIT 1"
-          )
-          .toArray().length > 0
+      const hasChangesTable = tableExists(this.sql, '_zero_changes')
+      const hasStateTable = tableExists(this.sql, '_zero_change_state')
       const stateWatermark = hasStateTable
         ? Number(
             (
@@ -5093,16 +5078,6 @@ export class ZeroDO extends DurableObject {
       return schema
     } catch {
       return undefined
-    }
-  }
-
-  private tableExists(n: string): boolean {
-    try {
-      return !!this.sql
-        .exec("SELECT name FROM sqlite_master WHERE type='table' AND name=?", n)
-        .one()
-    } catch {
-      return false
     }
   }
 

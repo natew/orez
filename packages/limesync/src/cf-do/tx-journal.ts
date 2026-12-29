@@ -34,6 +34,7 @@ import {
   PENDING_CHANGES_TABLE,
   restoreTriggers,
   suspendTriggers,
+  tableExists,
   tableIdentity,
 } from './cdc.js'
 
@@ -135,36 +136,6 @@ function isMissingTableError(error: unknown): boolean {
   return /no such table/i.test(message)
 }
 
-function manifestTableExists(sql: DurableSqlStorage): boolean {
-  return (
-    sql
-      .exec(
-        "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?",
-        TX_MANIFEST_TABLE
-      )
-      .toArray().length > 0
-  )
-}
-
-function tableExists(sql: DurableSqlStorage, name: string): boolean {
-  return (
-    sql
-      .exec("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?", name)
-      .toArray().length > 0
-  )
-}
-
-function schemaTableExists(sql: DurableSqlStorage): boolean {
-  return (
-    sql
-      .exec(
-        "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?",
-        TX_SCHEMA_TABLE
-      )
-      .toArray().length > 0
-  )
-}
-
 interface SchemaRow {
   seq: number
   type: string
@@ -227,7 +198,7 @@ interface ParsedSchemaSnapshot {
 function readSchemaSnapshot(
   sql: DurableSqlStorage,
   txID: string,
-  schemaExists = schemaTableExists(sql)
+  schemaExists = tableExists(sql, TX_SCHEMA_TABLE)
 ): ParsedSchemaSnapshot {
   const rows = schemaExists ? schemaRows(sql, txID) : []
   const jsonRows = rows.filter((row) => row.type === 'schema' && row.sql)
@@ -522,7 +493,7 @@ export function rollbackSnapshotOwnedTables(
       }
     }
   }
-  if (manifestTableExists(sql)) {
+  if (tableExists(sql, TX_MANIFEST_TABLE)) {
     for (const row of sql
       .exec(
         `SELECT original FROM "${TX_MANIFEST_TABLE}" WHERE tx_id = ? AND (snapshot IS NULL OR snapshot != '')`,
@@ -717,13 +688,7 @@ export function snapshotTxSchema(
  * describing a table.
  */
 function readCdcRegistrations(sql: DurableSqlStorage): CdcRegistrationSnapshot[] {
-  const registrationTableExists = sql
-    .exec(
-      "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
-      CDC_REGISTRATION_TABLE
-    )
-    .toArray()
-  if (registrationTableExists.length === 0) return []
+  if (!tableExists(sql, CDC_REGISTRATION_TABLE)) return []
   return sql
     .exec(`SELECT * FROM ${quoteIdent(CDC_REGISTRATION_TABLE)}`)
     .toArray()
@@ -863,14 +828,7 @@ function restoreSchemaSnapshot(
   // registered during the transaction has had its triggers dropped by the
   // restore, and a row left behind would claim a captured table that nothing
   // captures. See `snapshotCdcRegistrations`.
-  if (
-    sql
-      .exec(
-        "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
-        CDC_REGISTRATION_TABLE
-      )
-      .toArray().length > 0
-  ) {
+  if (tableExists(sql, CDC_REGISTRATION_TABLE)) {
     sql.exec(`DELETE FROM ${quoteIdent(CDC_REGISTRATION_TABLE)}`)
     const hasAutomatic = sql
       .exec(`PRAGMA table_info(${quoteIdent(CDC_REGISTRATION_TABLE)})`)
@@ -893,7 +851,7 @@ function restoreSchemaSnapshot(
   // Consume only the snapshots used for schema restoration. Any remaining
   // manifest entries belong to ordinary DML in the same transaction and must
   // still run through the row/table rollback path below.
-  if (manifestTableExists(sql)) {
+  if (tableExists(sql, TX_MANIFEST_TABLE)) {
     for (const table of changedOriginalTables) {
       const snapshot = snapshotByTable.get(table)
       if (snapshot) dropTable(sql, snapshot.snapshot!)
@@ -942,13 +900,15 @@ export function commitTxJournal(sql: DurableSqlStorage, txID: string): void {
  */
 export function rollbackTxJournal(sql: DurableSqlStorage, txID: string): void {
   const snapshot = readSchemaSnapshot(sql, txID)
-  const rows = manifestTableExists(sql) ? manifestRows(sql, txID).reverse() : []
+  const rows = tableExists(sql, TX_MANIFEST_TABLE)
+    ? manifestRows(sql, txID).reverse()
+    : []
   if (snapshot.present) {
     restoreSchemaSnapshot(sql, txID, snapshot, rows)
     return
   }
   if (rows.length === 0) {
-    if (schemaTableExists(sql)) {
+    if (tableExists(sql, TX_SCHEMA_TABLE)) {
       sql.exec(`DELETE FROM "${TX_SCHEMA_TABLE}" WHERE tx_id = ?`, txID)
     }
     return
@@ -996,7 +956,7 @@ export function rollbackTxJournal(sql: DurableSqlStorage, txID: string): void {
   }
   restoreTriggers(sql, triggers)
   sql.exec(`DELETE FROM "${TX_MANIFEST_TABLE}" WHERE tx_id = ?`, txID)
-  if (schemaTableExists(sql)) {
+  if (tableExists(sql, TX_SCHEMA_TABLE)) {
     sql.exec(`DELETE FROM "${TX_SCHEMA_TABLE}" WHERE tx_id = ?`, txID)
   }
 }

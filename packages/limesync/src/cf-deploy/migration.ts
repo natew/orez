@@ -153,6 +153,8 @@ const supersededStatementIds = new Set(nativeSqlStatements.flatMap((item) =>
     ? item.supersedes : [],
 ))
 
+const schemaMetadataInsert = 'INSERT OR REPLACE INTO _zero_schema_tables (name, schema_json) VALUES '
+
 function schemaMetadataStatements() {
   return Object.values(schema.tables || {})
     .filter((table) => table && typeof table.name === 'string')
@@ -164,7 +166,7 @@ function schemaMetadataStatements() {
         (candidate) => candidate.publicTable === publicName,
       )
       return {
-        sql: 'INSERT OR REPLACE INTO _zero_schema_tables (name, schema_json) VALUES (?, ?)',
+        sql: schemaMetadataInsert + '(?, ?)',
         params: [
           table.name.replace(/^public\\./, ''),
           JSON.stringify({
@@ -586,6 +588,49 @@ function knownMigrationStatementIds() {
 }
 
 const migrationStatementIds = knownMigrationStatementIds()
+const snapshotPrefix = '_orez_snapshot_creates_v1'
+const repeatableCreate = /^CREATE (?:TABLE|(?:UNIQUE )?INDEX) IF NOT EXISTS [^;]+$/i
+const snapshotId = (entries) => snapshotPrefix + ':' + JSON.stringify(entries)
+const baseIdOf = (id) => id.slice(0, id.lastIndexOf(':'))
+
+// keep the original execution ids even when a later migration removes a table.
+// a reader predating the receipt can only reissue a no-op IF NOT EXISTS on
+// this snapshot. backfills, conditional DDL and repairs keep individual rows.
+function snapshotLedgerIds() {
+  const clean = (sql) => sql.trim().replace(/;$/, '')
+  const snapshot = new Set(freshSchemaStatements.map(clean))
+  const firstFile = migrationStatementIds[0]?.split(':')[0]
+  const creates = []
+  const individual = []
+  for (const [index, statement] of nativeSqlStatements.entries()) {
+    const item = typeof statement === 'string' ? { sql: statement } : statement
+    if (!hasExecutableMigrationSql(item)) continue
+    const baseId = typeof item.id === 'string' && item.id ? item.id : 'statement-' + index
+    if (supersededStatementIds.has(baseId)) continue
+    const id = baseId + ':' + hashMigrationSql(item.sql)
+    const sql = clean(item.sql)
+    if (
+      baseId.split(':')[0] === firstFile && snapshot.has(sql) &&
+      repeatableCreate.test(sql) &&
+      !item.rebuildTarget && !item.skipIfTableMissing && !item.migrateIfColumnType &&
+      !item.skipIfColumnExists && !item.skipIfColumnMissing
+    ) creates.push(id)
+    else individual.push(id)
+  }
+  const receipt = snapshotId(creates)
+  // leave room for multibyte identifiers below the durable row limit.
+  return individual.concat(creates.length > 1 && receipt.length <= 500000 ? receipt : creates)
+}
+
+function insertPairs(prefix, pairs) {
+  const statements = []
+  // workerd permits 100 bound values. share schema and trigger discovery per pack.
+  for (let offset = 0; offset < pairs.length; offset += 50) {
+    const pack = pairs.slice(offset, offset + 50)
+    statements.push({ sql: prefix + pack.map(() => '(?, ?)').join(', '), params: pack.flat() })
+  }
+  return statements
+}
 
 // The ledger grows with deployment history, while this worker can only act on
 // the statement ids compiled into THIS bundle. Probe those ids through the
@@ -593,6 +638,7 @@ const migrationStatementIds = knownMigrationStatementIds()
 // once for prepare, once per migration file, and once again for finalize.
 async function readAppliedMigrationStatements(tx) {
   const applied = new Set()
+  let receipt
   const statementIdsPerQuery = 32
   for (let offset = 0; offset < migrationStatementIds.length; offset += statementIdsPerQuery) {
     const ids = migrationStatementIds.slice(offset, offset + statementIdsPerQuery)
@@ -601,15 +647,23 @@ async function readAppliedMigrationStatements(tx) {
     const rows = await tx.query(
       'WITH expected(baseId, lowerId, upperId) AS (VALUES ' +
         ids.map(() => '(?, ?, ?)').join(', ') +
-        ') SELECT expected.baseId FROM expected WHERE EXISTS (' +
+        ') SELECT expected.baseId, NULL AS receipt FROM expected WHERE EXISTS (' +
         'SELECT 1 FROM ' + quoteIdentifier(migrationTable) +
         ' WHERE id = expected.baseId OR (id >= expected.lowerId AND id < expected.upperId)' +
-        ' LIMIT 1)',
+        ' LIMIT 1)' +
+        (offset === 0 ? ' UNION ALL SELECT NULL, id FROM ' + quoteIdentifier(migrationTable) +
+          " WHERE id >= '" + snapshotPrefix + ":[' AND id < '" + snapshotPrefix + ":]'" : ''),
       params,
     )
-    for (const row of rows) applied.add(row.baseId)
+    for (const row of rows) {
+      if (!row.receipt) applied.add(row.baseId)
+      else {
+        receipt = JSON.parse(row.receipt.slice(snapshotPrefix.length + 1))
+        for (const id of receipt) applied.add(baseIdOf(id))
+      }
+    }
   }
-  return applied
+  return { applied, receipt }
 }
 
 const rowWriteSql = /^\\s*(?:--[^\\n]*\\n\\s*)*(?:insert|update|delete|replace)\\b/i
@@ -745,7 +799,7 @@ function skippedByLiveSchema(item, tables, liveColumns) {
   ) : false
 }
 
-async function reconcilePhantomLedger(tx, applied, { inspectOnly = false, schemaRows = null, liveColumns = null } = {}) {
+async function reconcilePhantomLedger(tx, applied, { inspectOnly = false, schemaRows = null, liveColumns = null, receipt } = {}) {
   if (applied.size === 0) return false
   // retired statements retain their identities, but no longer own an effect
   // that reconciliation may resurrect, including their rebuild metadata.
@@ -766,14 +820,22 @@ async function reconcilePhantomLedger(tx, applied, { inspectOnly = false, schema
     else if (row.type === 'index') indexes.set(row.name, row.sql)
   }
   liveColumns ??= await readLiveColumns(tx)
-  // only the last applied, applicable index operation owns its current DDL.
-  // an unapplied successor is not evidence that an older effect was replaced.
-  // use the existing schema snapshot; this adds no per-statement database reads.
+  // walk backwards so a rename chain has its destination settled before
+  // its source. only an applied successor can retire an earlier effect.
   const latestIndexStatements = new Map()
-  for (const item of activeStatements) {
+  const retiredAt = new Map()
+  for (let index = activeStatements.length - 1; index >= 0; index--) {
+    const item = activeStatements[index]
     if (!appliedHasStatement(applied, item.id) || skippedByLiveSchema(item, tables, liveColumns)) continue
     const match = /^(?:CREATE (?:UNIQUE )?INDEX|DROP INDEX)\\s+(?:IF (?:NOT )?EXISTS\\s+)?["\\x60]?(\\w+)/i.exec(item.sql.trim())
-    if (match) latestIndexStatements.set(match[1], item.id)
+    if (match && !latestIndexStatements.has(match[1])) latestIndexStatements.set(match[1], item.id)
+    if (item.rebuildTarget) continue
+    const dropped = /^DROP TABLE\\s+(?:IF EXISTS\\s+)?["\\x60]?(\\w+)["\\x60]?\\s*;?$/i.exec(item.sql.trim())
+    if (dropped && !retiredAt.has(dropped[1])) retiredAt.set(dropped[1], index)
+    const rename = /^ALTER TABLE\\s+["\\x60]?(\\w+)["\\x60]?\\s+RENAME TO\\s+["\\x60]?(\\w+)["\\x60]?\\s*;?$/i.exec(item.sql.trim())
+    if (rename && !retiredAt.has(rename[1]) && (tables.has(rename[2]) || retiredAt.has(rename[2]))) {
+      retiredAt.set(rename[1], index)
+    }
   }
   // a drizzle rebuild block (CREATE __new_<t> / INSERT..SELECT / DROP <t> /
   // RENAME) is ONE unit. its statements are individually meaningless, so they
@@ -827,6 +889,8 @@ async function reconcilePhantomLedger(tx, applied, { inspectOnly = false, schema
     const sql = item.sql.trim()
     const file = baseId.split(':')[0]
     const targetTable = migrationStatementTargetTable(sql)
+    // a later committed DROP or RENAME owns the absence of the original table and its indexes.
+    if (retiredAt.get(targetTable) > index) continue
     const finalDropId =
       targetTable &&
       intentionallyDroppedTableStatements.get(file)?.get(targetTable)
@@ -850,7 +914,7 @@ async function reconcilePhantomLedger(tx, applied, { inspectOnly = false, schema
       // trailing CREATE INDEXes stay ledgered, leaving the rebuilt table
       // bare. that silently removed the UNIQUE index invite redemption's
       // ON CONFLICT target needs.
-      if (latestIndexStatements.get(match[1]) !== baseId) continue
+      if (latestIndexStatements.get(match[1]) !== baseId || retiredAt.get(match[2]) > index) continue
       const actualDdl = indexes.get(match[1])
       const ddlMismatch =
         actualDdl !== undefined &&
@@ -858,6 +922,7 @@ async function reconcilePhantomLedger(tx, applied, { inspectOnly = false, schema
       missing = actualDdl === undefined || rebuiltTables.has(match[2]) || ddlMismatch
       if (ddlMismatch) replayWholeFiles.add(file)
     } else if ((match = /^ALTER TABLE\\s+[\`"]?(\\w+)[\`"]?\\s+RENAME TO\\s+[\`"]?(\\w+)/i.exec(sql))) {
+      if (retiredAt.get(match[2]) > index) continue
       missing = !tables.has(match[2])
     } else if ((match = /^ALTER TABLE\\s+[\`"]?(\\w+)[\`"]?\\s+ADD\\s+(?:COLUMN\\s+)?[\`"]?(\\w+)/i.exec(sql))) {
       const columns = liveColumns.get(match[1])
@@ -926,6 +991,15 @@ async function reconcilePhantomLedger(tx, applied, { inspectOnly = false, schema
     if (!tables.has(table) || !tables.has('__new_' + table)) continue
     await tx.exec('DROP TABLE IF EXISTS ' + quoteIdentifier('__new_' + table))
   }
+  if (receipt) {
+    const keep = receipt.filter((id) => !resurrect.has(baseIdOf(id)))
+    if (keep.length !== receipt.length) {
+      await tx.exec(
+        'UPDATE ' + quoteIdentifier(migrationTable) + ' SET id = ? WHERE id = ?',
+        [snapshotId(keep), snapshotId(receipt)],
+      )
+    }
+  }
   for (const baseId of resurrect) {
     await deleteAppliedMigrationStatement(tx, baseId)
     applied.delete(baseId)
@@ -941,7 +1015,7 @@ async function nativeSchemaIsCurrent(tx) {
   const tables = new Set(schemaRows.filter((row) => row.type === 'table').map((row) => row.name))
   const triggers = new Set(schemaRows.filter((row) => row.type === 'trigger').map((row) => row.name))
   if (!tables.has(migrationTable) || !tables.has('_zero_schema_tables')) return false
-  const applied = await readAppliedMigrationStatements(tx)
+  const { applied } = await readAppliedMigrationStatements(tx)
   if (pendingMigrationFilesFor(applied).length > 0) return false
   const liveColumns = await readLiveColumns(tx)
   if (await reconcilePhantomLedger(tx, applied, { inspectOnly: true, schemaRows, liveColumns })) return false
@@ -1024,7 +1098,7 @@ async function applyNativeSchema(tx, instance, {
   // re-read inside every file transaction. the applied set from the previous
   // transaction is stale once a concurrent runMigrations commits between
   // files, and inserting those ids again fails the caller.
-  const applied = await readAppliedMigrationStatements(tx)
+  const { applied, receipt } = await readAppliedMigrationStatements(tx)
   if (prepare && freshSchemaStatements && applied.size === 0) {
     const existing = await tx.query(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*'" +
@@ -1036,34 +1110,23 @@ async function applyNativeSchema(tx, instance, {
     const ledger = await tx.query('SELECT 1 FROM ' + quoteIdentifier(migrationTable) + ' LIMIT 1')
     if (existing.length === 0 && ledger.length === 0) {
       await tx.execMany(freshSchemaStatements.map((sql) => ({ sql, params: [] })))
-      const ids = nativeSqlStatements.flatMap((statement, index) => {
-        const item = typeof statement === 'string'
-          ? { id: 'statement-' + index, sql: statement } : statement
-        if (!hasExecutableMigrationSql(item)) return []
-        const baseId = typeof item.id === 'string' && item.id ? item.id : 'statement-' + index
-        if (supersededStatementIds.has(baseId)) return []
-        return [baseId + ':' + hashMigrationSql(item.sql)]
-      })
-      // one schema and trigger discovery pass per pack of 100 bound values.
-      const rows = []
+      const ids = snapshotLedgerIds()
       const appliedAt = Date.now()
-      for (let offset = 0; offset < ids.length; offset += 50) {
-        const pack = ids.slice(offset, offset + 50)
-        rows.push({
-          sql: 'INSERT INTO ' + quoteIdentifier(migrationTable) +
-            ' (id, applied_at) VALUES ' + pack.map(() => '(?, ?)').join(', '),
-          params: pack.flatMap((id) => [id, appliedAt]),
-        })
-      }
-      await tx.execMany(rows)
+      await tx.execMany(insertPairs(
+        'INSERT INTO ' + quoteIdentifier(migrationTable) + ' (id, applied_at) VALUES ',
+        ids.map((id) => [id, appliedAt]),
+      ))
       await assertExpectedSchema(tx)
       await tx.exec('CREATE TABLE IF NOT EXISTS _zero_schema_tables (name TEXT PRIMARY KEY, schema_json TEXT NOT NULL) WITHOUT ROWID')
-      await tx.execMany(schemaMetadataStatements())
+      await tx.execMany(insertPairs(
+        schemaMetadataInsert,
+        schemaMetadataStatements().map((statement) => statement.params),
+      ))
       await tx.registerTables(publicTables())
       return { applied: new Set(ids), pendingMigrationFiles: [], path: 'snapshot' }
     }
   }
-  if (prepare) await reconcilePhantomLedger(tx, applied)
+  if (prepare) await reconcilePhantomLedger(tx, applied, { receipt })
   // register BEFORE the statements, not only after them. a cdc trigger whose
   // _orez_cdc_tables row is missing is invisible to beginSchemaChange, which
   // skips unregistered tables, so it never suspends capture and the next

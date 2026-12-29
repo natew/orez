@@ -48,14 +48,18 @@ export class NumberStorageGuards {
     if (definition === undefined) return new Set()
     const cached = this.shapes.get(table)
     if (cached?.definition === definition) return cached.columns
-    const columns = new Set(
+    const columns = this.columns(table)
+    this.shapes.set(table, { definition, columns })
+    return columns
+  }
+
+  private columns(table: string): Set<string> {
+    return new Set(
       this.sql
         .exec(`PRAGMA table_xinfo(${quote(table)})`)
         .toArray()
         .map((row) => String(row.name))
     )
-    this.shapes.set(table, { definition, columns })
-    return columns
   }
 
   // workerd caps compound select terms well below stock SQLite, so an OR of
@@ -125,7 +129,7 @@ export class NumberStorageGuards {
     return cells
   }
 
-  reconcile(before?: Map<string, number>): void {
+  reconcile(before?: Map<string, number>, createdTable?: string): void {
     if (before) {
       for (const [cell, count] of this.invalidCells()) {
         if (count > (before.get(cell) ?? 0)) {
@@ -134,12 +138,14 @@ export class NumberStorageGuards {
         }
       }
     }
-    const expected = new Set<string>()
     const ddl = new Map<string, string>()
-    const tables = this.tables()
+    // a single empty CREATE can only add guards to its own table. no other
+    // table or existing trigger could have changed.
+    const tables = createdTable ? null : this.tables()
     for (const [name, table] of Object.entries(this.schema.tables)) {
       const physical = table.serverName ?? table.name ?? name
-      const current = this.shape(physical, tables)
+      if (createdTable && physical.toLowerCase() !== createdTable.toLowerCase()) continue
+      const current = tables ? this.shape(physical, tables) : this.columns(physical)
       if (current.size === 0) continue
       const columns = Object.entries(table.columns)
         .map(([column, definition]) => ({
@@ -167,8 +173,6 @@ export class NumberStorageGuards {
         .join('_')
       const insertName = `${prefix}${signature}_v4_insert`
       const updateName = `${prefix}${signature}_v4_update`
-      expected.add(insertName)
-      expected.add(updateName)
       const insert: string[] = []
       const update: string[] = []
       for (const column of columns) {
@@ -191,25 +195,25 @@ export class NumberStorageGuards {
         `CREATE TRIGGER IF NOT EXISTS ${quote(updateName)} AFTER UPDATE ON ${quote(physical)} BEGIN ${update.join('')} END`
       )
     }
-    for (const row of this.sql
-      .exec(
-        "SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name GLOB '_orez_number_guard_*'"
-      )
-      .toArray()) {
-      const name = String(row.name)
-      if (!expected.has(name)) this.sql.exec(`DROP TRIGGER ${quote(name)}`).toArray()
-      else ddl.delete(name)
+    if (!createdTable) {
+      for (const name of this.installed()) {
+        if (!ddl.delete(name)) this.sql.exec(`DROP TRIGGER ${quote(name)}`).toArray()
+      }
     }
     for (const statement of ddl.values()) this.sql.exec(statement).toArray()
   }
 
-  suspend(): void {
-    for (const row of this.sql
+  private installed(): string[] {
+    return this.sql
       .exec(
         "SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name GLOB '_orez_number_guard_*'"
       )
-      .toArray()) {
-      this.sql.exec(`DROP TRIGGER ${quote(String(row.name))}`).toArray()
-    }
+      .toArray()
+      .map((row) => String(row.name))
+  }
+
+  suspend(): void {
+    for (const name of this.installed())
+      this.sql.exec(`DROP TRIGGER ${quote(name)}`).toArray()
   }
 }

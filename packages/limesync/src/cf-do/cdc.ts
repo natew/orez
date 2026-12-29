@@ -287,6 +287,15 @@ export function parseJournalRecord(value: unknown): JournalRecord | null {
 
 // ── schema introspection ──────────────────────────────────────────────────
 
+// sqlite_master has no name index. table_list consults the live schema and
+// matches case-insensitively, so retain the exact physical name check here.
+export function tableExists(sql: DurableSqlStorage, name: string): boolean {
+  return sql
+    .exec(`PRAGMA table_list(${quoteIdent(name)})`)
+    .toArray()
+    .some((row) => row.schema === 'main' && row.name === name && row.type !== 'view')
+}
+
 /**
  * Read stable-identity metadata from the live schema. Returns null when the
  * table cannot be undone row-by-row (no rowid and no primary or non-null unique key), which keeps
@@ -1054,18 +1063,7 @@ export class TransactionalCdc {
     table: string,
     snapshot?: { tables: Set<string>; triggers: Map<string, string> }
   ): boolean {
-    if (snapshot) return snapshot.tables.has(table)
-    // Durable Object SQL's `one()` throws when a query returns zero rows,
-    // unlike several SQLite adapters that return undefined. Existence checks
-    // need the portable zero-or-one-row cursor contract.
-    return (
-      this.sql
-        .exec(
-          "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
-          table
-        )
-        .toArray().length > 0
-    )
+    return snapshot ? snapshot.tables.has(table) : tableExists(this.sql, table)
   }
 
   private triggersMatch(

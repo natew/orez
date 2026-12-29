@@ -488,7 +488,7 @@ try {
   // a restored ledger needs undo for new entries. the schema snapshot
   // already identifies the transaction for crash recovery.
   assert.deepEqual(cost, {
-    rowsRead: 371,
+    rowsRead: 323,
     rowsWritten: 56,
     sessions: 3,
     readSessions: 1,

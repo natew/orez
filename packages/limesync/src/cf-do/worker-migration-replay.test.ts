@@ -336,21 +336,31 @@ describe('stale namespace migration replay cost', () => {
         name: 'widget', columns: { id: { type: 'string' } }, primaryKey: ['id']
       } }, relationships: {} }
     `).toString('base64')}`
-    const module = await importJavascriptModule(
-      buildMigrationModuleSource(defineCloudflareConfig('contrast'), {
-        mode: 'native',
-        schemaVersion: 'fresh-snapshot',
-        schemaImportSpecifier: schemaUrl,
-        nativeSqlStatements: [
-          { id: '0000_widget:0', sql: 'CREATE TABLE widget (id TEXT PRIMARY KEY)' },
-          ...Array.from({ length: 100 }, (_, i) => ({
-            id: '0000_widget:' + (i + 1),
-            sql: 'UPDATE widget SET id = id',
-          })),
-        ],
-        freshSchemaStatements: ['CREATE TABLE widget (id TEXT PRIMARY KEY)'],
-      })
-    )
+    const creates = [
+      'CREATE TABLE IF NOT EXISTS widget (id TEXT PRIMARY KEY)',
+      'CREATE INDEX IF NOT EXISTS widget_id ON widget(id)',
+      'CREATE TABLE IF NOT EXISTS retired (id TEXT)',
+      'CREATE INDEX IF NOT EXISTS retired_id ON retired(id)',
+      'CREATE TABLE IF NOT EXISTS renamed (id TEXT)',
+    ]
+    const runner = (later: string[] = []) =>
+      importJavascriptModule(
+        buildMigrationModuleSource(defineCloudflareConfig('contrast'), {
+          mode: 'native',
+          schemaVersion: 'fresh-snapshot',
+          schemaImportSpecifier: schemaUrl,
+          nativeSqlStatements: [
+            ...creates.map((sql, i) => ({ id: '0000_widget:' + i, sql })),
+            ...Array.from({ length: 100 }, (_, i) => ({
+              id: '0001_backfill:' + i,
+              sql: "UPDATE widget SET id = 'replayed' WHERE id = 'saved'",
+            })),
+            ...later.map((sql, i) => ({ id: '0002_change:' + i, sql })),
+          ],
+          freshSchemaStatements: later.length ? undefined : creates,
+        })
+      )
+    const module = await runner()
     const internalTables = [
       '_custom_application_schema',
       '_custom_application_schema_previous',
@@ -379,6 +389,40 @@ describe('stale namespace migration replay cost', () => {
         )
       ).toBe(true)
       expect(fresh.sql.exec('SELECT * FROM widget').toArray()).toEqual([])
+      await migrationClient(fresh).exec("INSERT INTO widget VALUES ('saved')")
+      const migrate = () =>
+        module.orezAppSchema.migrate({ client: migrationClient(fresh), internalTables })
+      fresh.start()
+      await migrate()
+      expect(fresh.written).toEqual([])
+      fresh.sql.exec('DROP INDEX widget_id')
+      await migrate()
+      expect(
+        fresh.sql
+          .exec("SELECT name FROM sqlite_master WHERE name = 'widget_id'")
+          .toArray()
+      ).toHaveLength(1)
+      fresh.start()
+      await migrate()
+      expect(fresh.written).toEqual([])
+
+      const next = await runner([
+        'DROP TABLE retired',
+        'ALTER TABLE renamed RENAME TO interim',
+        'ALTER TABLE interim RENAME TO kept',
+      ])
+      await next.orezAppSchema.migrate({ client: migrationClient(fresh) })
+      fresh.start()
+      await next.orezAppSchema.migrate({ client: migrationClient(fresh) })
+      expect(fresh.written).toEqual([])
+      expect(fresh.sql.exec('SELECT id FROM widget').one().id).toBe('saved')
+      expect(
+        fresh.sql
+          .exec(
+            "SELECT name FROM sqlite_master WHERE name IN ('renamed', 'interim', 'retired', 'kept')"
+          )
+          .toArray()
+      ).toEqual([{ name: 'kept' }])
 
       logged.mockClear()
       const populated = await createWorkerCore()
