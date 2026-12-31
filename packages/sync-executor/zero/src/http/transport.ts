@@ -1111,9 +1111,26 @@ class HttpConnection implements SyncConnection {
   private async drainPushes() {
     this.pushInFlight = true
     try {
-      // zero sends a frame per mutation. let the ones issued together arrive, or
-      // the first leaves alone and the rest wait out its whole round trip
-      await new Promise((resolve) => setTimeout(resolve, 0))
+      // perf: let the other mutations in this turn join the first push. a zero
+      // timer can hold the batch for 600 ms on a busy WebKit worker.
+      await new Promise<void>((resolve) => {
+        // stay on the opening pull's timer queue so a failed first push can't
+        // close the socket before that pull starts.
+        if (
+          !Number.isFinite(this.lastPullEndedAt) ||
+          typeof MessageChannel === 'undefined'
+        ) {
+          setTimeout(resolve, 0)
+          return
+        }
+        const { port1, port2 } = new MessageChannel()
+        port1.onmessage = () => {
+          port1.close()
+          port2.close()
+          resolve()
+        }
+        port2.postMessage(0)
+      })
       while (this.status !== 'closed' && this.pendingPushes.length > 0) {
         await this.push(this.takePushBatch())
       }
