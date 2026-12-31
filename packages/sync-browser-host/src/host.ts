@@ -609,6 +609,8 @@ class BrowserSyncHostImpl<
     } catch (error) {
       if (this.db.inTransaction) this.db.exec('ROLLBACK')
       throw error
+    } finally {
+      this.#directSql.finishWrites()
     }
     const completedKind = typeof kind === 'function' ? kind() : kind
     if (completedKind === 'mutation') {

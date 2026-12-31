@@ -133,6 +133,7 @@ export class BedrockSyncDb implements JsSyncDb {
 /** Synchronous application SQL used only while the host owns the operation. */
 export class BedrockDirectSql implements SyncSql {
   #totalChangesStatement?: Statement
+  #returning?: Statement
   private schemaGuard?: <T>(sql: string, run: () => T) => T
 
   constructor(private readonly db: Database) {}
@@ -149,6 +150,11 @@ export class BedrockDirectSql implements SyncSql {
     this.schemaGuard = guard
   }
 
+  finishWrites(): void {
+    this.#returning?.finalize()
+    this.#returning = undefined
+  }
+
   exec(
     sql: string,
     params: readonly unknown[] = [],
@@ -156,6 +162,7 @@ export class BedrockDirectSql implements SyncSql {
     onChange?: () => void
   ): SQLiteExecResult {
     assertConsumerSql(sql)
+    this.finishWrites()
     const run = () => {
       const before = onChange && this.#totalChanges()
       const result = this.execRaw(sql, params)
@@ -194,16 +201,27 @@ export class BedrockDirectSql implements SyncSql {
   ): Row[] {
     assertConsumerSql(sql)
     const run = () => {
-      const statement = this.db.prepare(sql)
+      // perf: bulk mutations alternate writes with permission reads. reuse the
+      // last returning write so sqlite compiles its triggers once per batch.
+      const statement =
+        this.#returning?.source === sql ? this.#returning : this.db.prepare(sql)
       try {
         enableSafeIntegers(statement)
+        // bedrock keeps the original column count even if sqlite recompiles after ddl.
+        if (!statement.reader) this.finishWrites()
         const trackWrite = onWrite && !statement.readonly
         const before = trackWrite && this.#totalChanges()
         const rows = statement.all([...params]) as Row[]
-        if (trackWrite) onWrite(before !== this.#totalChanges())
+        if (trackWrite) {
+          onWrite(before !== this.#totalChanges())
+          if (params.length && statement.reader && statement !== this.#returning) {
+            this.#returning?.finalize()
+            this.#returning = statement
+          }
+        }
         return rows
       } finally {
-        statement.finalize()
+        if (statement !== this.#returning) statement.finalize()
       }
     }
     return this.schemaGuard ? this.schemaGuard(sql, run) : run()
